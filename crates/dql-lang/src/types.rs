@@ -341,6 +341,29 @@ pub enum Condition {
     Expr(Expr),
 }
 
+impl Drop for Condition {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        drain_condition_children(self, &mut stack);
+        while let Some(mut cond) = stack.pop() {
+            drain_condition_children(&mut cond, &mut stack);
+        }
+    }
+}
+
+fn drain_condition_children(cond: &mut Condition, stack: &mut Vec<Condition>) {
+    match cond {
+        Condition::And(items) | Condition::Or(items) => {
+            stack.append(items);
+        }
+        Condition::Not(inner) => {
+            let prev = std::mem::replace(inner.as_mut(), Condition::And(Vec::new()));
+            stack.push(prev);
+        }
+        Condition::Test { .. } | Condition::Expr(_) => {}
+    }
+}
+
 /// Sort direction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SortDir {

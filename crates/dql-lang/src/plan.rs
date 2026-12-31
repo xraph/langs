@@ -960,6 +960,39 @@ pub enum Step {
     },
 }
 
+impl Drop for Step {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        drain_step_pipes(self, &mut stack);
+        while let Some(pipe) = stack.pop() {
+            for mut stage in pipe {
+                drain_step_pipes(&mut stage.step, &mut stack);
+            }
+        }
+    }
+}
+
+fn drain_step_pipes(step: &mut Step, stack: &mut Vec<Vec<Stage>>) {
+    match step {
+        Step::Intersect { sources, .. } | Step::Merge { sources } => {
+            stack.append(sources);
+        }
+        Step::Except { left, right, .. } => {
+            stack.push(std::mem::take(left));
+            stack.push(std::mem::take(right));
+        }
+        Step::Branch {
+            then_pipe,
+            else_pipe,
+            ..
+        } => {
+            stack.push(std::mem::take(then_pipe));
+            stack.push(std::mem::take(else_pipe));
+        }
+        _ => {}
+    }
+}
+
 /// A plan that has passed `Plan::check`, paired with any non-fatal warnings.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CheckedPlan {

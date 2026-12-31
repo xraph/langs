@@ -71,8 +71,153 @@ fn normalize_head(head: &Head) -> Head {
     }
 }
 
+enum PipeWork<'a> {
+    EnterPipe(&'a [Stage]),
+    FinishPipe(usize),
+    LeafStage(&'a Stage),
+    FinishIntersect {
+        id: Option<String>,
+        from: Option<String>,
+        by: Vec<String>,
+        count: usize,
+    },
+    FinishExcept {
+        id: Option<String>,
+        from: Option<String>,
+        by: Vec<String>,
+    },
+    FinishMerge {
+        id: Option<String>,
+        from: Option<String>,
+        count: usize,
+    },
+    FinishBranch {
+        id: Option<String>,
+        from: Option<String>,
+        when: Expr,
+    },
+}
+
 fn normalize_pipe(stages: &[Stage]) -> Vec<Stage> {
-    stages.iter().map(normalize_stage).collect()
+    let mut work = vec![PipeWork::EnterPipe(stages)];
+    let mut stage_out: Vec<Stage> = Vec::new();
+    let mut pipe_out: Vec<Vec<Stage>> = Vec::new();
+    while let Some(item) = work.pop() {
+        match item {
+            PipeWork::EnterPipe(pipe) => {
+                work.push(PipeWork::FinishPipe(pipe.len()));
+                for st in pipe.iter().rev() {
+                    push_stage_work(st, &mut work);
+                }
+            }
+            PipeWork::FinishPipe(count) => {
+                let start = stage_out.len().saturating_sub(count);
+                pipe_out.push(stage_out.split_off(start));
+            }
+            PipeWork::LeafStage(st) => {
+                stage_out.push(normalize_stage(st));
+            }
+            PipeWork::FinishIntersect {
+                id,
+                from,
+                by,
+                count,
+            } => {
+                let start = pipe_out.len().saturating_sub(count);
+                let sources = pipe_out.split_off(start);
+                stage_out.push(Stage {
+                    id,
+                    from,
+                    step: Step::Intersect { sources, by },
+                    at: None,
+                });
+            }
+            PipeWork::FinishExcept { id, from, by } => {
+                let right = pipe_out.pop().unwrap_or_default();
+                let left = pipe_out.pop().unwrap_or_default();
+                stage_out.push(Stage {
+                    id,
+                    from,
+                    step: Step::Except { left, right, by },
+                    at: None,
+                });
+            }
+            PipeWork::FinishMerge { id, from, count } => {
+                let start = pipe_out.len().saturating_sub(count);
+                let sources = pipe_out.split_off(start);
+                stage_out.push(Stage {
+                    id,
+                    from,
+                    step: Step::Merge { sources },
+                    at: None,
+                });
+            }
+            PipeWork::FinishBranch { id, from, when } => {
+                let else_pipe = pipe_out.pop().unwrap_or_default();
+                let then_pipe = pipe_out.pop().unwrap_or_default();
+                stage_out.push(Stage {
+                    id,
+                    from,
+                    step: Step::Branch {
+                        when,
+                        then_pipe,
+                        else_pipe,
+                    },
+                    at: None,
+                });
+            }
+        }
+    }
+    pipe_out.pop().unwrap_or_default()
+}
+
+fn push_stage_work<'a>(st: &'a Stage, work: &mut Vec<PipeWork<'a>>) {
+    match &st.step {
+        Step::Intersect { sources, by } => {
+            work.push(PipeWork::FinishIntersect {
+                id: st.id.clone(),
+                from: st.from.clone(),
+                by: by.clone(),
+                count: sources.len(),
+            });
+            for src in sources.iter().rev() {
+                work.push(PipeWork::EnterPipe(src));
+            }
+        }
+        Step::Except { left, right, by } => {
+            work.push(PipeWork::FinishExcept {
+                id: st.id.clone(),
+                from: st.from.clone(),
+                by: by.clone(),
+            });
+            work.push(PipeWork::EnterPipe(right));
+            work.push(PipeWork::EnterPipe(left));
+        }
+        Step::Merge { sources } => {
+            work.push(PipeWork::FinishMerge {
+                id: st.id.clone(),
+                from: st.from.clone(),
+                count: sources.len(),
+            });
+            for src in sources.iter().rev() {
+                work.push(PipeWork::EnterPipe(src));
+            }
+        }
+        Step::Branch {
+            when,
+            then_pipe,
+            else_pipe,
+        } => {
+            work.push(PipeWork::FinishBranch {
+                id: st.id.clone(),
+                from: st.from.clone(),
+                when: normalize_expr(when),
+            });
+            work.push(PipeWork::EnterPipe(else_pipe));
+            work.push(PipeWork::EnterPipe(then_pipe));
+        }
+        _ => work.push(PipeWork::LeafStage(st)),
+    }
 }
 
 fn normalize_stage(stage: &Stage) -> Stage {
@@ -84,32 +229,65 @@ fn normalize_stage(stage: &Stage) -> Stage {
     }
 }
 
-fn normalize_condition(cond: &Condition) -> Condition {
-    match cond {
-        Condition::Test { field, op, .. } => Condition::Test {
-            field: field.clone(),
-            op: normalize_test_op(op),
-            at: None,
-        },
-        Condition::And(items) => {
-            let mut normalized: Vec<Condition> = items.iter().map(normalize_condition).collect();
-            if normalized.len() == 1 {
-                normalized.remove(0)
-            } else {
-                Condition::And(normalized)
+enum CondWork<'a> {
+    Enter(&'a Condition),
+    BuildGroup { count: usize, is_and: bool },
+    BuildNot,
+}
+
+fn normalize_condition(root: &Condition) -> Condition {
+    let mut work = vec![CondWork::Enter(root)];
+    let mut out: Vec<Condition> = Vec::new();
+    while let Some(item) = work.pop() {
+        match item {
+            CondWork::Enter(cond) => match cond {
+                Condition::Test { field, op, .. } => out.push(Condition::Test {
+                    field: field.clone(),
+                    op: normalize_test_op(op),
+                    at: None,
+                }),
+                Condition::Expr(expr) => out.push(Condition::Expr(normalize_expr(expr))),
+                Condition::And(items) => {
+                    work.push(CondWork::BuildGroup {
+                        count: items.len(),
+                        is_and: true,
+                    });
+                    for child in items.iter().rev() {
+                        work.push(CondWork::Enter(child));
+                    }
+                }
+                Condition::Or(items) => {
+                    work.push(CondWork::BuildGroup {
+                        count: items.len(),
+                        is_and: false,
+                    });
+                    for child in items.iter().rev() {
+                        work.push(CondWork::Enter(child));
+                    }
+                }
+                Condition::Not(inner) => {
+                    work.push(CondWork::BuildNot);
+                    work.push(CondWork::Enter(inner));
+                }
+            },
+            CondWork::BuildGroup { count, is_and } => {
+                let start = out.len().saturating_sub(count);
+                let mut children = out.split_off(start);
+                if children.len() == 1 {
+                    out.push(children.remove(0));
+                } else if is_and {
+                    out.push(Condition::And(children));
+                } else {
+                    out.push(Condition::Or(children));
+                }
+            }
+            CondWork::BuildNot => {
+                let inner = out.pop().unwrap_or(Condition::And(Vec::new()));
+                out.push(Condition::Not(Box::new(inner)));
             }
         }
-        Condition::Or(items) => {
-            let mut normalized: Vec<Condition> = items.iter().map(normalize_condition).collect();
-            if normalized.len() == 1 {
-                normalized.remove(0)
-            } else {
-                Condition::Or(normalized)
-            }
-        }
-        Condition::Not(inner) => Condition::Not(Box::new(normalize_condition(inner))),
-        Condition::Expr(expr) => Condition::Expr(normalize_expr(expr)),
     }
+    out.pop().unwrap_or(Condition::And(Vec::new()))
 }
 
 fn normalize_test_op(op: &TestOp) -> TestOp {
@@ -433,27 +611,6 @@ fn normalize_join_step(step: &Step) -> Option<Step> {
 
 fn normalize_pipe_and_write_step(step: &Step) -> Option<Step> {
     Some(match step {
-        Step::Intersect { sources, by } => Step::Intersect {
-            sources: sources.iter().map(|s| normalize_pipe(s)).collect(),
-            by: by.clone(),
-        },
-        Step::Except { left, right, by } => Step::Except {
-            left: normalize_pipe(left),
-            right: normalize_pipe(right),
-            by: by.clone(),
-        },
-        Step::Merge { sources } => Step::Merge {
-            sources: sources.iter().map(|s| normalize_pipe(s)).collect(),
-        },
-        Step::Branch {
-            when,
-            then_pipe,
-            else_pipe,
-        } => Step::Branch {
-            when: normalize_expr(when),
-            then_pipe: normalize_pipe(then_pipe),
-            else_pipe: normalize_pipe(else_pipe),
-        },
         Step::Walk(ws) => Step::Walk(WalkStep {
             start: ws.start.as_ref().map(|s| WalkStart {
                 table: s.table.clone(),

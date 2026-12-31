@@ -77,10 +77,13 @@ struct PipeFrame<'a> {
     depth: usize,
 }
 
+type Lineage = (bool, BTreeSet<String>);
+
 struct Checker {
     limits: PlanLimits,
     mode: WriteMode,
     total_steps: usize,
+    limit_size_reported: bool,
     errors: Vec<DqlError>,
     warnings: Vec<Warning>,
 }
@@ -99,6 +102,7 @@ impl Checker {
             limits,
             mode,
             total_steps: 0,
+            limit_size_reported: false,
             errors: Vec::new(),
             warnings: Vec::new(),
         }
@@ -144,7 +148,13 @@ impl Checker {
                 );
             }
             Head::Source(crate::plan::Source::Walk(ws)) => {
-                if let Some((kind, msg)) = check_walk_options(&ws.options, self.mode) {
+                if ws.start.is_empty() {
+                    self.push_err(
+                        ErrorKind::BadShape,
+                        None,
+                        "walk source requires at least one start id",
+                    );
+                } else if let Some((kind, msg)) = check_walk_options(&ws.options, self.mode) {
                     self.push_err(kind, None, msg);
                 }
             }
@@ -172,11 +182,14 @@ impl Checker {
             }
             self.total_steps = self.total_steps.saturating_add(frame.stages.len());
             if self.total_steps > self.limits.max_steps {
-                self.push_err(
-                    ErrorKind::LimitSize,
-                    None,
-                    "total step count exceeds maximum limit",
-                );
+                if !self.limit_size_reported {
+                    self.limit_size_reported = true;
+                    self.push_err(
+                        ErrorKind::LimitSize,
+                        None,
+                        "total step count exceeds maximum limit",
+                    );
+                }
                 continue;
             }
             self.check_single_pipe(frame.stages, frame.depth, head, &mut stack);
@@ -190,9 +203,8 @@ impl Checker {
         head: &Head,
         stack: &mut Vec<PipeFrame<'a>>,
     ) {
-        let mut seen_ids: BTreeMap<&str, bool> = BTreeMap::new();
-        let mut score_names: BTreeSet<String> = BTreeSet::new();
-        let mut prev_reshaped = false;
+        let mut seen_ids: BTreeMap<&str, Lineage> = BTreeMap::new();
+        let mut prev_state: Lineage = (false, BTreeSet::new());
         let mut pending_groupby: Option<(usize, Option<Place>)> = None;
         let mut phase = WritePhase::BeforePayload;
         let mut has_filter = false;
@@ -211,11 +223,11 @@ impl Checker {
                 continue;
             }
 
-            let incoming_reshaped = st
-                .from
-                .as_deref()
-                .and_then(|from| seen_ids.get(from).copied())
-                .unwrap_or(prev_reshaped);
+            let (incoming_reshaped, mut score_names) = if let Some(from) = st.from.as_deref() {
+                seen_ids.get(from).cloned().unwrap_or_default()
+            } else {
+                prev_state.clone()
+            };
 
             if let Some((kind, msg)) = self.check_order_and_mode(
                 st,
@@ -230,7 +242,13 @@ impl Checker {
                     had_order_error = true;
                 }
                 self.push_err(kind, Some((idx, st)), msg);
-                record_stage_id(st, incoming_reshaped, &mut seen_ids, &mut prev_reshaped);
+                record_stage_id(
+                    st,
+                    incoming_reshaped,
+                    score_names,
+                    &mut seen_ids,
+                    &mut prev_state,
+                );
                 continue;
             }
 
@@ -241,7 +259,13 @@ impl Checker {
             }
 
             self.update_groupby_warning(&st.step, idx, st.at.as_ref(), &mut pending_groupby);
-            record_stage_id(st, incoming_reshaped, &mut seen_ids, &mut prev_reshaped);
+            record_stage_id(
+                st,
+                incoming_reshaped,
+                score_names,
+                &mut seen_ids,
+                &mut prev_state,
+            );
         }
 
         if let Some((gb_idx, gb_at)) = pending_groupby {
@@ -365,6 +389,21 @@ impl Checker {
         }
     }
 
+    fn check_side(
+        &mut self,
+        side: &crate::plan::JoinSide,
+        idx: usize,
+    ) -> Option<(ErrorKind, &'static str)> {
+        side.limit
+            .as_ref()
+            .and_then(check_non_negative)
+            .or_else(|| {
+                side.filter
+                    .as_ref()
+                    .and_then(|c| self.check_condition(c, idx))
+            })
+    }
+
     fn check_step<'a>(
         &mut self,
         step: &'a Step,
@@ -379,23 +418,41 @@ impl Checker {
         match step {
             Step::Filter { filter } => self.check_condition(filter, idx),
             Step::AsofJoin {
-                tolerance, side, ..
-            } => tolerance
-                .as_ref()
-                .and_then(check_interval_param)
-                .or_else(|| {
-                    side.filter
-                        .as_ref()
-                        .and_then(|c| self.check_condition(c, idx))
-                }),
-            Step::Lookup { side, .. } | Step::Join { side, .. } | Step::CrossJoin { side, .. } => {
-                side.filter
+                left_key,
+                right_key,
+                tolerance,
+                side,
+                ..
+            } => {
+                if left_key.is_some() != right_key.is_some() {
+                    return Some((
+                        ErrorKind::BadShape,
+                        "asofJoin requires both leftKey and rightKey or neither",
+                    ));
+                }
+                tolerance
                     .as_ref()
-                    .and_then(|c| self.check_condition(c, idx))
+                    .and_then(check_interval_param)
+                    .or_else(|| self.check_side(side, idx))
             }
-            Step::With { filter, .. } => filter.as_ref().and_then(|c| self.check_condition(c, idx)),
+            Step::Lookup {
+                side, cache_ttl_ms, ..
+            } => cache_ttl_ms
+                .as_ref()
+                .and_then(check_non_negative)
+                .or_else(|| self.check_side(side, idx)),
+            Step::Join { side, .. } | Step::CrossJoin { side, .. } => self.check_side(side, idx),
+            Step::With { filter, limit, .. } => limit
+                .as_ref()
+                .and_then(check_non_negative)
+                .or_else(|| filter.as_ref().and_then(|c| self.check_condition(c, idx))),
             Step::Intersect { sources, .. } => check_intersect(sources, depth, stack),
-            Step::Except { left, right, .. } => {
+            Step::Except { left, right, .. }
+            | Step::Branch {
+                then_pipe: left,
+                else_pipe: right,
+                ..
+            } => {
                 let next = depth.saturating_add(1);
                 stack.push(PipeFrame {
                     stages: right,
@@ -408,40 +465,21 @@ impl Checker {
                 None
             }
             Step::Merge { sources } => check_merge(sources, depth, stack),
-            Step::Branch {
-                then_pipe,
-                else_pipe,
-                ..
-            } => {
-                let next = depth.saturating_add(1);
-                stack.push(PipeFrame {
-                    stages: else_pipe,
-                    depth: next,
-                });
-                stack.push(PipeFrame {
-                    stages: then_pipe,
-                    depth: next,
-                });
-                None
-            }
             Step::Match { columns, alias, .. } => {
                 if columns.is_empty() {
                     return Some((ErrorKind::BadShape, "match requires at least one column"));
                 }
                 check_score_name(alias.as_deref(), score_names)
             }
-            Step::Near { target, alias, .. } => {
+            Step::Near {
+                target,
+                within,
+                alias,
+                ..
+            } => {
                 let is_update_or_delete =
                     matches!(self.mode, WriteMode::Update | WriteMode::Delete);
-                if is_update_or_delete && matches!(target, NearTarget::Text(_)) {
-                    return Some((
-                        ErrorKind::NotAllowedHere,
-                        "near with text target is not allowed in update or delete",
-                    ));
-                }
-                if let NearTarget::Point(point) = target
-                    && let Some(err) = check_point(point)
-                {
+                if let Some(err) = check_near(target, within.as_ref(), is_update_or_delete) {
                     return Some(err);
                 }
                 check_score_name(alias.as_deref(), score_names)
@@ -452,6 +490,9 @@ impl Checker {
     }
 
     fn check_walk(&self, ws: &WalkStep) -> Option<(ErrorKind, &'static str)> {
+        if ws.start.as_ref().is_some_and(|s| s.ids.is_empty()) {
+            return Some((ErrorKind::BadShape, "walk start requires at least one id"));
+        }
         check_walk_options(&ws.options, self.mode)
     }
 
@@ -500,19 +541,20 @@ impl Checker {
 fn record_stage_id<'a>(
     st: &'a Stage,
     incoming_reshaped: bool,
-    seen_ids: &mut BTreeMap<&'a str, bool>,
-    prev_reshaped: &mut bool,
+    score_names: BTreeSet<String>,
+    seen_ids: &mut BTreeMap<&'a str, Lineage>,
+    prev_state: &mut Lineage,
 ) {
     let out_reshaped = incoming_reshaped || !preserves_pre_reshape(&st.step);
     if let Some(id) = st.id.as_deref() {
-        seen_ids.insert(id, out_reshaped);
+        seen_ids.insert(id, (out_reshaped, score_names.clone()));
     }
-    *prev_reshaped = out_reshaped;
+    *prev_state = (out_reshaped, score_names);
 }
 
 fn check_stage_meta(
     st: &Stage,
-    seen_ids: &BTreeMap<&str, bool>,
+    seen_ids: &BTreeMap<&str, Lineage>,
 ) -> Option<(ErrorKind, &'static str)> {
     if let Some(id) = st.id.as_deref() {
         if !is_valid_stage_id(id) {
@@ -649,10 +691,33 @@ fn check_step_shape(step: &Step) -> Option<(ErrorKind, &'static str)> {
         Step::Drop { columns } if columns.is_empty() => {
             Some((ErrorKind::BadShape, "drop requires at least one column"))
         }
-        Step::Sheet { formulas, .. } => check_sheet(formulas),
+        Step::Sheet {
+            formulas,
+            column_budget_bytes,
+            ..
+        } => check_sheet(formulas)
+            .or_else(|| column_budget_bytes.as_ref().and_then(check_non_negative)),
         Step::Transform { items, .. } => check_transform(items),
         Step::Cast { casts } if casts.is_empty() => {
             Some((ErrorKind::BadShape, "cast requires at least one entry"))
+        }
+        Step::Flatten {
+            field,
+            alias,
+            index_as,
+            ..
+        } if index_as
+            .as_deref()
+            .is_some_and(|idx| idx == alias.as_deref().unwrap_or(field.as_str())) =>
+        {
+            Some((
+                ErrorKind::NameTaken,
+                "flatten indexAs must not collide with output column",
+            ))
+        }
+        Step::Nest { by, into, .. } => check_nest(by, into),
+        Step::Dedupe { by, .. } if by.is_empty() => {
+            Some((ErrorKind::BadShape, "dedupe requires at least one key"))
         }
         Step::TimeBucket { interval, .. } | Step::Gapfill { interval, .. } => {
             check_interval_param(interval)
@@ -665,7 +730,7 @@ fn check_step_shape(step: &Step) -> Option<(ErrorKind, &'static str)> {
         Step::GroupBy { keys } if keys.is_empty() => {
             Some((ErrorKind::BadShape, "groupBy requires at least one key"))
         }
-        Step::Aggregate { aggs, .. } => check_aggregate(aggs),
+        Step::Aggregate { keys, aggs } => check_aggregate(keys, aggs),
         Step::Sample { size, .. } => check_sample(size),
         Step::Histogram {
             bins,
@@ -691,11 +756,16 @@ fn check_step_shape(step: &Step) -> Option<(ErrorKind, &'static str)> {
             ..
         } => check_window(func, field.as_deref(), offset.as_ref(), order_by),
         Step::Unpivot {
-            name_as, value_as, ..
-        } if name_as == value_as => Some((
-            ErrorKind::NameTaken,
-            "unpivot output column names must be distinct",
-        )),
+            id_cols,
+            name_as,
+            value_as,
+            ..
+        } if name_as == value_as || id_cols.iter().any(|c| c == name_as || c == value_as) => {
+            Some((
+                ErrorKind::NameTaken,
+                "unpivot output column names must be distinct",
+            ))
+        }
         Step::Set { assignments } => check_set(assignments),
         Step::Returning { columns } if columns.is_empty() => Some((
             ErrorKind::BadShape,
@@ -703,6 +773,67 @@ fn check_step_shape(step: &Step) -> Option<(ErrorKind, &'static str)> {
         )),
         _ => None,
     }
+}
+
+fn check_nest(by: &[String], into: &str) -> Option<(ErrorKind, &'static str)> {
+    if by.is_empty() {
+        return Some((ErrorKind::BadShape, "nest requires at least one key"));
+    }
+    if by.iter().any(|k| k == into) {
+        return Some((ErrorKind::NameTaken, "nest into collides with a key column"));
+    }
+    None
+}
+
+fn check_near(
+    target: &NearTarget,
+    within: Option<&ParamOr<f64>>,
+    is_update_or_delete: bool,
+) -> Option<(ErrorKind, &'static str)> {
+    match target {
+        NearTarget::Text(_) if is_update_or_delete => {
+            return Some((
+                ErrorKind::NotAllowedHere,
+                "near with text target is not allowed in update or delete",
+            ));
+        }
+        NearTarget::Vector(items) => {
+            if items.is_empty() {
+                return Some((ErrorKind::BadShape, "near vector must not be empty"));
+            }
+            if is_update_or_delete && items.iter().any(|v| matches!(v, ParamOr::Param(_))) {
+                return Some((
+                    ErrorKind::ParameterNotHere,
+                    "near vector cannot contain parameters in update or delete",
+                ));
+            }
+            if items
+                .iter()
+                .any(|v| matches!(v, ParamOr::Value(x) if !x.is_finite()))
+            {
+                return Some((ErrorKind::BadValue, "near vector values must be finite"));
+            }
+        }
+        NearTarget::Point(point) => {
+            if is_update_or_delete
+                && (matches!(point.lat, ParamOr::Param(_))
+                    || matches!(point.lon, ParamOr::Param(_)))
+            {
+                return Some((
+                    ErrorKind::ParameterNotHere,
+                    "near point coordinates cannot be parameters in update or delete",
+                ));
+            }
+            if let Some(err) = check_point(point) {
+                return Some(err);
+            }
+        }
+        NearTarget::Text(_) | NearTarget::Param(_) => {}
+    }
+    if matches!(within, Some(ParamOr::Value(w)) if !w.is_finite()) {
+        return Some((ErrorKind::BadValue, "near within must be finite"));
+    }
+    None
 }
 
 fn check_walk_options(
@@ -733,16 +864,39 @@ fn check_walk_options(
             ));
         }
     }
+    if let Some(budget) = &options.budget {
+        for val in [
+            budget.rows.as_ref(),
+            budget.bytes.as_ref(),
+            budget.ms.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(err) = check_non_negative(val) {
+                return Some(err);
+            }
+        }
+    }
     if let Some(ParamOr::Value(depth)) = options.depth
         && !(1..=100).contains(&depth)
     {
         return Some((ErrorKind::BadValue, "walk depth must be between 1 and 100"));
     }
-    if let (Some(ParamOr::Value(from)), Some(ParamOr::Value(depth))) =
-        (&options.depth_from, &options.depth)
-        && from > depth
-    {
-        return Some((ErrorKind::BadValue, "walk depthFrom must not exceed depth"));
+    if let Some(ParamOr::Value(from)) = options.depth_from {
+        if from < 0 {
+            return Some((ErrorKind::BadValue, "walk depthFrom must be at least 0"));
+        }
+        let effective_depth = match options.depth {
+            Some(ParamOr::Value(d)) => Some(d),
+            Some(ParamOr::Param(_)) => None,
+            None => Some(1),
+        };
+        if let Some(depth) = effective_depth
+            && from > depth
+        {
+            return Some((ErrorKind::BadValue, "walk depthFrom must not exceed depth"));
+        }
     }
     None
 }
@@ -950,11 +1104,14 @@ fn check_histogram(
     None
 }
 
-fn check_aggregate(aggs: &[crate::plan::AggSpec]) -> Option<(ErrorKind, &'static str)> {
+fn check_aggregate(
+    keys: &[String],
+    aggs: &[crate::plan::AggSpec],
+) -> Option<(ErrorKind, &'static str)> {
     if aggs.is_empty() {
         return Some((ErrorKind::BadShape, "aggregate requires at least one entry"));
     }
-    let mut seen = BTreeSet::new();
+    let mut seen: BTreeSet<&str> = keys.iter().map(String::as_str).collect();
     for agg in aggs {
         let upper = agg.func.to_ascii_uppercase();
         if !AGG_FUNCS.contains(&upper.as_str()) {
