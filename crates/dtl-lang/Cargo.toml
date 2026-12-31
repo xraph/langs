@@ -1,0 +1,11 @@
+[package]
+name = "dtl-lang"
+description = "Reads, checks and runs DTL, the expression language."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

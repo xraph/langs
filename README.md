@@ -1,0 +1,92 @@
+# xraph-lang
+
+DTL and DQL in Rust, as crates you can use on their own. There is no language code here yet.
+
+| Folder | What it is |
+|---|---|
+| `crates/dtl-lang` | DTL, the expression language |
+| `crates/dql-lang` | DQL and the query plan |
+| `crates/dql-run` | Runs a plan over any data source |
+| `crates/dql-sql` | Turns a plan into SQL |
+| `crates/dql-lsp` | Editor support |
+| `tools/rules` | Checks the rules in `rules.conf` |
+
+## Check your work
+
+```
+./check.sh
+```
+
+It checks the format, runs clippy and the tests, then the rules, and measures how much of the code the tests reach. The last line says whether everything holds, and it names everything that wasn't checked. CI runs the same script. You need exactly the version of Rust that stands at the top of `check.sh`, with `clippy`, `rustfmt` and `llvm-tools`, and also `git` and `cargo-llvm-cov`. Without one of them it stops with an error. Nothing is downloaded.
+
+To have your change checked as well, name the commit before it, and the level if you know it. If your change is one commit, that's:
+
+```
+RULES_BASE=HEAD~1 RULES_LEVEL=B ./check.sh
+```
+
+It looks at every commit since that one, one by one. On a branch of your own you can name the branch it goes into instead. Rebase onto it first, because merge commits aren't allowed. On `main` itself, `main` is today's commit. Then the last line says that no commit was compared.
+
+- Only a commit whose subject begins with `tests:` may touch files that hold tests. It can add new ones as it likes, and it has to approve what it does to older ones.
+- A commit that touches a protected file has to approve that. `rules.conf` says which files these are. How the letters are written doesn't matter, because a Mac takes `Build.rs` for `build.rs`.
+- Commit such files before you run the script, since nobody can have approved them yet.
+
+A commit approves a file in the last paragraph of its message, after an empty line:
+
+```
+Check the format of the tools too
+
+Approve: check.sh
+Approve: tools/rules/src/change.rs
+```
+
+Every line of that paragraph has to look like `Word: text`. An approval counts for its own commit only, a protected file with a new name takes one for each name, and one that wasn't needed is reported. The script prints every `tests:` commit and every approval, so read them.
+
+## Where tests go
+
+In a `tests` folder next to `src`, or in `src` itself in a file `tests.rs` or a folder `tests`. A source file may only have the lines `#[cfg(test)]` and `mod tests;`. That way a test can't be switched off by the code around it.
+
+A test that may stay ignored needs a line in `rules.conf`, such as `ignored crates/dtl-lang/tests/slow.rs::reads_a_long_file`. One that's only built on another system or with a feature needs `elsewhere` instead.
+
+## Coverage and lints
+
+The tests have to reach 100% of the lines, functions and regions. Don't leave out a file or mark a line to be skipped. If a line can't be tested, say which one and why.
+
+`cargo-llvm-cov` leaves some files out without a word: `examples`, `benches`, and every name that ends with `_tests.rs` or `-tests.rs`. So `check.sh` doesn't allow them, and `rules tests` doesn't allow the name of a Rust file to have a sign that a Mac could take for plain letters, such as `ſ` for `s`. It doesn't count the branches in a macro of your own, and code that asks for `debug_assertions` can be missing while the tests run. So neither word may stand in a `.rs` file under `crates`, not even in a comment, apart from the files for tests. `#[automatically_derived]` isn't allowed there either, because it takes a whole `impl` out of the number. A `cfg` can hide code as well. Outside of the files for tests it may only ask for the system, such as `#[cfg(unix)]` or `#[cfg(not(target_os = "linux"))]`, and `cfg!`, `cfg_attr` and `cfg_select!` may not stand there at all. Code for another system than yours isn't measured.
+
+All of this looks only at `crates` and `tools/rules`, so `check.sh` stops at a crate that isn't in `tools/rules` or in a folder of its own under `crates`. `include!` isn't allowed. `include_str!` and `include_bytes!` take the name of a file in this repository, as one plain string. None of them, and no `cfg`, may get another name in a `use`.
+
+A crate is built only from what git has. Its `Cargo.toml` and the first file of each library, program, test and so on have to be real files that are tracked, or new and not ignored, with exactly the letters that git has for them. Each of these first files ends in `.rs` and is in the folder of its crate: a library or a program in `src`, the program that runs before the build as `build.rs` next to the `Cargo.toml`, and the others anywhere. `rules layers` checks this, so it needs a git repository.
+
+A warning from clippy is an error. The list for all crates is in the `Cargo.toml` at the top, and the `Cargo.toml` of every crate has to end with these two lines:
+
+```
+[lints]
+workspace = true
+```
+
+An exception stands in the code, at the smallest place it fits: `#[allow(..., reason = "...")]`. There are none for `panic!`, `unwrap` and the others in `clippy.toml`, which only tests may use. Return an error instead.
+
+## The rules
+
+```
+cargo run -p rules -- layers
+cargo run -p rules -- dependencies
+cargo run -p rules -- tests --ran <file>
+cargo run -p rules -- change --base <commit> [--level A|B|C] [--allow-outside]
+cargo run -p rules -- cases --pieces <file> --table <file> --finished <file> --covers <folder>
+```
+
+The file for `tests` is everything that a real run prints: `cargo test --workspace >ran.txt 2>&1`.
+
+A commit may touch the folders that `rules.conf` calls `outside`, but only if it touches nothing else. With `--allow-outside`, `change` holds the whole range to that: nothing else may have changed since the base. For `check.sh` that's `RULES_ALLOW_OUTSIDE=1`. None of these folders can hold a crate of ours, or anything that a `critical`, `protected` or `tests` line names.
+
+A crate that somebody else wrote can be in a folder here. It needs a `path_dependency` line, and its folder stands under `exclude` in the `Cargo.toml` at the top. Every file in it is critical, and it has to begin in its own folder, with files that git has. Its own tests don't run with ours, so say how to run them when you bring it in.
+
+`cases` doesn't need `rules.conf`, but if there is one, it has to be right.
+
+It ends with 0 if everything holds, 1 if a rule is broken, and 2 if you called it wrongly or it couldn't read something. The settings are explained in `rules.conf`.
+
+## Licence
+
+Apache 2.0, see `LICENSE`.

@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "tools/rules"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.101.0"
+license = "Apache-2.0"
+publish = false
+
+[workspace.lints.rust]
+missing_docs = "warn"
+trivial_casts = "warn"
+trivial_numeric_casts = "warn"
+unexpected_cfgs = "forbid"
+unused_lifetimes = "warn"
+unused_qualifications = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+allow_attributes_without_reason = "warn"
+clone_on_ref_ptr = "warn"
+dbg_macro = "warn"
+mem_forget = "warn"
+undocumented_unsafe_blocks = "warn"
+format_collect = "allow"
+format_push_string = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+similar_names = "allow"

@@ -1,0 +1,11 @@
+[package]
+name = "rules"
+description = "Checks the rules of a repository, so a machine refuses what a person or a tool forgot."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

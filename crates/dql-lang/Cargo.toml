@@ -1,0 +1,11 @@
+[package]
+name = "dql-lang"
+description = "Reads and writes DQL, and holds the query plan."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

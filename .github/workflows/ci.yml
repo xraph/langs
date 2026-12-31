@@ -1,0 +1,33 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      # The branch itself. GitHub would take a merge with main, and then the branch would seem to have
+      # added what main got since.
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      # A change begins at the base of its pull request, or at the commit before the push.
+      # If there's none before it, GitHub writes zeros, and then the first commit of all counts.
+      - name: check
+        env:
+          PULL: ${{ github.event.pull_request.base.sha }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          base=${PULL:-$BEFORE}
+          case $base in
+              *[!0]*) ;;
+              *) base=$(git rev-list --max-parents=0 HEAD | tail -n 1) ;;
+          esac
+          RULES_BASE=$base ./check.sh

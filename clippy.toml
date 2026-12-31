@@ -1,0 +1,19 @@
+# Code returns an error and never ends the program with a panic. Clippy finds these inside a macro of
+# your own too. Tests may use them, see `check.sh`.
+disallowed-methods = [
+    "std::option::Option::unwrap",
+    "std::option::Option::expect",
+    "std::result::Result::unwrap",
+    "std::result::Result::expect",
+    "std::result::Result::unwrap_err",
+    "std::result::Result::expect_err",
+    "std::panic::panic_any",
+    "std::alloc::handle_alloc_error",
+]
+disallowed-macros = [
+    "std::panic",
+    "core::panic", # another one than that of `std`
+    "std::unreachable",
+    "std::todo",
+    "std::unimplemented",
+]

@@ -1,0 +1,11 @@
+[package]
+name = "dql-run"
+description = "Runs a query plan over any data source."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
