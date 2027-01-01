@@ -1971,6 +1971,7 @@ impl RedactState {
             if is_clause_breaker(word) {
                 self.join_clause = JoinClause::None;
             }
+            self.expect_bare_rhs = false;
             out.push_str(word);
         }
     }
