@@ -145,30 +145,42 @@ fn types_and_schema_branches() {
 fn deep_local_lambda_and_pipe_expr_chains() {
     let cols = r2_columns();
     let deep_opts = CheckOptions {
-        max_depth: 8,
+        max_depth: 10,
         ..CheckOptions::default()
     };
 
-    let mut pipe_src = String::from("let f0 = (x => x) in ");
-    for i in 1..=8 {
+    let mut pipe_src = String::from("for u in [1]:\n  let f0 = x => x\n");
+    for i in 1..=11 {
         let prev = i - 1;
-        pipe_src.push_str(&format!("let f{i} = (x => x | (f{prev})) in "));
+        pipe_src.push_str(&format!("  let f{i} = x => x | (f{prev})\n"));
     }
-    pipe_src.push_str("1 | (f8)");
-    assert_eq!(
-        schema_err(&pipe_src, &cols, UseSite::ComputedColumn, &deep_opts),
-        CheckErrorKind::TooDeep
+    pipe_src.push_str("  u | (f11)");
+    let p_pipe = parse_expr(&pipe_src, &ParseLimits::CRATE).expect("parse pipe chain");
+    let e_pipe = check_with_schema(&p_pipe, &cols, UseSite::ComputedColumn, &deep_opts)
+        .expect_err("pipe lambda call depth exceeded");
+    assert_eq!(e_pipe.stage, CheckStage::Save);
+    assert_eq!(e_pipe.kind, CheckErrorKind::TooDeep);
+    assert!(
+        e_pipe.pos.line > 1,
+        "expected call-depth pos, got {}",
+        e_pipe.pos.line
     );
 
-    let mut call_src = String::from("let f0 = (x => x) in ");
-    for i in 1..=8 {
+    let mut call_src = String::from("for u in [1]:\n  let f0 = x => x\n");
+    for i in 1..=11 {
         let prev = i - 1;
-        call_src.push_str(&format!("let f{i} = (x => f{prev}(x)) in "));
+        call_src.push_str(&format!("  let f{i} = x => f{prev}(x)\n"));
     }
-    call_src.push_str("f8(1)");
-    assert_eq!(
-        schema_err(&call_src, &cols, UseSite::ComputedColumn, &deep_opts),
-        CheckErrorKind::TooDeep
+    call_src.push_str("  f11(u)");
+    let p_call = parse_expr(&call_src, &ParseLimits::CRATE).expect("parse call chain");
+    let e_call = check_with_schema(&p_call, &cols, UseSite::ComputedColumn, &deep_opts)
+        .expect_err("call lambda call depth exceeded");
+    assert_eq!(e_call.stage, CheckStage::Save);
+    assert_eq!(e_call.kind, CheckErrorKind::TooDeep);
+    assert!(
+        e_call.pos.line > 1,
+        "expected call-depth pos, got {}",
+        e_call.pos.line
     );
 
     let mut use_deep_opts = CheckOptions {
