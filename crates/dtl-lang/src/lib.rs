@@ -3,6 +3,9 @@
 use std::error::Error;
 use std::fmt;
 
+mod lexer;
+mod parser;
+
 /// A 1-based line, 1-based UTF-8 byte column, and 0-based byte offset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pos {
@@ -628,6 +631,52 @@ impl Ast {
     pub fn types(&self) -> &[(TypeExpr, Span)] {
         &self.types
     }
+
+    pub(crate) fn new() -> Self {
+        Self {
+            exprs: Vec::new(),
+            stmts: Vec::new(),
+            types: Vec::new(),
+        }
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "source length is bounded well below u32::MAX nodes"
+    )]
+    pub(crate) fn push_expr(&mut self, kind: ExprKind, span: Span) -> ExprId {
+        let id = ExprId(self.exprs.len() as u32);
+        self.exprs.push((kind, span));
+        id
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "source length is bounded well below u32::MAX nodes"
+    )]
+    pub(crate) fn push_stmt(&mut self, stmt: Stmt, span: Span) -> StmtId {
+        let id = StmtId(self.stmts.len() as u32);
+        self.stmts.push((stmt, span));
+        id
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "source length is bounded well below u32::MAX nodes"
+    )]
+    pub(crate) fn push_type(&mut self, ty: TypeExpr, span: Span) -> TypeId {
+        let id = TypeId(self.types.len() as u32);
+        self.types.push((ty, span));
+        id
+    }
+
+    pub(crate) fn expr_span(&self, id: ExprId) -> Span {
+        self.exprs[id.0 as usize].1
+    }
+
+    pub(crate) fn ty_span(&self, id: TypeId) -> Span {
+        self.types[id.0 as usize].1
+    }
 }
 
 /// Parsed standalone DTL expression.
@@ -650,24 +699,9 @@ pub struct File {
     pub functions: Vec<Function>,
 }
 
-fn stub_error() -> ParseError {
-    ParseError {
-        kind: ParseErrorKind::Syntax,
-        pos: Pos {
-            line: 1,
-            column: 1,
-            offset: 0,
-        },
-        message: "not implemented".to_owned(),
-        correction: None,
-        hint: None,
-    }
-}
-
 /// Parses a standalone DTL expression using the supplied limits.
 pub fn parse_expr(source: &str, limits: &ParseLimits) -> Result<Standalone, ParseError> {
-    let _ = (source, limits);
-    Err(stub_error())
+    parser::parse_standalone_entry(source, limits, &[])
 }
 
 /// Parses a standalone DTL expression with caller-declared boolean variable names.
@@ -676,12 +710,10 @@ pub fn parse_expr_with_bools(
     limits: &ParseLimits,
     bool_names: &[&str],
 ) -> Result<Standalone, ParseError> {
-    let _ = (source, limits, bool_names);
-    Err(stub_error())
+    parser::parse_standalone_entry(source, limits, bool_names)
 }
 
 /// Parses a DTL file containing optional type definitions and at least one named function.
 pub fn parse_file(source: &str, limits: &ParseLimits) -> Result<File, ParseError> {
-    let _ = (source, limits);
-    Err(stub_error())
+    parser::parse_file_entry(source, limits)
 }
