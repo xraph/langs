@@ -1857,3 +1857,41 @@ fn datetime_century_leap_days() {
         assert_eq!(format_datetime(&moment, 64).expect("valid date"), expected);
     }
 }
+
+#[test]
+fn object_key_mismatch_eq_and_access_budget() {
+    assert!(!dtl_eq(
+        &obj(vec![("a", Value::Int(1)), ("b", Value::Int(2))]),
+        &obj(vec![("a", Value::Int(1)), ("c", Value::Int(2))]),
+    ));
+
+    let left = obj(vec![
+        ("a", Value::Int(1)),
+        ("b", u("x")),
+        ("c", Value::Int(2)),
+    ]);
+    let right = obj(vec![
+        ("a", Value::Int(1)),
+        ("d", u("y")),
+        ("e", Value::Int(3)),
+    ]);
+    let mut total = 0_u32;
+    let full = dtl_eq_access_with_budget(&left, &right, &mut |_| {
+        total += 1;
+        Ok(())
+    });
+    assert_eq!(full, Ok(EqAccess::Unknown(vec![ur("x"), ur("y")])));
+    assert!(total >= 2);
+    for fail_at in 1..=total {
+        let mut seen = 0_u32;
+        let res = dtl_eq_access_with_budget(&left, &right, &mut |_| {
+            seen += 1;
+            if seen == fail_at {
+                Err(limit_steps_err())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(res, Err(limit_steps_err()));
+    }
+}
