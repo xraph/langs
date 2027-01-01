@@ -3137,3 +3137,143 @@ fn yaml_codec_exact_limits_and_writer_quoting() {
         "unexpected yaml:\n{yaml}"
     );
 }
+
+#[test]
+fn classic_and_doc_read_remaining_mutants() {
+    // Closing quote in classic expression rewriting does not prematurely end string literals.
+    let doc = read_j(
+        r#"{
+            "from": "orders",
+            "join": [{"dataset": "users", "alias": "u", "type": "left", "on": {"left": "user_id", "right": "id"}}],
+            "computed": [{"name": "c", "expr": "\"a u.x\""}]
+        }"#,
+    )
+    .expect("classic computed expression with string literal containing join alias");
+    assert!(matches!(
+        &doc.plan.pipe[1].step,
+        Step::Compute {
+            target,
+            source: ComputeSource::Expr(expr),
+        } if target == "c" && expr.source == "\"a u.x\""
+    ));
+
+    // Condition object mixing `value` and `expr` must fail with BadShape even under Warn policy.
+    assert_first_err(
+        read_json(
+            r#"{"mode":"pipe","from":"t","pipe":[{"op":"filter","where":{"value":1,"expr":"true"}}]}"#,
+            &DocLimits::CRATE,
+            UnknownKeyPolicy::Warn,
+        ),
+        ErrorKind::BadShape,
+    );
+
+    // Outer `not` (depth 2) wrapping 63 nested `and` nodes reaches depth 65 > MAX_CONDITION_DEPTH (64).
+    // Raise max_doc_depth above the 131 JSON container levels so enter_condition_node enforces the limit.
+    let mut nested = r#"{"expr":"true"}"#.to_string();
+    for _ in 0..63 {
+        nested = format!(r#"{{"and":[{nested}]}}"#);
+    }
+    let wrapped = format!(r#"{{"not":{nested}}}"#);
+    let deep_limits = DocLimits {
+        max_bytes: 1_048_576,
+        max_yaml_expanded_bytes: 1_048_576,
+        max_doc_depth: 256,
+    };
+    let deep_errs = read_json(
+        &format!(r#"{{"mode":"pipe","from":"t","pipe":[{{"op":"filter","where":{wrapped}}}]}}"#),
+        &deep_limits,
+        UnknownKeyPolicy::Error,
+    )
+    .expect_err("expected condition depth error");
+    assert_eq!(deep_errs[0].kind, ErrorKind::TooDeep);
+    assert_eq!(
+        deep_errs[0].message,
+        "condition nesting depth limit exceeded"
+    );
+}
+
+#[test]
+fn yaml_codec_remaining_mutants() {
+    // Second doc-start marker after content (doc_count == 0, started == true).
+    assert_first_err(
+        read_y("mode: pipe\n---\nfrom: asset\n"),
+        ErrorKind::BadDocument,
+    );
+
+    // Second doc-start marker with no content before it (doc_count == 1, started == false).
+    assert_first_err(
+        read_y("---\n---\nmode: pipe\nfrom: asset\npipe: []\n"),
+        ErrorKind::BadDocument,
+    );
+
+    // Inline doc-start marker with single-byte opening brace makes rest_start offset exact.
+    let inline_open =
+        read_y("--- {\nmode: pipe,\nfrom: asset,\npipe: []\n}\n").expect("inline doc start brace");
+    assert_eq!(
+        inline_open.plan.head,
+        Head::Source(Source::Dataset("asset".to_string()))
+    );
+
+    // Quoted value ending with `|` must still be treated as a block header in preprocess_lines,
+    // so an indented tab line is skipped before parse_blocks rejects the trailing `|`.
+    let quoted_pipe_errs = read_y("mode: pipe\nfrom: asset\nparameters:\n  a: \"x\"|\n    \tfoo\n")
+        .expect_err("trailing pipe after quoted value must fail");
+    assert_eq!(quoted_pipe_errs[0].kind, ErrorKind::BadDocument);
+    assert_eq!(
+        quoted_pipe_errs[0].message,
+        "trailing content after quoted YAML value"
+    );
+
+    // Non-separator `&` followed by `:"y: "b: |` must keep quote tracking so `# cmt` is preserved.
+    let amp_key =
+        read_y("mode: pipe\nfrom: asset\nparameters:\n  foo&x:\"y: \"b: |\n    # cmt\npipe: []\n")
+            .expect("plain key with ampersand and quoted colon before block scalar");
+    assert_eq!(
+        amp_key.plan.given.get(r#"foo&x:"y: "b"#),
+        Some(&Literal::Text("# cmt\n".to_string()))
+    );
+
+    // Anchor followed immediately by comma and `|` is not a block header; indented comment must drop.
+    let anchor_comma =
+        read_y("mode: pipe\nfrom: asset\nparameters:\n  a: &x, |\n    # cmt\n  b: 1\npipe: []\n")
+            .expect("anchor before comma and pipe");
+    assert_eq!(
+        anchor_comma.plan.given.get("a"),
+        Some(&Literal::Text(", |".to_string()))
+    );
+    assert_eq!(anchor_comma.plan.given.get("b"), Some(&Literal::Int(1)));
+
+    // Plain scalars ending with `::|`, `x- |`, `x |`, and sequence item `- -|` must not open block scalars.
+    let non_headers = read_y(
+        "mode: pipe\nfrom: asset\nparameters:\n  c: foo::|\n    # cmt\n  d: x- |\n    # cmt\n  p: x |\n    # cmt\n  items:\n    - -|\n      # cmt\n    - 2\npipe: []\n",
+    )
+    .expect("non-header trailing pipe tokens");
+    assert_eq!(
+        non_headers.plan.given.get("c"),
+        Some(&Literal::Text("foo::|".to_string()))
+    );
+    assert_eq!(
+        non_headers.plan.given.get("d"),
+        Some(&Literal::Text("x- |".to_string()))
+    );
+    assert_eq!(
+        non_headers.plan.given.get("p"),
+        Some(&Literal::Text("x |".to_string()))
+    );
+    assert_eq!(
+        non_headers.plan.given.get("items"),
+        Some(&Literal::List(vec![
+            Literal::Text("-|".to_string()),
+            Literal::Int(2),
+        ]))
+    );
+
+    // Doubled single quote at offset >= 3 inside single-quoted scalar still strips trailing comment.
+    let sq_comment =
+        read_y("mode: pipe\nfrom: asset\nparameters:\n  a: 'abcd''ef' # trailing\npipe: []\n")
+            .expect("single-quoted scalar with escaped quote and trailing comment");
+    assert_eq!(
+        sq_comment.plan.given.get("a"),
+        Some(&Literal::Text("abcd'ef".to_string()))
+    );
+}
