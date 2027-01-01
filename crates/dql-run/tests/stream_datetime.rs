@@ -1,7 +1,5 @@
 //! Integration tests for `dql-run` RFC 3339 parsing, streaming, walk starts, params, and literals.
 
-// covers: A result too big for memory
-
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -497,6 +495,7 @@ fn schema_batch_and_write_outcome_basics() {
     assert_ne!(format!("{out:?}"), "");
 }
 
+// covers: A result too big for memory
 #[test]
 fn checked_row_stream_streams_150k_rows_without_buffering() {
     let expected = tenant("stream-acme");

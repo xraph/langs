@@ -1,8 +1,5 @@
 //! Integration tests for `dql-run` tenant scope validation and character guards.
 
-// covers: Keeping a query inside a tenant, and refusing one with no scope
-// covers: No tenant given
-
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -154,6 +151,8 @@ fn tenant_scope_traits_and_redacted_debug() {
     assert!(!debug_text.contains(canary));
 }
 
+// covers: Keeping a query inside a tenant, and refusing one with no scope
+// covers: No tenant given
 #[test]
 fn require_tenant_and_require_scope() {
     let from_str = require_tenant(Some("acme")).unwrap();
