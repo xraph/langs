@@ -96,7 +96,7 @@ fn builtins_and_types_branches() {
             UseSite::ComputedColumn,
             &opts
         ),
-        DtlType::Any
+        DtlType::Nullable(Box::new(DtlType::Any))
     );
     assert_eq!(
         schema_ok(
