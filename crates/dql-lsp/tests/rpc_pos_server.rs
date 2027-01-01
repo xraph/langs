@@ -641,6 +641,11 @@ fn run_stdio_child_entry() {
     };
     let mode = match mode_str.as_str() {
         "dtl" => LanguageMode::Dtl,
+        "dql-ready" => {
+            let _ = writeln!(io::stderr(), "CHILD_READY");
+            let _ = io::stderr().flush();
+            LanguageMode::Dql
+        }
         _ => LanguageMode::Dql,
     };
     let result = run_stdio(mode);
@@ -1531,10 +1536,22 @@ fn line_index_position_to_offset_round_trip_and_clamping() {
     let text = "😀a\r\né\r\nb\rc\nd";
     let idx = LineIndex::new(text);
 
-    for (byte_idx, _) in text.char_indices() {
+    for (byte_idx, ch) in text.char_indices() {
+        // '\n' inside CRLF snaps to end of line before '\r'.
+        if ch == '\n' && byte_idx > 0 && text.as_bytes()[byte_idx - 1] == b'\r' {
+            continue;
+        }
         let p = idx.offset_to_position(text, byte_idx);
         assert_eq!(idx.position_to_offset(text, p), byte_idx);
     }
+    assert_eq!(
+        idx.position_to_offset(text, idx.offset_to_position(text, 6)),
+        5
+    );
+    assert_eq!(
+        idx.position_to_offset(text, idx.offset_to_position(text, 10)),
+        9
+    );
     assert_eq!(
         idx.position_to_offset(text, idx.offset_to_position(text, text.len())),
         text.len()
@@ -2466,4 +2483,430 @@ fn initialization_options_dql_end_to_end() {
             .and_then(JVal::as_str),
         Some("LK113")
     );
+}
+
+#[test]
+fn read_frame_eof_after_complete_header_line() {
+    let raw = b"Content-Length: 5\r\n";
+    let mut cursor = io::Cursor::new(raw.as_slice());
+    let err = read_frame(&mut cursor, 0).expect_err("EOF before blank line must fail");
+    assert_eq!(err.kind, RpcErrorKind::UnexpectedEof);
+}
+
+#[test]
+fn server_json_codec_edge_cases_and_escapes() {
+    let mut s = init_server(LanguageMode::Dtl);
+
+    // Escaped forward slash `\/` decodes to `/`.
+    let msg = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///a\/b.dtl","languageId":"dtl","version":1,"text":"1 + 2"}}}"#;
+    let out = s.handle_message(msg);
+    let val = parse_single_json(&out);
+    assert_eq!(
+        val.get("params")
+            .and_then(|p| p.get("uri"))
+            .and_then(JVal::as_str),
+        Some("file:///a/b.dtl")
+    );
+
+    let bad_inputs = [
+        r#"{"a" 1}"#,
+        r#"{"jsonrpc":"2.0","method":"\uD83D\u0041"}"#,
+        r#"{"jsonrpc":"2.0","method":"\uD83D"}"#,
+        r#"{"jsonrpc":"2.0","method":"\uD83Dx"}"#,
+        r#""abc"#,
+        r#"{"a":-}"#,
+        r#"{"a":1.a}"#,
+        r#"{"a":1e+}"#,
+        r#"{"a":1e-}"#,
+        "[1 2]",
+        r#"{"a":1 "b":2}"#,
+    ];
+    for input in bad_inputs {
+        let out = s.handle_message(input);
+        assert_rpc_error(&out, -32700, &JVal::Null);
+    }
+
+    // Valid signed-exponent floats are parsed cleanly, then rejected as JSON-RPC ids.
+    for float_id in ["1e+2", "1e-12"] {
+        let req = format!(r#"{{"jsonrpc":"2.0","id":{float_id},"method":"shutdown"}}"#);
+        let out = s.handle_message(&req);
+        assert_rpc_error(&out, -32600, &JVal::Null);
+    }
+}
+
+#[test]
+fn server_malformed_notifications_and_multi_diagnostics() {
+    let mut s = init_server(LanguageMode::Dql);
+
+    // didOpen missing textDocument is ignored silently.
+    assert_empty(
+        &s.handle_message(r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{}}"#),
+    );
+
+    // Open a valid document producing two diagnostics at once.
+    let multi_text = "source orders -- a | b\n| filter price == null";
+    let open_out = s.handle_message(&did_open_msg("file:///m.dql", "dql", 1, multi_text));
+    let open_val = parse_single_json(&open_out);
+    let diags = open_val
+        .get("params")
+        .and_then(|p| p.get("diagnostics"))
+        .and_then(JVal::as_arr)
+        .expect("diagnostics array");
+    assert!(
+        diags.len() >= 2,
+        "expected at least 2 diagnostics, got: {diags:?}"
+    );
+    let codes: Vec<&str> = diags
+        .iter()
+        .filter_map(|d| d.get("code").and_then(JVal::as_str))
+        .collect();
+    assert!(codes.contains(&"comment_hides_steps"), "codes={codes:?}");
+    assert!(codes.contains(&"compared_with_null"), "codes={codes:?}");
+    let saved = s.diagnostics("file:///m.dql");
+
+    // didChange missing version or with non-array contentChanges is ignored silently.
+    let missing_ver = r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///m.dql"},"contentChanges":[{"text":"source orders"}]}}"#;
+    assert_empty(&s.handle_message(missing_ver));
+    assert_eq!(s.diagnostics("file:///m.dql"), saved);
+
+    let obj_changes = r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///m.dql","version":2},"contentChanges":{}}}"#;
+    assert_empty(&s.handle_message(obj_changes));
+    assert_eq!(s.diagnostics("file:///m.dql"), saved);
+}
+
+#[test]
+fn detect_doc_format_comment_only_and_extensionless_dql() {
+    assert_eq!(
+        detect_doc_format(LanguageMode::Dtl, "file:///a", "dtl", "-- comment\n"),
+        DocFormat::DtlExpr
+    );
+    assert_eq!(
+        detect_doc_format(LanguageMode::Dtl, "file:///a", "dtl", "   \t\n"),
+        DocFormat::DtlExpr
+    );
+    assert_eq!(
+        detect_doc_format(LanguageMode::Dql, "file:///query", "", ""),
+        DocFormat::DqlText
+    );
+    assert_eq!(
+        detect_doc_format(LanguageMode::Dql, "file:///query", "unknown", ""),
+        DocFormat::DqlText
+    );
+}
+
+#[test]
+fn initialization_options_records_use_sites_and_malformed_fields() {
+    let opts = r#"{
+        "dtlColumns": [
+            { "name": "x", "type": "int" },
+            { "name": "empty_rec", "type": { "record": [] } },
+            { "name": "rec", "type": { "record": [
+                { "name": "a", "type": "int" },
+                { "name": "b", "optional": true, "type": "string" }
+            ] } }
+        ],
+        "dtlUseSite": "computedColumn",
+        "hostFunctions": [
+            { "name": "clk_fn", "minArgs": 0, "maxArgs": 0, "takes": [], "returns": "int", "stability": "clock", "outsideService": "yes" },
+            { "name": "ext_fn", "minArgs": 0, "maxArgs": 0, "takes": [], "returns": "int", "stability": "stable", "outsideService": true },
+            { "name": "bad_takes_non_arr", "minArgs": 0, "maxArgs": 0, "takes": "int", "returns": "int", "stability": "stable" },
+            { "name": "bad_takes_ty", "minArgs": 0, "maxArgs": 0, "takes": ["nope"], "returns": "int", "stability": "stable" }
+        ]
+    }"#;
+    let (mut s, _) = init_server_with_opts(LanguageMode::Dtl, opts);
+
+    // Record types (empty and multi-field) are parsed and type-checked.
+    assert_empty(&s.open_document("file:///er_ok.dtl", "dtl", 1, "empty_rec"));
+    assert_non_empty(&s.open_document("file:///er_bad.dtl", "dtl", 1, "empty_rec.missing"));
+    assert_empty(&s.open_document("file:///rec_a.dtl", "dtl", 1, "rec.a + 1"));
+    assert_empty(&s.open_document("file:///rec_b.dtl", "dtl", 1, "rec.b"));
+    assert_non_empty(&s.open_document("file:///rec_bad.dtl", "dtl", 1, "rec.a + \"x\""));
+
+    // Malformed hostFunctions entries are ignored safely.
+    assert_non_empty(&s.open_document("file:///ht1.dtl", "dtl", 1, "bad_takes_non_arr()"));
+    assert_non_empty(&s.open_document("file:///ht2.dtl", "dtl", 1, "bad_takes_ty()"));
+
+    // Non-bool outsideService on savedFunction defaults to false (blocks ext_fn).
+    let saved_opts = r#"{
+        "dtlUseSite": { "savedFunction": { "outsideService": 1 } },
+        "hostFunctions": [
+            { "name": "ext_fn", "minArgs": 0, "maxArgs": 0, "takes": [], "returns": "int", "stability": "stable", "outsideService": true }
+        ]
+    }"#;
+    let (mut s_saved, _) = init_server_with_opts(LanguageMode::Dtl, saved_opts);
+    assert_non_empty(&s_saved.open_document("file:///ext.dtl", "dtl", 1, "ext_fn()"));
+
+    // Exercise every string dtlUseSite variant plus an unknown string.
+    let site_cases = [
+        ("filter", "x + 1", Some("not_a_condition")),
+        ("computedColumn", "x + 1", None),
+        ("storedColumn", "clk_fn()", Some("not_stable")),
+        ("check", "x + 1", Some("not_a_condition")),
+        ("bound", "x > 0", None),
+        ("index", "clk_fn()", Some("not_stable")),
+        ("accessRule", "x == 1", None),
+        ("backgroundJob", "clk_fn()", None),
+        ("bogus", "x + 1", None),
+    ];
+    for (site, expr, expected_code) in site_cases {
+        let site_opts = format!(
+            r#"{{
+                "dtlColumns": [{{ "name": "x", "type": "int" }}],
+                "dtlUseSite": "{site}",
+                "hostFunctions": [
+                    {{ "name": "clk_fn", "minArgs": 0, "maxArgs": 0, "takes": [], "returns": "int", "stability": "clock", "outsideService": false }}
+                ]
+            }}"#
+        );
+        let (mut s_site, _) = init_server_with_opts(LanguageMode::Dtl, &site_opts);
+        let diags = s_site.open_document("file:///site.dtl", "dtl", 1, expr);
+        assert_eq!(
+            diags.first().and_then(|d| d.code.as_deref()),
+            expected_code,
+            "site={site}, expr={expr}, diags={diags:?}"
+        );
+    }
+}
+
+#[test]
+fn diagnostics_too_deep_redacted_and_dtl_check_suggestion() {
+    let mut s = Server::new(
+        LanguageMode::Dtl,
+        WorkspaceContext {
+            redact_values: true,
+            ..WorkspaceContext::default()
+        },
+    );
+    let deep = format!("{}{}", "(".repeat(260), ")".repeat(260));
+    let deep_diags = s.open_document("file:///deep.dtl", "dtl", 1, &deep);
+    let deep_diag = first_diag(&deep_diags);
+    assert_eq!(deep_diag.code.as_deref(), Some("too_deep"));
+    assert_eq!(deep_diag.message, "expression nesting exceeds limit");
+
+    let sugg_ctx = WorkspaceContext {
+        dtl_columns: vec![ColumnSpec {
+            name: "count".to_string(),
+            ty: DtlType::Int,
+        }],
+        dtl_use_site: Some(UseSite::ComputedColumn),
+        ..WorkspaceContext::default()
+    };
+    let mut s_sugg = Server::new(LanguageMode::Dtl, sugg_ctx.clone());
+    let diags = s_sugg.open_document("file:///typo.dtl", "dtl", 1, "cont");
+    let diag = first_diag(&diags);
+    assert_eq!(diag.code.as_deref(), Some("undefined_var"));
+    assert!(
+        diag.message.contains("count"),
+        "expected suggestion mentioning 'count', got: {}",
+        diag.message
+    );
+
+    s_sugg.set_context(WorkspaceContext {
+        redact_values: true,
+        ..sugg_ctx
+    });
+    let redacted_diags = s_sugg.diagnostics("file:///typo.dtl");
+    let redacted = first_diag(&redacted_diags);
+    assert_eq!(redacted.code.as_deref(), Some("undefined_var"));
+    assert!(
+        !redacted.message.contains("count") && !redacted.message.contains("cont"),
+        "expected names scrubbed, got: {}",
+        redacted.message
+    );
+}
+
+struct BodyFailingReader {
+    head: &'static [u8],
+    pos: usize,
+}
+
+impl Read for BodyFailingReader {
+    fn read(&mut self, _out: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::new(ErrorKind::BrokenPipe, "body read failed"))
+    }
+}
+
+impl BufRead for BodyFailingReader {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.pos < self.head.len() {
+            return Ok(&self.head[self.pos..]);
+        }
+        Err(io::Error::new(ErrorKind::BrokenPipe, "body read failed"))
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.pos = (self.pos + amt).min(self.head.len());
+    }
+}
+
+#[test]
+fn read_frame_body_io_error_and_closed_stdout() {
+    let mut reader = BodyFailingReader {
+        head: b"Content-Length: 5\r\n\r\nab",
+        pos: 0,
+    };
+    let err = read_frame(&mut reader, 0).expect_err("mid-body I/O error must fail");
+    assert_eq!(err.kind, RpcErrorKind::Io);
+
+    let exe = std::env::current_exe().expect("current_exe");
+    let mut child = Command::new(exe)
+        .args(["--exact", "run_stdio_child_entry", "--nocapture"])
+        .env(STDIO_CHILD_ENV, "dql-ready")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn child test binary");
+
+    let mut stderr_reader = io::BufReader::new(child.stderr.take().expect("stderr pipe"));
+    let mut ready_line = String::new();
+    let mut ready = false;
+    while stderr_reader
+        .read_line(&mut ready_line)
+        .expect("read stderr")
+        > 0
+    {
+        if ready_line.trim() == "CHILD_READY" {
+            ready = true;
+            break;
+        }
+        ready_line.clear();
+    }
+    assert!(ready, "child did not emit CHILD_READY before blocking");
+
+    drop(child.stdout.take());
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&frame_bytes(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        ));
+        let _ = stdin.flush();
+    }
+    let mut rest_stderr = String::new();
+    stderr_reader
+        .read_to_string(&mut rest_stderr)
+        .expect("read remaining stderr");
+    let status = child.wait().expect("wait child");
+    assert!(
+        rest_stderr.contains("CHILD_RESULT=ERR:Io:"),
+        "expected Io error on closed stdout, status={status:?}, stderr={rest_stderr}"
+    );
+}
+
+#[test]
+fn server_json_codec_literals_unicode_and_control_escaping() {
+    let mut s = init_server(LanguageMode::Dtl);
+
+    let bad_inputs = [
+        "tru",
+        "fals",
+        "nul",
+        r#""\u12""#,
+        "\"\\uaéé\"",
+        r#""\"#,
+        r#""\uZZZZ""#,
+        r#""\uD83D\uZZZZ""#,
+        r#""\uDC00""#,
+        r#"{"a":1,"b" 2}"#,
+    ];
+    for input in bad_inputs {
+        let out = s.handle_message(input);
+        assert_rpc_error(&out, -32700, &JVal::Null);
+    }
+
+    // Control characters below 0x20 are emitted as \uXXXX escapes in outbound JSON.
+    let msg = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///a\u0001b.dtl","languageId":"dtl","version":1,"text":"1 + 2"}}}"#;
+    let out = s.handle_message(msg);
+    assert_eq!(out.len(), 1);
+    assert!(
+        out[0].contains(r#""uri":"file:///a\u0001b.dtl""#),
+        "expected control char escaped in outbound JSON, got: {}",
+        out[0]
+    );
+}
+
+#[test]
+fn server_missing_and_negative_position_params() {
+    let mut s = init_server(LanguageMode::Dql);
+    let bad_calls = [
+        r#"{"jsonrpc":"2.0","id":10,"method":"textDocument/semanticTokens/full"}"#,
+        r#"{"jsonrpc":"2.0","id":10,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///u.dql"},"position":{"character":0}}}"#,
+        r#"{"jsonrpc":"2.0","id":10,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///u.dql"},"position":{"line":-1,"character":0}}}"#,
+        r#"{"jsonrpc":"2.0","id":10,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///u.dql"},"position":{"line":0}}}"#,
+        r#"{"jsonrpc":"2.0","id":10,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///u.dql"},"position":{"line":0,"character":"x"}}}"#,
+        r#"{"jsonrpc":"2.0","id":10,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///u.dql"},"position":{"line":0,"character":-1}}}"#,
+    ];
+    for msg in bad_calls {
+        let out = s.handle_message(msg);
+        assert_rpc_error(&out, -32602, &JVal::Int(10));
+    }
+}
+
+#[test]
+fn initialization_options_malformed_specs_and_limits_fall_back_safely() {
+    let opts = r#"{
+        "tables": [
+            { "name": 123 }
+        ],
+        "dtlColumns": [
+            {},
+            { "name": 123, "type": "int" },
+            { "name": "no_ty" },
+            { "name": "bad_obj", "type": { "record": "nope" } },
+            { "name": "bad_rec1", "type": { "record": [{}] } },
+            { "name": "bad_rec2", "type": { "record": [{ "name": 1, "type": "int" }] } },
+            { "name": "bad_rec3", "type": { "record": [{ "name": "f" }] } },
+            { "name": "bad_rec4", "type": { "record": [{ "name": "a", "type": "int" }, {}] } },
+            { "name": "ok_col", "type": "int" }
+        ],
+        "dtlUseSite": { "other": 1 },
+        "hostFunctions": [
+            {},
+            { "name": 123, "stability": "stable" },
+            { "name": "f1" },
+            { "name": "f2", "stability": 1 },
+            { "name": "f3", "stability": "stable" },
+            { "name": "f4", "stability": "stable", "minArgs": "x" },
+            { "name": "f5", "stability": "stable", "minArgs": 0, "maxArgs": "x" },
+            { "name": "f6", "stability": "stable", "minArgs": 0, "maxArgs": null },
+            { "name": "f7", "stability": "stable", "minArgs": 0, "maxArgs": 0, "takes": [] },
+            { "name": "f8", "stability": "stable", "minArgs": 0, "maxArgs": 0, "takes": [], "returns": "nope" }
+        ],
+        "maxMessageBytes": "bad",
+        "parseLimits": { "maxBytes": "bad", "maxDepth": 8, "maxTextDepth": 4 },
+        "textLimits": { "maxBytes": "bad", "maxPipeDepth": 4, "maxConditionDepth": 8 },
+        "docLimits": { "maxBytes": "bad", "maxYamlExpandedBytes": 64, "maxDocDepth": 8 },
+        "planLimits": { "maxSteps": "bad", "maxPipeDepth": 4, "maxConditionDepth": 8 }
+    }"#;
+    let (mut s_dtl, _) = init_server_with_opts(LanguageMode::Dtl, opts);
+    // Invalid dtlUseSite object leaves standalone mode active; valid parse falls back to default limits.
+    assert_empty(&s_dtl.open_document("file:///ok.dtl", "dtl", 1, "ok_col + 1"));
+    assert_non_empty(&s_dtl.open_document("file:///f8.dtl", "dtl", 1, "f8()"));
+
+    // Exercise remaining missing/invalid limit fields.
+    let partial_limits = [
+        r#"{"parseLimits":{"maxDepth":8,"maxTextDepth":4}}"#,
+        r#"{"parseLimits":{"maxBytes":100,"maxTextDepth":4}}"#,
+        r#"{"parseLimits":{"maxBytes":100,"maxDepth":"x","maxTextDepth":4}}"#,
+        r#"{"parseLimits":{"maxBytes":100,"maxDepth":8}}"#,
+        r#"{"parseLimits":{"maxBytes":100,"maxDepth":8,"maxTextDepth":"x"}}"#,
+        r#"{"textLimits":{"maxPipeDepth":4,"maxConditionDepth":8}}"#,
+        r#"{"textLimits":{"maxBytes":100,"maxConditionDepth":8}}"#,
+        r#"{"textLimits":{"maxBytes":100,"maxPipeDepth":"x","maxConditionDepth":8}}"#,
+        r#"{"textLimits":{"maxBytes":100,"maxPipeDepth":4}}"#,
+        r#"{"textLimits":{"maxBytes":100,"maxPipeDepth":4,"maxConditionDepth":"x"}}"#,
+        r#"{"docLimits":{"maxYamlExpandedBytes":64,"maxDocDepth":8}}"#,
+        r#"{"docLimits":{"maxBytes":100,"maxDocDepth":8}}"#,
+        r#"{"docLimits":{"maxBytes":100,"maxYamlExpandedBytes":"x","maxDocDepth":8}}"#,
+        r#"{"docLimits":{"maxBytes":100,"maxYamlExpandedBytes":64}}"#,
+        r#"{"docLimits":{"maxBytes":100,"maxYamlExpandedBytes":64,"maxDocDepth":"x"}}"#,
+        r#"{"planLimits":{"maxPipeDepth":4,"maxConditionDepth":8}}"#,
+        r#"{"planLimits":{"maxSteps":5,"maxConditionDepth":8}}"#,
+        r#"{"planLimits":{"maxSteps":5,"maxPipeDepth":"x","maxConditionDepth":8}}"#,
+        r#"{"planLimits":{"maxSteps":5,"maxPipeDepth":4}}"#,
+        r#"{"planLimits":{"maxSteps":5,"maxPipeDepth":4,"maxConditionDepth":"x"}}"#,
+    ];
+    for limit_opt in partial_limits {
+        let (mut s_dql, _) = init_server_with_opts(LanguageMode::Dql, limit_opt);
+        assert_empty(&s_dql.open_document("file:///q.dql", "dql", 1, "source orders | limit 5"));
+    }
 }
