@@ -10,6 +10,9 @@ DTL and DQL in Rust, as crates you can use on their own. There is no language co
 | `crates/dql-sql` | Turns a plan into SQL |
 | `crates/dql-lsp` | Editor support |
 | `tools/rules` | Checks the rules in `rules.conf` |
+| `go/dtl` | Go module for DTL (and `go/dtl/cmd/dtl-lsp`) |
+| `go/dql` | Go module for DQL (and `go/dql/cmd/dql-lsp`) |
+| `go/langserver` | Go adapter for language servers |
 
 ## Check your work
 

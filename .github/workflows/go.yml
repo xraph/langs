@@ -1,0 +1,44 @@
+name: go
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'go/**'
+      - '.github/workflows/go.yml'
+  pull_request:
+    paths:
+      - 'go/**'
+      - '.github/workflows/go.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+      - name: test dtl
+        working-directory: go/dtl
+        run: go test -race ./...
+      - name: test dtl-lsp
+        working-directory: go/dtl/cmd/dtl-lsp
+        run: go test -race ./...
+      - name: test dql
+        working-directory: go/dql
+        run: go test -race ./...
+      - name: test dql-lsp
+        working-directory: go/dql/cmd/dql-lsp
+        run: go test -race ./...
+      - name: test langserver
+        working-directory: go/langserver
+        run: go test -race ./...
+      - name: test dtl benchmarks parity
+        working-directory: go/dtl/benchmarks
+        env:
+          GOWORK: 'off'
+        run: go test -run TestParity ./...
