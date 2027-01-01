@@ -2528,6 +2528,8 @@ fn mutation_killers_lexer() {
         r#"source a | where x == json {"a": "x\\\"y|z", "b": [1, {"c": "d|e"}], "a": 1} | badstep"#,
         r#"source a | where x == json {"a": "end\\", "b": "|", "c": {"d": "|"}, "a": 1} | badstep"#,
         r#"source a | where x == json [{"a": "x|y", "a": 1}] | badstep"#,
+        r#"source a | where x == json {"a": "} | ( ", "a": 1} | badstep"#,
+        r#"source a | where x == json {"a": {"b": 1}, (, "a": 1} | badstep"#,
     ] {
         let errs = read_text(input, &TextLimits::CRATE).unwrap_err();
         assert_eq!(errs.len(), 2, "input: {input}, got {errs:?}");
@@ -2624,13 +2626,23 @@ fn mutation_killers_parser() {
         "source a | set x = json".find("json")
     );
 
-    // parse_order treats backticked `col` without `expr` keyword as a field name.
+    // parse_order treats backticked `col` without `expr` keyword as a field name, and rejects `sort x `col``.
     let sort_bt = expect_ok("source a | sort `col`");
     assert!(matches!(
         &sort_bt.plan.pipe[0].step,
         Step::Sort { by }
             if matches!(&by[0].target, dql_lang::OrderTarget::Field(f) if f == "col")
     ));
+    let sort_x_bt = expect_err_kind("source a | sort x `col`", ErrorKind::Unexpected);
+    assert_eq!(
+        sort_x_bt[0].at,
+        Some(Place::Text(dql_lang::Span {
+            line: 1,
+            column: 19,
+            length: 5,
+            offset: 18,
+        }))
+    );
 
     // parse_condition decrements depth on exiting `not` and `(...)` frames.
     let seq_nots = format!(
