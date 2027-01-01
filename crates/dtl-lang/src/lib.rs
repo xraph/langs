@@ -5,15 +5,24 @@ use std::fmt;
 
 mod builtins_sig;
 mod check;
+mod format;
 mod lexer;
 mod parser;
 mod types;
+mod value;
 
 pub use check::{
     CheckError, CheckErrorKind, CheckOptions, CheckStage, CheckedInfo, ColumnSpec, FreeName,
     HostFunctionSpec, check_file, check_file_as, check_standalone, check_with_schema,
 };
+pub use format::{format_container_value, format_datetime, format_decimal, format_value};
 pub use types::{DataDep, DtlType, Stability, UseSite};
+pub use value::{
+    DateTimeValue, DtlDecimal, EqAccess, FunctionRef, RuntimeError, RuntimeErrorKind, TriBool,
+    UnknownReason, Value, dtl_cmp, dtl_cmp_access, dtl_cmp_access_with_budget, dtl_eq,
+    dtl_eq_access, dtl_eq_access_with_budget, dtl_eq_with_budget, dtl_sort_cmp,
+    scan_unknown_with_budget,
+};
 
 /// A 1-based line, 1-based UTF-8 byte column, and 0-based byte offset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
