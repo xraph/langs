@@ -2,13 +2,21 @@
 
 mod catalogue;
 mod check;
+mod classic;
+mod doc_read;
+mod doc_write;
 mod error;
+mod json_codec;
 mod normalize;
 mod plan;
+mod schema_gen;
 mod types;
+mod yaml_codec;
 
 pub use catalogue::{StepInfo, StepKind, catalogue};
 pub use check::PlanLimits;
+pub use doc_read::{DocLimits, ReadDocument, UnknownKeyPolicy, read_json, read_yaml};
+pub use doc_write::{write_json, write_yaml};
 pub use error::{DqlError, ErrorKind, Place, Span, Warning, WarningKind};
 pub use plan::{
     AggSpec, AsofDir, AssertScope, CallArg, CallMode, CastSpec, CheckedPlan, ComputeSource,
@@ -18,6 +26,7 @@ pub use plan::{
     TransformItem, Viz, WalkBudget, WalkDir, WalkOptions, WalkSource, WalkStart, WalkStep,
     WriteHead,
 };
+pub use schema_gen::{json_schema, step_reference_markdown};
 pub use types::{
     CastErrorMode, CastType, ColumnOrigin, CompareOp, Condition, Expr, InList, Interval, Literal,
     NullsOrder, Operand, OrderKey, OrderTarget, ParamDecl, ParamOr, ParamType, Point, SortDir,
