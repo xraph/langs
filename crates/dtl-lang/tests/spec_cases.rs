@@ -357,15 +357,21 @@ struct ExpectedParseErr<'a> {
 }
 
 fn expected_parse_error(case: &BTreeMap<String, Json>) -> Option<ExpectedParseErr<'_>> {
-    let outcome = match case.get("rust") {
-        Some(Json::Null) | None => case.get("go"),
-        Some(val) => Some(val),
-    }?;
+    let (outcome, want_stage) = match case.get("rust") {
+        Some(Json::Null) | None => match case.get("go") {
+            Some(Json::Null) | None => (case.get("lotaki")?, "save"),
+            Some(val) => (val, "parse"),
+        },
+        Some(val) => (val, "parse"),
+    };
     let err = outcome.as_object()?.get("error")?.as_object()?;
-    if err.get("stage")?.as_str()? != "parse" {
+    if err.get("stage")?.as_str()? != want_stage {
         return None;
     }
     let kind = err.get("kind")?.as_str()?;
+    if want_stage == "save" && kind != "syntax" {
+        return None;
+    }
     let line = err.get("line")?.as_u32()?;
     let column = err.get("column")?.as_u32()?;
     let correction = match err.get("correction") {
@@ -381,7 +387,21 @@ fn expected_parse_error(case: &BTreeMap<String, Json>) -> Option<ExpectedParseEr
     })
 }
 
-fn run_case(file_name: &str, case: &BTreeMap<String, Json>) -> Result<(), dtl_lang::ParseError> {
+fn schema_bool_columns(root: &BTreeMap<String, Json>) -> Vec<&str> {
+    root.get("columns")
+        .and_then(Json::as_object)
+        .map_or_default(|cols| {
+            cols.iter()
+                .filter_map(|(k, v)| (v.as_str() == Some("bool")).then_some(k.as_str()))
+                .collect()
+        })
+}
+
+fn run_case(
+    file_name: &str,
+    schema_bools: &[&str],
+    case: &BTreeMap<String, Json>,
+) -> Result<(), dtl_lang::ParseError> {
     let source = case
         .get("source")
         .and_then(Json::as_str)
@@ -398,11 +418,15 @@ fn run_case(file_name: &str, case: &BTreeMap<String, Json>) -> Result<(), dtl_la
             .collect();
         return parse_expr_with_bools(source, &ParseLimits::CRATE, &bools).map(|_| ());
     }
+    if file_name == "schema.json" && !schema_bools.is_empty() {
+        return parse_expr_with_bools(source, &ParseLimits::CRATE, schema_bools).map(|_| ());
+    }
     parse_expr(source, &ParseLimits::CRATE).map(|_| ())
 }
 
 fn check_case(
     file_name: &str,
+    schema_bools: &[&str],
     case: &BTreeMap<String, Json>,
     failures: &mut BTreeMap<String, Vec<String>>,
 ) {
@@ -410,7 +434,7 @@ fn check_case(
         .get("name")
         .and_then(Json::as_str)
         .unwrap_or("<unnamed>");
-    let result = run_case(file_name, case);
+    let result = run_case(file_name, schema_bools, case);
     match (expected_parse_error(case), result) {
         (Some(exp), Err(err)) => {
             if err.kind.name() != exp.kind
@@ -555,6 +579,11 @@ fn all_spec_case_files_match_parser() {
             .and_then(|s| s.to_str())
             .expect("utf-8 file name");
         let root = load_case_file(&path);
+        let schema_bools = if file_name == "schema.json" {
+            schema_bool_columns(&root)
+        } else {
+            Vec::new()
+        };
         top_fn_sources += check_top_functions(file_name, &root, &mut failures);
 
         if let Some(rules) = root.get("rules").and_then(Json::as_array) {
@@ -578,7 +607,7 @@ fn all_spec_case_files_match_parser() {
                 .as_object()
                 .unwrap_or_else(|| panic!("{file_name}: case must be object"));
             case_fn_sources += check_case_functions(file_name, case, &mut failures);
-            check_case(file_name, case, &mut failures);
+            check_case(file_name, &schema_bools, case, &mut failures);
         }
     }
 
@@ -659,13 +688,25 @@ fn leftover_without_bools_and_standalone_file_errors() {
         let root = load_case_file(&dir.join(file_name));
         let list = root.get("cases").and_then(Json::as_array).expect("cases");
         let mut errs = Vec::new();
+        let mut schema_syntax_checked = 0usize;
         for entry in list {
             let case = entry.as_object().expect("case");
             let name = case.get("name").and_then(Json::as_str).expect("name");
             let source = case.get("source").and_then(Json::as_str).expect("source");
+            if file_name == "schema.json" && matches!(name, "leftover text" | "not in") {
+                let err = parse_expr(source, &ParseLimits::CRATE)
+                    .expect_err("schema syntax case must fail");
+                assert_eq!(err.kind, ParseErrorKind::Syntax);
+                assert_eq!(err.correction, None, "no bools for {name}");
+                schema_syntax_checked += 1;
+                continue;
+            }
             if let Err(err) = parse_expr(source, &ParseLimits::CRATE) {
                 errs.push(format!("{name}: {err}"));
             }
+        }
+        if file_name == "schema.json" {
+            assert_eq!(schema_syntax_checked, 2);
         }
         assert!(
             errs.is_empty(),

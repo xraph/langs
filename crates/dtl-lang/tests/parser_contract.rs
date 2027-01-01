@@ -537,7 +537,15 @@ fn literals_escapes_and_interpolations() {
     let unterm = parse_err("\"abc");
     assert_eq!((unterm.pos.line, unterm.pos.column), (1, 5));
     let unterm_interp = parse_err("\"a{1");
-    assert_eq!((unterm_interp.pos.line, unterm_interp.pos.column), (1, 6));
+    assert_eq!((unterm_interp.pos.line, unterm_interp.pos.column), (1, 5));
+    let unterm_interp_quoted = parse_err("\"a{1\"");
+    assert_eq!(
+        (
+            unterm_interp_quoted.pos.line,
+            unterm_interp_quoted.pos.column
+        ),
+        (1, 6)
+    );
 }
 
 #[test]
@@ -937,13 +945,19 @@ fn leftover_hints_and_corrections() {
         ("true AND false", "and"),
         ("not a == 1 AND b == 2", "and"),
         ("a IN xs", "in"),
-        ("NOT (a in xs)", "not"),
+        ("NOT a in xs", "not"),
         ("a == 1 And b == 2", "and"),
     ] {
         let err = parse_err(src);
         assert_eq!(err.kind, ParseErrorKind::Syntax);
         assert_eq!(err.correction.as_deref(), Some(expected_corr), "src={src}");
     }
+
+    let (call_ast, call_root) = must_expr("NOT (a in xs)");
+    assert!(matches!(
+        node(&call_ast, call_root),
+        ExprKind::Call { func, .. } if func.path == vec!["NOT"]
+    ));
 
     let file_ok_corr = file_err("fn f(a: bool, b: bool) -> bool => a AND b");
     assert_eq!(file_ok_corr.correction.as_deref(), Some("and"));
@@ -977,7 +991,7 @@ fn depth_limits_all_forms() {
         format!("{}1{}", "{a: ".repeat(8), "}".repeat(8)),
         format!("{}true", "!".repeat(8)),
         format!("{}true", "not ".repeat(8)),
-        format!("{}1", "-".repeat(8)),
+        format!("{}1", "- ".repeat(8)),
         format!("{}1", "if t then ".repeat(8)),
         format!("{}1", "try ".repeat(8)),
         format!("{}1", "raise ".repeat(8)),
@@ -1027,13 +1041,13 @@ fn utf8_positions_and_expr_spans() {
         }
     );
 
-    let err_lines = parse_err("a\nb\r\nc\rd @");
+    let err_lines = parse_err("a +\nb +\r\nc +\rd @");
     assert_eq!(
         err_lines.pos,
         Pos {
             line: 4,
             column: 4,
-            offset: 10,
+            offset: 16,
         }
     );
 
