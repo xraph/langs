@@ -683,6 +683,16 @@ impl Ast {
         self.exprs[id.0 as usize].1
     }
 
+    pub(crate) fn expr_at(&self, id: ExprId) -> (&ExprKind, Span) {
+        let (kind, span) = &self.exprs[id.0 as usize];
+        (kind, *span)
+    }
+
+    pub(crate) fn stmt_at(&self, id: StmtId) -> (&Stmt, Span) {
+        let (stmt, span) = &self.stmts[id.0 as usize];
+        (stmt, *span)
+    }
+
     pub(crate) fn ty_span(&self, id: TypeId) -> Span {
         self.types[id.0 as usize].1
     }

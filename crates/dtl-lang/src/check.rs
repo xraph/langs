@@ -257,7 +257,6 @@ enum Frame<'a> {
     Block {
         stmts: Vec<StmtId>,
         idx: usize,
-        has_value: bool,
     },
     RestoreScope {
         undo_mark: usize,
@@ -277,6 +276,12 @@ enum Frame<'a> {
     MergeTwo(ExprId),
     PopPushConst(ExprId, DtlType),
     TruncateConst(usize, ExprId, DtlType),
+    Op(OpFrame),
+    Mid(MidFrame),
+    Tail(TailFrame<'a>),
+}
+
+enum OpFrame {
     BinLhs {
         op: BinOp,
         lhs: ExprId,
@@ -323,6 +328,9 @@ enum Frame<'a> {
         id: ExprId,
         span: Span,
     },
+}
+
+enum MidFrame {
     ListDone {
         spread_flags: Vec<bool>,
         id: ExprId,
@@ -344,6 +352,9 @@ enum Frame<'a> {
         id: ExprId,
         guard: Option<(String, bool)>,
     },
+}
+
+enum TailFrame<'a> {
     MatchDone {
         count: usize,
         id: ExprId,
@@ -669,21 +680,19 @@ impl<'a> Checker<'a> {
         uses_len: usize,
         prev_declared: Option<BTreeSet<String>>,
     ) {
-        while self.undo.len() > undo_mark {
-            if let Some(entry) = self.undo.pop() {
-                match entry {
-                    Undo::Var(n, Some(ty)) => {
-                        self.vars.insert(n, ty);
-                    }
-                    Undo::Var(n, None) => {
-                        self.vars.remove(&n);
-                    }
-                    Undo::Lambda(n, Some(l)) => {
-                        self.lambdas.insert(n, l);
-                    }
-                    Undo::Lambda(n, None) => {
-                        self.lambdas.remove(&n);
-                    }
+        for entry in self.undo.drain(undo_mark..).rev() {
+            match entry {
+                Undo::Var(n, Some(ty)) => {
+                    self.vars.insert(n, ty);
+                }
+                Undo::Var(n, None) => {
+                    self.vars.remove(&n);
+                }
+                Undo::Lambda(n, Some(l)) => {
+                    self.lambdas.insert(n, l);
+                }
+                Undo::Lambda(n, None) => {
+                    self.lambdas.remove(&n);
                 }
             }
         }
@@ -715,11 +724,7 @@ impl<'a> Checker<'a> {
             match frame {
                 Frame::Expr(id) => self.step_expr(id, frames, vals)?,
                 Frame::Stmt(id) => self.step_stmt(id, frames),
-                Frame::Block {
-                    stmts,
-                    idx,
-                    has_value,
-                } => self.step_block(stmts, idx, has_value, frames, vals),
+                Frame::Block { stmts, idx } => self.step_block(stmts, idx, frames, vals),
                 Frame::RestoreScope {
                     undo_mark,
                     uses_len,
@@ -763,42 +768,44 @@ impl<'a> Checker<'a> {
                     vals.truncate(vals.len().saturating_sub(count));
                     self.record_and_push(id, ty, vals);
                 }
-                other => self.step_op_or_compound(other, frames, vals)?,
+                Frame::Op(op) => self.step_op_frame(op, frames, vals)?,
+                Frame::Mid(mid) => self.step_mid_frame(mid, frames, vals)?,
+                Frame::Tail(tail) => self.step_tail_frame(tail, frames, vals)?,
             }
         }
         Ok(())
     }
 
-    fn step_op_or_compound(
+    fn step_op_frame(
         &mut self,
-        frame: Frame<'a>,
+        op_frame: OpFrame,
         frames: &mut Vec<Frame<'a>>,
         vals: &mut Vec<DtlType>,
     ) -> Result<(), CheckError> {
-        match frame {
-            Frame::BinLhs { op, lhs, rhs, id } => {
+        match op_frame {
+            OpFrame::BinLhs { op, lhs, rhs, id } => {
                 self.step_bin_lhs(op, lhs, rhs, id, frames, vals)?;
             }
-            Frame::BinDone { op, lhs, rhs, id } => {
+            OpFrame::BinDone { op, lhs, rhs, id } => {
                 let (r, l) = (pop_val(vals), pop_val(vals));
                 let res = self.check_binary(op, lhs, rhs, l, r)?;
                 self.record_and_push(id, res, vals);
             }
-            Frame::CmpLhs { op, lhs, rhs, id } => {
-                frames.push(Frame::CmpDone { op, lhs, rhs, id });
+            OpFrame::CmpLhs { op, lhs, rhs, id } => {
+                frames.push(Frame::Op(OpFrame::CmpDone { op, lhs, rhs, id }));
                 frames.push(Frame::Expr(rhs));
             }
-            Frame::CmpDone { op, lhs, rhs, id } => {
+            OpFrame::CmpDone { op, lhs, rhs, id } => {
                 let (r, l) = (pop_val(vals), pop_val(vals));
                 let res = self.check_compare(op, lhs, rhs, &l, &r)?;
                 self.record_and_push(id, res, vals);
             }
-            Frame::UnaryDone { op, id, span } => {
+            OpFrame::UnaryDone { op, id, span } => {
                 let ty = pop_val(vals);
                 let res = self.check_unary(op, ty, span.start)?;
                 self.record_and_push(id, res, vals);
             }
-            Frame::FieldDone {
+            OpFrame::FieldDone {
                 name,
                 optional,
                 id,
@@ -808,21 +815,20 @@ impl<'a> Checker<'a> {
                 let res = self.check_field(&base, &name, optional, span.start)?;
                 self.record_and_push(id, res, vals);
             }
-            Frame::IndexBase {
+            OpFrame::IndexBase {
                 index,
                 optional,
                 id,
                 span,
             } => {
-                frames.push(Frame::IndexDone { optional, id, span });
+                frames.push(Frame::Op(OpFrame::IndexDone { optional, id, span }));
                 frames.push(Frame::Expr(index));
             }
-            Frame::IndexDone { optional, id, span } => {
+            OpFrame::IndexDone { optional, id, span } => {
                 let (idx_ty, base) = (pop_val(vals), pop_val(vals));
                 let res = self.check_index(&base, &idx_ty, optional, span.start)?;
                 self.record_and_push(id, res, vals);
             }
-            other => self.step_compound_frame(other, frames, vals)?,
         }
         Ok(())
     }
@@ -831,18 +837,17 @@ impl<'a> Checker<'a> {
         &self,
         stmts: Vec<StmtId>,
         idx: usize,
-        has_value: bool,
         frames: &mut Vec<Frame<'a>>,
         vals: &mut Vec<DtlType>,
     ) {
         if let Some(&stmt_id) = stmts.get(idx) {
-            let is_expr = matches!(self.ast.stmt(stmt_id), Some((Stmt::Expr(_), _)));
-            let is_ret = matches!(self.ast.stmt(stmt_id), Some((Stmt::Return { .. }, _)));
+            let stmt = self.ast.stmt_at(stmt_id).0;
+            let is_expr = matches!(stmt, Stmt::Expr(_));
+            let is_ret = matches!(stmt, Stmt::Return { .. });
             if idx + 1 < stmts.len() && !is_ret {
                 frames.push(Frame::Block {
                     stmts,
                     idx: idx + 1,
-                    has_value: is_expr,
                 });
                 if is_expr {
                     frames.push(Frame::Discard);
@@ -851,19 +856,19 @@ impl<'a> Checker<'a> {
                 vals.push(DtlType::Null);
             }
             frames.push(Frame::Stmt(stmt_id));
-        } else if !has_value {
+        } else {
             vals.push(DtlType::Null);
         }
     }
 
-    fn step_compound_frame(
+    fn step_mid_frame(
         &mut self,
-        frame: Frame<'a>,
+        mid: MidFrame,
         frames: &mut Vec<Frame<'a>>,
         vals: &mut Vec<DtlType>,
     ) -> Result<(), CheckError> {
-        match frame {
-            Frame::ListDone { spread_flags, id } => {
+        match mid {
+            MidFrame::ListDone { spread_flags, id } => {
                 let start = vals.len().saturating_sub(spread_flags.len());
                 let mut elem: Option<DtlType> = None;
                 for (ty, spread) in vals.drain(start..).zip(spread_flags) {
@@ -879,7 +884,7 @@ impl<'a> Checker<'a> {
                     vals,
                 );
             }
-            Frame::LetDone {
+            MidFrame::LetDone {
                 name,
                 value,
                 body,
@@ -903,7 +908,7 @@ impl<'a> Checker<'a> {
                     self.bind_lambda(name.name, lam);
                 }
             }
-            Frame::IfCond {
+            MidFrame::IfCond {
                 cond,
                 then_b,
                 else_b,
@@ -917,17 +922,17 @@ impl<'a> Checker<'a> {
                     .mode
                     .site()
                     .and_then(|_| extract_null_guard(self.ast, cond));
-                frames.push(Frame::IfThen {
+                frames.push(Frame::Mid(MidFrame::IfThen {
                     else_b,
                     id,
                     guard: guard.clone(),
-                });
+                }));
                 if let Some((ref name, true)) = guard {
                     self.push_narrowed(name, frames);
                 }
                 frames.push(Frame::Expr(then_b));
             }
-            Frame::IfThen { else_b, id, guard } => {
+            MidFrame::IfThen { else_b, id, guard } => {
                 if let Some(else_id) = else_b {
                     frames.push(Frame::MergeTwo(id));
                     if let Some((ref name, false)) = guard {
@@ -939,19 +944,18 @@ impl<'a> Checker<'a> {
                     self.record_and_push(id, ty.make_nullable(), vals);
                 }
             }
-            other => self.step_tail_frame(other, frames, vals)?,
         }
         Ok(())
     }
 
     fn step_tail_frame(
         &mut self,
-        frame: Frame<'a>,
+        tail: TailFrame<'a>,
         frames: &mut Vec<Frame<'a>>,
         vals: &mut Vec<DtlType>,
     ) -> Result<(), CheckError> {
-        match frame {
-            Frame::MatchDone { count, id } => {
+        match tail {
+            TailFrame::MatchDone { count, id } => {
                 let start = vals.len().saturating_sub(count);
                 let res = vals
                     .drain(start..)
@@ -959,7 +963,7 @@ impl<'a> Checker<'a> {
                     .unwrap_or(DtlType::Null);
                 self.record_and_push(id, res, vals);
             }
-            Frame::TryBody { catch_b, id } => {
+            TailFrame::TryBody { catch_b, id } => {
                 if let Some(catch_id) = catch_b {
                     frames.push(Frame::MergeTwo(id));
                     frames.push(Frame::Expr(catch_id));
@@ -968,7 +972,7 @@ impl<'a> Checker<'a> {
                     self.record_and_push(id, ty.make_nullable(), vals);
                 }
             }
-            Frame::ForList {
+            TailFrame::ForList {
                 item,
                 index,
                 body,
@@ -980,7 +984,7 @@ impl<'a> Checker<'a> {
                 } else {
                     DtlType::Any
                 };
-                frames.push(Frame::ForDone(id));
+                frames.push(Frame::Tail(TailFrame::ForDone(id)));
                 self.push_block_scope(frames);
                 self.block_declared.insert(item.name.clone());
                 self.bind_var(item.name, elem_ty);
@@ -990,13 +994,13 @@ impl<'a> Checker<'a> {
                 }
                 push_body(&body, frames);
             }
-            Frame::ForDone(id) => {
+            TailFrame::ForDone(id) => {
                 let ty = pop_val(vals);
                 self.record_and_push(id, DtlType::Array(Box::new(ty)), vals);
             }
-            Frame::PipeIn { stage, id } => self.step_pipe_in(stage, id, frames, vals)?,
-            Frame::CallNext(state) => self.step_call_next(state, frames),
-            Frame::CallArgDone(mut state) => {
+            TailFrame::PipeIn { stage, id } => self.step_pipe_in(stage, id, frames, vals)?,
+            TailFrame::CallNext(state) => self.step_call_next(state, frames),
+            TailFrame::CallArgDone(mut state) => {
                 let ty = pop_val(vals);
                 state.arg_tys.push(
                     if matches!(state.args.get(state.idx), Some(CallArg::Implicit { .. })) {
@@ -1006,9 +1010,9 @@ impl<'a> Checker<'a> {
                     },
                 );
                 state.idx += 1;
-                frames.push(Frame::CallNext(state));
+                frames.push(Frame::Tail(TailFrame::CallNext(state)));
             }
-            Frame::CallDone(state) => {
+            TailFrame::CallDone(state) => {
                 self.step_finish_call(
                     state.resolved,
                     &state.arg_tys,
@@ -1018,7 +1022,6 @@ impl<'a> Checker<'a> {
                     vals,
                 )?;
             }
-            _ => {}
         }
         Ok(())
     }
@@ -1034,14 +1037,14 @@ impl<'a> Checker<'a> {
         match stage {
             PipeStage::Call { func, args, span } => {
                 let resolved = self.resolve_call(&func, 1 + args.len())?;
-                frames.push(Frame::CallNext(Box::new(CallState {
+                frames.push(Frame::Tail(TailFrame::CallNext(Box::new(CallState {
                     resolved,
                     args,
                     idx: 0,
                     arg_tys: vec![input_ty],
                     span,
                     id,
-                })));
+                }))));
             }
             PipeStage::Expr(stage_expr) => {
                 frames.push(Frame::PopPushAny(id));
@@ -1053,14 +1056,14 @@ impl<'a> Checker<'a> {
 
     fn step_call_next(&mut self, state: Box<CallState<'a>>, frames: &mut Vec<Frame<'a>>) {
         let Some(arg) = state.args.get(state.idx).cloned() else {
-            frames.push(Frame::CallDone(state));
+            frames.push(Frame::Tail(TailFrame::CallDone(state)));
             return;
         };
         let param_tys = match (&state.resolved, self.mode.site()) {
             (ResolvedCall::Builtin(sig), Some(_)) => lambda_param_tys(sig, &state.arg_tys),
             _ => None,
         };
-        frames.push(Frame::CallArgDone(state));
+        frames.push(Frame::Tail(TailFrame::CallArgDone(state)));
         match arg {
             CallArg::Expr(arg_id) => {
                 if let Some(ptys) = param_tys
@@ -1081,9 +1084,7 @@ impl<'a> Checker<'a> {
     }
 
     fn record_and_push(&mut self, id: ExprId, ty: DtlType, vals: &mut Vec<DtlType>) {
-        if let Some(slot) = self.expr_types.get_mut(id.0 as usize) {
-            *slot = ty.clone();
-        }
+        self.expr_types[id.0 as usize] = ty.clone();
         vals.push(ty);
     }
 
@@ -1100,207 +1101,73 @@ impl<'a> Checker<'a> {
         frames: &mut Vec<Frame<'a>>,
         vals: &mut Vec<DtlType>,
     ) -> Result<(), CheckError> {
-        let Some((kind, span)) = self.ast.expr(id) else {
-            vals.push(DtlType::Any);
-            return Ok(());
-        };
+        let (kind, span) = self.ast.expr_at(id);
         match kind {
             ExprKind::Null | ExprKind::Unit => self.record_and_push(id, DtlType::Null, vals),
             ExprKind::Bool(_) => self.record_and_push(id, DtlType::Bool, vals),
             ExprKind::Int(_) => self.record_and_push(id, DtlType::Int, vals),
             ExprKind::Float { .. } => self.record_and_push(id, DtlType::Float, vals),
-            ExprKind::Text(parts) => {
-                let exprs: Vec<ExprId> = parts
-                    .iter()
-                    .filter_map(|p| {
-                        if let TextPart::Expr(e) = p {
-                            Some(*e)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                frames.push(Frame::TruncateConst(exprs.len(), id, DtlType::String));
-                frames.extend(exprs.into_iter().rev().map(Frame::Expr));
-            }
+            ExprKind::Text(parts) => step_text(id, parts, frames),
             ExprKind::Var(fn_name) => {
                 let ty = self.read_var(fn_name)?;
                 self.record_and_push(id, ty, vals);
             }
-            ExprKind::Call { func, args } => {
-                let resolved = self.resolve_call(func, args.len())?;
-                frames.push(Frame::CallNext(Box::new(CallState {
-                    resolved,
-                    args: args.clone(),
-                    idx: 0,
-                    arg_tys: Vec::with_capacity(args.len()),
-                    span,
-                    id,
-                })));
-            }
+            ExprKind::Call { func, args } => self.step_call(id, span, func, args, frames)?,
             ExprKind::Pipe { input, stage } => {
-                frames.push(Frame::PipeIn {
+                frames.push(Frame::Tail(TailFrame::PipeIn {
                     stage: stage.clone(),
                     id,
-                });
+                }));
                 frames.push(Frame::Expr(*input));
             }
             ExprKind::Binary { op, lhs, rhs } => {
-                frames.push(Frame::BinLhs {
+                frames.push(Frame::Op(OpFrame::BinLhs {
                     op: *op,
                     lhs: *lhs,
                     rhs: *rhs,
                     id,
-                });
+                }));
                 frames.push(Frame::Expr(*lhs));
             }
             ExprKind::Compare { op, lhs, rhs } => {
-                frames.push(Frame::CmpLhs {
+                frames.push(Frame::Op(OpFrame::CmpLhs {
                     op: *op,
                     lhs: *lhs,
                     rhs: *rhs,
                     id,
-                });
+                }));
                 frames.push(Frame::Expr(*lhs));
             }
-            other => self.step_compound_expr(id, span, other, frames)?,
-        }
-        Ok(())
-    }
-
-    fn step_compound_expr(
-        &mut self,
-        id: ExprId,
-        span: Span,
-        kind: &ExprKind,
-        frames: &mut Vec<Frame<'a>>,
-    ) -> Result<(), CheckError> {
-        match kind {
             ExprKind::Unary { op, expr } => {
-                frames.push(Frame::UnaryDone { op: *op, id, span });
+                frames.push(Frame::Op(OpFrame::UnaryDone { op: *op, id, span }));
                 frames.push(Frame::Expr(*expr));
             }
             ExprKind::Field {
                 base,
                 name,
                 optional,
-            } => {
-                frames.push(Frame::FieldDone {
-                    name: name.clone(),
-                    optional: *optional,
-                    id,
-                    span,
-                });
-                frames.push(Frame::Expr(*base));
-            }
+            } => step_field(id, span, *base, name, *optional, frames),
             ExprKind::Index {
                 base,
                 index,
                 optional,
-            } => {
-                frames.push(Frame::IndexBase {
-                    index: *index,
-                    optional: *optional,
-                    id,
-                    span,
-                });
-                frames.push(Frame::Expr(*base));
-            }
-            ExprKind::List(items) => {
-                frames.push(Frame::ListDone {
-                    spread_flags: items
-                        .iter()
-                        .map(|i| matches!(i, ListItem::Spread(_)))
-                        .collect(),
-                    id,
-                });
-                frames.extend(items.iter().rev().map(|i| {
-                    Frame::Expr(match i {
-                        ListItem::Expr(e) | ListItem::Spread(e) => *e,
-                    })
-                }));
-            }
-            ExprKind::Object(entries) => {
-                let mut exprs = Vec::new();
-                for entry in entries {
-                    match entry {
-                        ObjectEntry::KeyValue { value, .. } | ObjectEntry::Spread(value) => {
-                            exprs.push(*value);
-                        }
-                        ObjectEntry::Shorthand(ident) => {
-                            self.read_short_name(&ident.name, ident.span.start)?;
-                        }
-                    }
-                }
-                frames.push(Frame::TruncateConst(exprs.len(), id, DtlType::Object));
-                frames.extend(exprs.into_iter().rev().map(Frame::Expr));
-            }
-            ExprKind::Lambda { params, body } => {
-                frames.push(Frame::PopPushAny(id));
-                self.push_block_scope(frames);
-                for p in params {
-                    self.block_declared.insert(p.name.clone());
-                    self.bind_var(p.name.clone(), DtlType::Any);
-                }
-                push_body(body, frames);
-            }
-            other => self.step_control_expr(id, span, other, frames)?,
-        }
-        Ok(())
-    }
-
-    fn step_control_expr(
-        &mut self,
-        id: ExprId,
-        span: Span,
-        kind: &ExprKind,
-        frames: &mut Vec<Frame<'a>>,
-    ) -> Result<(), CheckError> {
-        match kind {
+            } => step_index(id, span, *base, *index, *optional, frames),
+            ExprKind::List(items) => step_list(id, items, frames),
+            ExprKind::Object(entries) => self.step_object(id, entries, frames)?,
+            ExprKind::Lambda { params, body } => self.step_lambda(id, params, body, frames),
             ExprKind::If {
                 cond,
                 then_branch,
                 else_branch,
-            } => {
-                frames.push(Frame::IfCond {
-                    cond: *cond,
-                    then_b: *then_branch,
-                    else_b: *else_branch,
-                    id,
-                });
-                frames.push(Frame::Expr(*cond));
-            }
+            } => step_if(id, *cond, *then_branch, *else_branch, frames),
             ExprKind::Match { scrutinee, arms } => {
-                if !arms
-                    .iter()
-                    .any(|arm| matches!(arm.pattern, Pattern::Wildcard(_)))
-                {
-                    return Err(self.err(
-                        CheckErrorKind::MatchNotExhaustive,
-                        span.start,
-                        "match expression requires a '_' catch-all arm".to_owned(),
-                        None,
-                    ));
-                }
-                frames.push(Frame::MatchDone {
-                    count: arms.len(),
-                    id,
-                });
-                for arm in arms.iter().rev() {
-                    frames.push(Frame::Expr(arm.body));
-                    for pe in pattern_exprs(&arm.pattern) {
-                        frames.push(Frame::Discard);
-                        frames.push(Frame::Expr(pe));
-                    }
-                }
-                frames.push(Frame::Discard);
-                frames.push(Frame::Expr(*scrutinee));
+                self.step_match(id, span, *scrutinee, arms, frames)?;
             }
             ExprKind::Try { body, catch_branch } => {
-                frames.push(Frame::TryBody {
+                frames.push(Frame::Tail(TailFrame::TryBody {
                     catch_b: *catch_branch,
                     id,
-                });
+                }));
                 frames.push(Frame::Expr(*body));
             }
             ExprKind::Raise(inner) => {
@@ -1308,22 +1175,7 @@ impl<'a> Checker<'a> {
                 frames.push(Frame::Expr(*inner));
             }
             ExprKind::LetIn { name, value, body } => {
-                if name.name == "global" {
-                    return Err(self.err(
-                        CheckErrorKind::DuplicateVariable,
-                        name.span.start,
-                        "cannot redefine 'global'".to_owned(),
-                        None,
-                    ));
-                }
-                frames.push(Frame::RecordTop(id));
-                frames.push(Frame::LetDone {
-                    name: name.clone(),
-                    value: *value,
-                    body: Some(*body),
-                    span: name.span,
-                });
-                frames.push(Frame::Expr(*value));
+                self.step_let_in(id, name, *value, *body, frames)?;
             }
             ExprKind::For {
                 item,
@@ -1331,12 +1183,12 @@ impl<'a> Checker<'a> {
                 list,
                 body,
             } => {
-                frames.push(Frame::ForList {
+                frames.push(Frame::Tail(TailFrame::ForList {
                     item: item.clone(),
                     index: index.clone(),
                     body: body.clone(),
                     id,
-                });
+                }));
                 frames.push(Frame::Expr(*list));
             }
             ExprKind::Query(arg) => {
@@ -1347,24 +1199,141 @@ impl<'a> Checker<'a> {
                 ));
                 frames.push(Frame::Expr(*arg));
             }
-            _ => {}
         }
         Ok(())
     }
 
+    fn step_call(
+        &self,
+        id: ExprId,
+        span: Span,
+        func: &FuncName,
+        args: &[CallArg],
+        frames: &mut Vec<Frame<'a>>,
+    ) -> Result<(), CheckError> {
+        let resolved = self.resolve_call(func, args.len())?;
+        frames.push(Frame::Tail(TailFrame::CallNext(Box::new(CallState {
+            resolved,
+            args: args.to_vec(),
+            idx: 0,
+            arg_tys: Vec::with_capacity(args.len()),
+            span,
+            id,
+        }))));
+        Ok(())
+    }
+
+    fn step_object(
+        &mut self,
+        id: ExprId,
+        entries: &[ObjectEntry],
+        frames: &mut Vec<Frame<'a>>,
+    ) -> Result<(), CheckError> {
+        let mut exprs = Vec::new();
+        for entry in entries {
+            match entry {
+                ObjectEntry::KeyValue { value, .. } | ObjectEntry::Spread(value) => {
+                    exprs.push(*value);
+                }
+                ObjectEntry::Shorthand(ident) => {
+                    self.read_short_name(&ident.name, ident.span.start)?;
+                }
+            }
+        }
+        frames.push(Frame::TruncateConst(exprs.len(), id, DtlType::Object));
+        frames.extend(exprs.into_iter().rev().map(Frame::Expr));
+        Ok(())
+    }
+
+    fn step_lambda(
+        &mut self,
+        id: ExprId,
+        params: &[Ident],
+        body: &LambdaBody,
+        frames: &mut Vec<Frame<'a>>,
+    ) {
+        frames.push(Frame::PopPushAny(id));
+        self.push_block_scope(frames);
+        for p in params {
+            self.block_declared.insert(p.name.clone());
+            self.bind_var(p.name.clone(), DtlType::Any);
+        }
+        push_body(body, frames);
+    }
+
+    fn step_match(
+        &self,
+        id: ExprId,
+        span: Span,
+        scrutinee: ExprId,
+        arms: &[crate::MatchArm],
+        frames: &mut Vec<Frame<'a>>,
+    ) -> Result<(), CheckError> {
+        if !arms
+            .iter()
+            .any(|arm| matches!(arm.pattern, Pattern::Wildcard(_)))
+        {
+            return Err(self.err(
+                CheckErrorKind::MatchNotExhaustive,
+                span.start,
+                "match expression requires a '_' catch-all arm".to_owned(),
+                None,
+            ));
+        }
+        frames.push(Frame::Tail(TailFrame::MatchDone {
+            count: arms.len(),
+            id,
+        }));
+        for arm in arms.iter().rev() {
+            frames.push(Frame::Expr(arm.body));
+            for pe in pattern_exprs(&arm.pattern) {
+                frames.push(Frame::Discard);
+                frames.push(Frame::Expr(pe));
+            }
+        }
+        frames.push(Frame::Discard);
+        frames.push(Frame::Expr(scrutinee));
+        Ok(())
+    }
+
+    fn step_let_in(
+        &self,
+        id: ExprId,
+        name: &Ident,
+        value: ExprId,
+        body: ExprId,
+        frames: &mut Vec<Frame<'a>>,
+    ) -> Result<(), CheckError> {
+        if name.name == "global" {
+            return Err(self.err(
+                CheckErrorKind::DuplicateVariable,
+                name.span.start,
+                "cannot redefine 'global'".to_owned(),
+                None,
+            ));
+        }
+        frames.push(Frame::RecordTop(id));
+        frames.push(Frame::Mid(MidFrame::LetDone {
+            name: name.clone(),
+            value,
+            body: Some(body),
+            span: name.span,
+        }));
+        frames.push(Frame::Expr(value));
+        Ok(())
+    }
+
     fn step_stmt(&mut self, id: StmtId, frames: &mut Vec<Frame<'a>>) {
-        let Some((stmt, span)) = self.ast.stmt(id) else {
-            return;
-        };
+        let (stmt, span) = self.ast.stmt_at(id);
         match stmt {
             Stmt::Expr(expr_id) => frames.push(Frame::Expr(*expr_id)),
             Stmt::Let { name, value, .. } => {
-                frames.push(Frame::LetDone {
+                frames.push(Frame::Mid(MidFrame::LetDone {
                     name: name.clone(),
                     value: *value,
                     body: None,
                     span,
-                });
+                }));
                 frames.push(Frame::Expr(*value));
             }
             Stmt::Use { segments, .. } => self.uses.push(segments.clone()),
@@ -1382,13 +1351,12 @@ impl<'a> Checker<'a> {
         rhs: ExprId,
         id: ExprId,
         frames: &mut Vec<Frame<'a>>,
-        vals: &[DtlType],
+        vals: &mut [DtlType],
     ) -> Result<(), CheckError> {
-        frames.push(Frame::BinDone { op, lhs, rhs, id });
+        frames.push(Frame::Op(OpFrame::BinDone { op, lhs, rhs, id }));
         if self.mode.site().is_some() && matches!(op, BinOp::And | BinOp::Or) {
-            if let Some(lhs_ty) = vals.last() {
-                self.require_condition(lhs_ty, self.ast.expr_span(lhs).start)?;
-            }
+            let lhs_ty = vals.last().cloned().unwrap_or(DtlType::Any);
+            self.require_condition(&lhs_ty, self.ast.expr_span(lhs).start)?;
             if let Some((name, when_true)) = extract_null_guard(self.ast, lhs)
                 && ((op == BinOp::And && when_true) || (op == BinOp::Or && !when_true))
             {
@@ -2156,6 +2124,86 @@ fn short_var_name(ast: &Ast, id: ExprId) -> Option<String> {
     }
 }
 
+fn step_field(
+    id: ExprId,
+    span: Span,
+    base: ExprId,
+    name: &str,
+    optional: bool,
+    frames: &mut Vec<Frame<'_>>,
+) {
+    frames.push(Frame::Op(OpFrame::FieldDone {
+        name: name.to_owned(),
+        optional,
+        id,
+        span,
+    }));
+    frames.push(Frame::Expr(base));
+}
+
+fn step_index(
+    id: ExprId,
+    span: Span,
+    base: ExprId,
+    index: ExprId,
+    optional: bool,
+    frames: &mut Vec<Frame<'_>>,
+) {
+    frames.push(Frame::Op(OpFrame::IndexBase {
+        index,
+        optional,
+        id,
+        span,
+    }));
+    frames.push(Frame::Expr(base));
+}
+
+fn step_if(
+    id: ExprId,
+    cond: ExprId,
+    then_branch: ExprId,
+    else_branch: Option<ExprId>,
+    frames: &mut Vec<Frame<'_>>,
+) {
+    frames.push(Frame::Mid(MidFrame::IfCond {
+        cond,
+        then_b: then_branch,
+        else_b: else_branch,
+        id,
+    }));
+    frames.push(Frame::Expr(cond));
+}
+
+fn step_text(id: ExprId, parts: &[TextPart], frames: &mut Vec<Frame<'_>>) {
+    let exprs: Vec<ExprId> = parts
+        .iter()
+        .filter_map(|p| {
+            if let TextPart::Expr(e) = p {
+                Some(*e)
+            } else {
+                None
+            }
+        })
+        .collect();
+    frames.push(Frame::TruncateConst(exprs.len(), id, DtlType::String));
+    frames.extend(exprs.into_iter().rev().map(Frame::Expr));
+}
+
+fn step_list(id: ExprId, items: &[ListItem], frames: &mut Vec<Frame<'_>>) {
+    frames.push(Frame::Mid(MidFrame::ListDone {
+        spread_flags: items
+            .iter()
+            .map(|i| matches!(i, ListItem::Spread(_)))
+            .collect(),
+        id,
+    }));
+    frames.extend(items.iter().rev().map(|i| {
+        Frame::Expr(match i {
+            ListItem::Expr(e) | ListItem::Spread(e) => *e,
+        })
+    }));
+}
+
 fn pop_val(vals: &mut Vec<DtlType>) -> DtlType {
     vals.pop().unwrap_or(DtlType::Any)
 }
@@ -2230,7 +2278,6 @@ fn push_body(body: &LambdaBody, frames: &mut Vec<Frame<'_>>) {
         LambdaBody::Block(stmts) => frames.push(Frame::Block {
             stmts: stmts.clone(),
             idx: 0,
-            has_value: false,
         }),
     }
 }
@@ -2263,9 +2310,7 @@ fn check_depth_stack(
                 suggestion: None,
             });
         }
-        if let Some((kind, _)) = ast.expr(id) {
-            push_expr_children(ast, kind, depth + 1, &mut stack);
-        }
+        push_expr_children(ast, ast.expr_at(id).0, depth + 1, &mut stack);
     }
     Ok(())
 }
@@ -2403,23 +2448,18 @@ fn compute_helper_summary(
         .collect();
     let mut effects = Effects::new();
     let mut visited = BTreeSet::new();
-    let mut worklist = vec![entry_name.to_owned()];
-    while let Some(cur_name) = worklist.pop() {
-        if !visited.insert(cur_name.clone()) {
+    let mut worklist = vec![(entry_name.to_owned(), entry_file)];
+    while let Some((cur_name, file)) = worklist.pop() {
+        if !visited.insert(cur_name) {
             continue;
         }
-        let Some(file) = helper_files.get(&cur_name) else {
-            continue;
-        };
         let mut stack = Vec::new();
         for func in &file.functions {
             stack.extend(func.params.iter().filter_map(|p| p.default.map(|d| (d, 0))));
             push_body_children(&file.ast, &func.body, 0, &mut stack);
         }
         while let Some((eid, _)) = stack.pop() {
-            let Some((kind, _)) = file.ast.expr(eid) else {
-                continue;
-            };
+            let kind = file.ast.expr_at(eid).0;
             match kind {
                 ExprKind::Query(_) => effects.uses_query = true,
                 ExprKind::Call { func, .. }
@@ -2433,10 +2473,8 @@ fn compute_helper_summary(
                     } else if let Some(hf) = host_fns.get(&name) {
                         effects.stability = effects.stability.join(hf.stability);
                         effects.uses_outside |= hf.outside_service;
-                    } else if helper_files.contains_key(&name) {
-                        if !visited.contains(&name) {
-                            worklist.push(name);
-                        }
+                    } else if let Some(target_file) = helper_files.get(&name) {
+                        worklist.push((name, target_file));
                     } else if let Some(sig) = lookup_builtin(&name) {
                         effects.stability = effects.stability.join(sig.stability);
                         effects.data_deps.extend(sig.data_dep);
