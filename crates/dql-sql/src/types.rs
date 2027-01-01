@@ -1,9 +1,24 @@
 //! Core SQL dialect, schema, option, and redacted bind parameter types.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use dql_lang::DqlError;
+use dql_lang::{DqlError, ErrorKind};
+
+use crate::ident::validate_schema_ident;
+
+pub(crate) fn bad_value_error(message: &'static str) -> DqlError {
+    DqlError {
+        kind: ErrorKind::BadValue,
+        at: None,
+        step: None,
+        step_id: None,
+        row: None,
+        message: message.to_string(),
+        suggestion: None,
+        dtl: None,
+    }
+}
 
 /// Target SQL dialect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -34,8 +49,14 @@ pub enum SqlBind {
 
 impl fmt::Debug for SqlBind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let _ = self;
-        f.write_str("stub")
+        let label = match self {
+            Self::Null => "SqlBind::Null",
+            Self::Bool(_) => "SqlBind::Bool(<redacted>)",
+            Self::Int(_) => "SqlBind::Int(<redacted>)",
+            Self::Float(_) => "SqlBind::Float(<redacted>)",
+            Self::Text(_) => "SqlBind::Text(<redacted>)",
+        };
+        f.write_str(label)
     }
 }
 
@@ -52,8 +73,10 @@ pub struct SqlParam {
 
 impl fmt::Debug for SqlParam {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let _ = self;
-        f.write_str("stub")
+        f.debug_struct("SqlParam")
+            .field("source_param", &self.source_param)
+            .field("value", &self.value)
+            .finish()
     }
 }
 
@@ -148,13 +171,17 @@ impl SqlOptions {
     /// `materialize_ctes` = `true` (Postgres) / `false` (SQLite).
     #[must_use]
     pub fn new(dialect: Dialect, tables: BTreeMap<String, SqlTableSchema>) -> Self {
+        let (max_params, max_ident_bytes, materialize_ctes) = match dialect {
+            Dialect::Postgres => (65_535, 63, true),
+            Dialect::Sqlite => (32_766, 0, false),
+        };
         Self {
             dialect,
             tables,
-            max_params: 0,
-            max_in_items: 0,
-            max_ident_bytes: 0,
-            materialize_ctes: false,
+            max_params,
+            max_in_items: 100_000,
+            max_ident_bytes,
+            materialize_ctes,
         }
     }
 
@@ -167,7 +194,56 @@ impl SqlOptions {
         reason = "public SqlOptions::validate signature specified by brief 2.16 returns DqlError directly"
     )]
     pub fn validate(&self) -> Result<(), DqlError> {
-        let _ = self;
+        let max_param_cap = match self.dialect {
+            Dialect::Postgres => 65_535,
+            Dialect::Sqlite => 32_766,
+        };
+        if !(1..=max_param_cap).contains(&self.max_params) {
+            return Err(bad_value_error("max_params out of range for dialect"));
+        }
+        if self.max_in_items < 1 {
+            return Err(bad_value_error("max_in_items must be at least 1"));
+        }
+        if self.dialect == Dialect::Postgres && !(1..=63).contains(&self.max_ident_bytes) {
+            return Err(bad_value_error("max_ident_bytes out of range for Postgres"));
+        }
+
+        for (table_name, schema) in &self.tables {
+            validate_schema_ident(table_name, self.max_ident_bytes)?;
+            validate_schema_ident(&schema.tenant_column, self.max_ident_bytes)?;
+
+            let mut col_names = BTreeSet::new();
+            let mut tenant_ok = false;
+            for col in &schema.columns {
+                validate_schema_ident(&col.name, self.max_ident_bytes)?;
+                if !col_names.insert(col.name.to_ascii_lowercase()) {
+                    return Err(bad_value_error("duplicate column name in table schema"));
+                }
+                if col.name == schema.tenant_column && col.ty == SqlType::Text {
+                    tenant_ok = true;
+                }
+            }
+            if !tenant_ok {
+                return Err(bad_value_error(
+                    "tenant_column must exist in columns with type Text",
+                ));
+            }
+
+            let tenant_lower = schema.tenant_column.to_ascii_lowercase();
+            let mut order_names = BTreeSet::new();
+            for order_col in &schema.stable_order {
+                validate_schema_ident(order_col, self.max_ident_bytes)?;
+                let order_lower = order_col.to_ascii_lowercase();
+                if !order_names.insert(order_lower.clone()) {
+                    return Err(bad_value_error("duplicate stable_order column name"));
+                }
+                if !schema.expose_tenant_column && order_lower == tenant_lower {
+                    return Err(bad_value_error(
+                        "hidden tenant_column cannot appear in stable_order",
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 }
