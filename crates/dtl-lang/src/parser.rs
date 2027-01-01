@@ -362,10 +362,7 @@ fn push_children(stack: &mut Vec<ExprId>, kind: &ExprKind, target: &str) -> bool
 
 fn expr_refs_name(ast: &Ast, root: ExprId, target: &str) -> bool {
     let mut stack = vec![root];
-    while let Some(id) = stack.pop() {
-        let Some((kind, _)) = ast.expr(id) else {
-            continue;
-        };
+    while let Some((kind, _)) = stack.pop().and_then(|id| ast.expr(id)) {
         if let ExprKind::Var(name) = kind
             && name.package.is_none()
             && name.path.len() == 1
@@ -380,11 +377,8 @@ fn expr_refs_name(ast: &Ast, root: ExprId, target: &str) -> bool {
     false
 }
 
-fn stmt_let_used(ast: &Ast, later: &[StmtId], target: &str) -> bool {
-    for &sid in later {
-        let Some((stmt, _)) = ast.stmt(sid) else {
-            continue;
-        };
+fn stmt_let_used(ast: &Ast, stmts: &[StmtId], start: usize, target: &str) -> bool {
+    for (stmt, _) in stmts.iter().skip(start).filter_map(|&sid| ast.stmt(sid)) {
         match stmt {
             Stmt::Expr(e) => {
                 if expr_refs_name(ast, *e, target) {
@@ -404,6 +398,52 @@ fn stmt_let_used(ast: &Ast, later: &[StmtId], target: &str) -> bool {
         }
     }
     false
+}
+
+fn block_target(ast: &Ast, stmts: &[StmtId], si: usize, bools: &mut Vec<&str>) -> Option<ExprId> {
+    for (stmt, _) in stmts.iter().take(si).filter_map(|&sid| ast.stmt(sid)) {
+        match stmt {
+            Stmt::Return { .. } => return None,
+            Stmt::Let { name, .. } => bools.retain(|&n| n != name.name),
+            Stmt::Expr(_) | Stmt::Use { .. } => {}
+        }
+    }
+    let mut chosen = None;
+    for (stmt, _) in stmts
+        .iter()
+        .skip(si)
+        .take(1)
+        .filter_map(|&sid| ast.stmt(sid))
+    {
+        chosen = match stmt {
+            Stmt::Return { value, .. } => Some(*value),
+            Stmt::Expr(id) if si + 1 == stmts.len() => Some(*id),
+            Stmt::Let { name, value, .. } if stmt_let_used(ast, stmts, si + 1, &name.name) => {
+                Some(*value)
+            }
+            _ => None,
+        };
+    }
+    chosen
+}
+
+fn correction_target(
+    file: &File,
+    fi: usize,
+    stmt_idx: Option<usize>,
+) -> Option<(Vec<&str>, ExprId)> {
+    let mut target = None;
+    for func in file.functions.iter().skip(fi).take(1) {
+        let mut bools = safe_bool_params(&file.ast, func);
+        let id = match &func.body {
+            LambdaBody::Expr(id) => Some(*id),
+            LambdaBody::Block(stmts) => {
+                stmt_idx.and_then(|si| block_target(&file.ast, stmts, si, &mut bools))
+            }
+        };
+        target = id.map(|t| (bools, t));
+    }
+    target
 }
 
 fn implicit_op(kind: &Tok) -> Option<ImplicitOp> {
@@ -516,6 +556,80 @@ enum StmtWait {
     Return { start: Pos },
 }
 
+enum MatchFrame {
+    Scrut {
+        start: Pos,
+    },
+    Arm {
+        start: Pos,
+        scrutinee: ExprId,
+        arms: Vec<MatchArm>,
+        indented: bool,
+        arm_start: Pos,
+        pattern: Pattern,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum BranchFrame {
+    IfCond {
+        start: Pos,
+    },
+    IfThen {
+        start: Pos,
+        cond: ExprId,
+    },
+    IfElse {
+        start: Pos,
+        cond: ExprId,
+        then_branch: ExprId,
+    },
+    TryBody {
+        start: Pos,
+    },
+    TryCatch {
+        start: Pos,
+        body: ExprId,
+    },
+    Raise {
+        start: Pos,
+    },
+}
+
+enum BindFrame {
+    LetVal {
+        start: Pos,
+        name: Ident,
+    },
+    LetBody {
+        start: Pos,
+        name: Ident,
+        value: ExprId,
+    },
+    ForList {
+        start: Pos,
+        item: Ident,
+        index: Option<Ident>,
+    },
+    ForExpr {
+        start: Pos,
+        item: Ident,
+        index: Option<Ident>,
+        list: ExprId,
+    },
+    Query {
+        start: Pos,
+    },
+    Lambda {
+        start: Pos,
+        params: Vec<Ident>,
+    },
+    Block {
+        block: BlockFrame,
+        wait: StmtWait,
+    },
+}
+
 enum FrameKind {
     Paren {
         depth_added: usize,
@@ -547,76 +661,9 @@ enum FrameKind {
         start: Pos,
         parts: Vec<TextPart>,
     },
-    IfCond {
-        start: Pos,
-    },
-    IfThen {
-        start: Pos,
-        cond: ExprId,
-    },
-    IfElse {
-        start: Pos,
-        cond: ExprId,
-        then_branch: ExprId,
-    },
-    MatchScrut {
-        start: Pos,
-    },
-    MatchArm {
-        start: Pos,
-        scrutinee: ExprId,
-        arms: Vec<MatchArm>,
-        indented: bool,
-        arm_start: Pos,
-        pattern: Pattern,
-    },
-    TryBody {
-        start: Pos,
-    },
-    TryCatch {
-        start: Pos,
-        body: ExprId,
-    },
-    Raise {
-        start: Pos,
-    },
-    LetVal {
-        start: Pos,
-        name: Ident,
-    },
-    LetBody {
-        start: Pos,
-        name: Ident,
-        value: ExprId,
-    },
-    ForList {
-        start: Pos,
-        item: Ident,
-        index: Option<Ident>,
-    },
-    ForExpr {
-        start: Pos,
-        item: Ident,
-        index: Option<Ident>,
-        list: ExprId,
-    },
-    Query {
-        start: Pos,
-    },
-    Lambda {
-        start: Pos,
-        params: Vec<Ident>,
-    },
-    StopValue,
-    Block {
-        kind: BlockKind,
-        stmts: Vec<StmtId>,
-        fallback_end: Pos,
-        has_end: bool,
-        fn_idx: Option<usize>,
-        wait: StmtWait,
-        depth_added: usize,
-    },
+    Match(MatchFrame),
+    Branch(BranchFrame),
+    Bind(BindFrame),
 }
 
 struct Frame {
@@ -624,19 +671,29 @@ struct Frame {
     kind: FrameKind,
 }
 
-struct BlockState {
+struct BlockFrame {
+    saved: Ctx,
     kind: BlockKind,
     stmts: Vec<StmtId>,
+    fallback_end: Pos,
     has_end: bool,
     fn_idx: Option<usize>,
-    wait: StmtWait,
     depth_added: usize,
 }
 
 enum Step {
     WantExpr,
     GotExpr(ExprId, bool),
-    WantStmt,
+    WantStmt(BlockFrame),
+    WantObjectEntry {
+        start: Pos,
+        entries: Vec<ObjectEntry>,
+    },
+    WantText {
+        start: Pos,
+        parts: Vec<TextPart>,
+        resumed: bool,
+    },
 }
 
 struct Machine {
@@ -644,6 +701,7 @@ struct Machine {
     frames: Vec<Frame>,
     ctx: Ctx,
     step: Step,
+    stop_value: bool,
     top_block: Option<(Vec<StmtId>, Pos)>,
 }
 
@@ -654,20 +712,9 @@ impl Machine {
             frames: Vec::new(),
             ctx: Ctx::fresh(0, forbid_in),
             step: Step::WantExpr,
+            stop_value: false,
             top_block: None,
         }
-    }
-
-    fn set_block_wait(&mut self, wait: StmtWait) {
-        if let Some(Frame {
-            kind: FrameKind::Block { wait: slot, .. },
-            ..
-        }) = self.frames.last_mut()
-        {
-            *slot = wait;
-        }
-        self.ctx = Ctx::fresh(self.ops.len(), false);
-        self.step = Step::WantExpr;
     }
 }
 
@@ -780,6 +827,13 @@ impl<'a> Parser<'a> {
         }
         self.depth += 1;
         Ok(())
+    }
+
+    fn push_same_depth_frame(&mut self, m: &mut Machine, kind: FrameKind) {
+        self.depth += 1;
+        m.frames.push(Frame { saved: m.ctx, kind });
+        m.ctx = Ctx::fresh(m.ops.len(), false);
+        m.step = Step::WantExpr;
     }
 
     fn push_expr_frame(
@@ -923,33 +977,7 @@ impl<'a> Parser<'a> {
                 .then(|| lower.to_owned());
         };
         let file = parse_file_inner(&replaced, self.limits, false).ok()?;
-        let func = file.functions.get(fi)?;
-        let mut bools = safe_bool_params(&file.ast, func);
-        let target_id = match &func.body {
-            LambdaBody::Expr(id) => *id,
-            LambdaBody::Block(stmts) => {
-                let si = stmt_idx?;
-                for &sid in stmts.get(..si)? {
-                    if let Some((stmt, _)) = file.ast.stmt(sid) {
-                        match stmt {
-                            Stmt::Return { .. } => return None,
-                            Stmt::Let { name, .. } => bools.retain(|&n| n != name.name),
-                            Stmt::Expr(_) | Stmt::Use { .. } => {}
-                        }
-                    }
-                }
-                match file.ast.stmt(*stmts.get(si)?)?.0 {
-                    Stmt::Return { value, .. } => *value,
-                    Stmt::Expr(id) if si + 1 == stmts.len() => *id,
-                    Stmt::Let { name, value, .. }
-                        if stmt_let_used(&file.ast, stmts.get(si + 1..)?, &name.name) =>
-                    {
-                        *value
-                    }
-                    _ => return None,
-                }
-            }
-        };
+        let (bools, target_id) = correction_target(&file, fi, stmt_idx)?;
         let reparsed_span = file.ast.expr_span(target_id);
         let ok = reparsed_span.start.offset == target_span.start.offset
             && reparsed_span.end.offset >= target_span.end.offset
@@ -1236,19 +1264,15 @@ impl<'a> Parser<'a> {
         fn_idx: Option<usize>,
     ) -> Result<(Vec<StmtId>, Pos), ParseError> {
         let mut m = Machine::new(false);
-        m.frames.push(Frame {
+        m.step = Step::WantStmt(BlockFrame {
             saved: m.ctx,
-            kind: FrameKind::Block {
-                kind: BlockKind::TopFn,
-                stmts: Vec::new(),
-                fallback_end,
-                has_end,
-                fn_idx,
-                wait: StmtWait::Expr,
-                depth_added: 0,
-            },
+            kind: BlockKind::TopFn,
+            stmts: Vec::new(),
+            fallback_end,
+            has_end,
+            fn_idx,
+            depth_added: 0,
         });
-        m.step = Step::WantStmt;
         self.drive(&mut m)?;
         Ok(m.top_block.unwrap_or((Vec::new(), fallback_end)))
     }
@@ -1260,11 +1284,21 @@ impl<'a> Parser<'a> {
 
     fn drive(&mut self, m: &mut Machine) -> Result<ExprId, ParseError> {
         loop {
-            match m.step {
-                Step::WantStmt => {
-                    if let Some(done) = self.step_want_stmt(m)? {
+            match std::mem::replace(&mut m.step, Step::WantExpr) {
+                Step::WantStmt(block) => {
+                    if let Some(done) = self.step_want_stmt(m, block)? {
                         return Ok(done);
                     }
+                }
+                Step::WantObjectEntry { start, entries } => {
+                    self.enter_object_entry(m, start, entries)?;
+                }
+                Step::WantText {
+                    start,
+                    parts,
+                    resumed,
+                } => {
+                    self.advance_text(m, start, parts, resumed)?;
                 }
                 Step::WantExpr => self.step_want_expr(m)?,
                 Step::GotExpr(expr, blocky) => {
@@ -1276,7 +1310,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_use_stmt(&mut self, m: &mut Machine) -> Result<(), ParseError> {
+    fn parse_use_stmt(&mut self) -> Result<(StmtId, Pos), ParseError> {
         let start = self.bump().span.start;
         let (first, mut seg_span) = self.expect_segment()?;
         let mut segments = vec![first];
@@ -1297,26 +1331,17 @@ impl<'a> Parser<'a> {
             end: seg_span.end,
         };
         let sid = self.ast.push_stmt(Stmt::Use { segments, span }, span);
-        if let Some(Frame {
-            kind:
-                FrameKind::Block {
-                    stmts,
-                    fallback_end,
-                    ..
-                },
-            ..
-        }) = m.frames.last_mut()
-        {
-            stmts.push(sid);
-            *fallback_end = span.end;
-        }
-        Ok(())
+        Ok((sid, span.end))
     }
 
-    fn step_want_stmt(&mut self, m: &mut Machine) -> Result<Option<ExprId>, ParseError> {
+    fn step_want_stmt(
+        &mut self,
+        m: &mut Machine,
+        mut block: BlockFrame,
+    ) -> Result<Option<ExprId>, ParseError> {
         self.skip_nl();
         if matches!(self.peek_kind(0), Tok::Dedent | Tok::RParen | Tok::Eof) {
-            return Ok(self.finish_block(m));
+            return Ok(self.finish_block(m, block));
         }
         let mut saw_prefix = false;
         while matches!(self.peek_kind(0), Tok::Kw(Kw::Let | Kw::Use)) {
@@ -1326,73 +1351,79 @@ impl<'a> Parser<'a> {
                 let name = self.expect_name("expected variable name")?;
                 self.expect(&Tok::Eq, "expected '='")?;
                 self.skip_nl();
-                m.set_block_wait(StmtWait::Let { start, name });
+                let saved = block.saved;
+                m.frames.push(Frame {
+                    saved,
+                    kind: FrameKind::Bind(BindFrame::Block {
+                        block,
+                        wait: StmtWait::Let { start, name },
+                    }),
+                });
+                m.ctx = Ctx::fresh(m.ops.len(), false);
+                m.step = Step::WantExpr;
                 return Ok(None);
             }
-            self.parse_use_stmt(m)?;
+            let (sid, end) = self.parse_use_stmt()?;
+            block.stmts.push(sid);
+            block.fallback_end = end;
         }
         if *self.peek_kind(0) == Tok::Kw(Kw::Return) {
             let start = self.bump().span.start;
-            m.set_block_wait(StmtWait::Return { start });
+            let saved = block.saved;
+            m.frames.push(Frame {
+                saved,
+                kind: FrameKind::Bind(BindFrame::Block {
+                    block,
+                    wait: StmtWait::Return { start },
+                }),
+            });
+            m.ctx = Ctx::fresh(m.ops.len(), false);
+            m.step = Step::WantExpr;
             return Ok(None);
         }
         if !saw_prefix {
-            m.set_block_wait(StmtWait::Expr);
+            let saved = block.saved;
+            m.frames.push(Frame {
+                saved,
+                kind: FrameKind::Bind(BindFrame::Block {
+                    block,
+                    wait: StmtWait::Expr,
+                }),
+            });
+            m.ctx = Ctx::fresh(m.ops.len(), false);
+            m.step = Step::WantExpr;
             return Ok(None);
         }
-        if self.match_nl() {
-            m.step = Step::WantStmt;
+        if self.match_nl() || matches!(self.peek_kind(0), Tok::Dedent | Tok::RParen | Tok::Eof) {
+            m.step = Step::WantStmt(block);
             return Ok(None);
         }
-        if matches!(self.peek_kind(0), Tok::Dedent | Tok::RParen | Tok::Eof) {
-            return Ok(self.finish_block(m));
-        }
-        let fn_idx = m.frames.last().and_then(|f| match f.kind {
-            FrameKind::Block { fn_idx, .. } => fn_idx,
-            _ => None,
-        });
-        let stmt_idx = m.frames.last().and_then(|f| match &f.kind {
-            FrameKind::Block { stmts, .. } => Some(stmts.len() - 1),
-            _ => None,
-        });
-        Err(self.leftover_error(None, fn_idx, stmt_idx))
+        Err(self.leftover_error(None, block.fn_idx, Some(block.stmts.len() - 1)))
     }
 
-    fn finish_block(&mut self, m: &mut Machine) -> Option<ExprId> {
-        let frame = m.frames.pop()?;
-        let FrameKind::Block {
-            kind,
-            stmts,
-            fallback_end,
-            has_end,
-            depth_added,
-            ..
-        } = frame.kind
-        else {
-            return None;
-        };
-        if has_end {
+    fn finish_block(&mut self, m: &mut Machine, block: BlockFrame) -> Option<ExprId> {
+        if block.has_end {
             self.expect_end();
         }
-        self.depth -= depth_added;
-        m.ctx = frame.saved;
-        match kind {
+        self.depth -= block.depth_added;
+        m.ctx = block.saved;
+        match block.kind {
             BlockKind::TopFn => {
-                m.top_block = Some((stmts, fallback_end));
+                m.top_block = Some((block.stmts, block.fallback_end));
                 Some(ExprId(0))
             }
             BlockKind::FnLambda { start, params } => {
                 let id = self.ast.push_expr(
                     ExprKind::Lambda {
                         params,
-                        body: LambdaBody::Block(stmts),
+                        body: LambdaBody::Block(block.stmts),
                     },
                     Span {
                         start,
-                        end: fallback_end,
+                        end: block.fallback_end,
                     },
                 );
-                m.step = Step::GotExpr(id, has_end);
+                m.step = Step::GotExpr(id, block.has_end);
                 None
             }
             BlockKind::For {
@@ -1406,11 +1437,11 @@ impl<'a> Parser<'a> {
                         item,
                         index,
                         list,
-                        body: LambdaBody::Block(stmts),
+                        body: LambdaBody::Block(block.stmts),
                     },
                     Span {
                         start,
-                        end: fallback_end,
+                        end: block.fallback_end,
                     },
                 );
                 m.step = Step::GotExpr(id, true);
@@ -1454,13 +1485,17 @@ impl<'a> Parser<'a> {
             let forbid_in = m.ctx.forbid_in;
             return self.push_expr_frame(
                 m,
-                FrameKind::Lambda {
+                FrameKind::Bind(BindFrame::Lambda {
                     start,
                     params: vec![param],
-                },
+                }),
                 forbid_in,
             );
         }
+        self.step_value_primary(m)
+    }
+
+    fn step_value_primary(&mut self, m: &mut Machine) -> Result<(), ParseError> {
         if let Some(first) = self.take_name() {
             let func = self.parse_funcname(first)?;
             if *self.peek_kind(0) == Tok::LParen {
@@ -1548,7 +1583,12 @@ impl<'a> Parser<'a> {
             }
             Tok::StringStart => {
                 let start = self.bump().span.start;
-                self.advance_text(m, start, Vec::new(), false)
+                m.step = Step::WantText {
+                    start,
+                    parts: Vec::new(),
+                    resumed: false,
+                };
+                Ok(())
             }
             Tok::LParen => self.enter_paren(m),
             Tok::LBracket => {
@@ -1587,7 +1627,11 @@ impl<'a> Parser<'a> {
                     m.step = Step::GotExpr(id, false);
                     return Ok(());
                 }
-                self.enter_object_entry(m, start, Vec::new())
+                m.step = Step::WantObjectEntry {
+                    start,
+                    entries: Vec::new(),
+                };
+                Ok(())
             }
             _ => self.step_primary_kw(m),
         }
@@ -1598,27 +1642,27 @@ impl<'a> Parser<'a> {
             Tok::Kw(Kw::If) => {
                 let start = self.bump().span.start;
                 self.skip_nl();
-                self.push_expr_frame(m, FrameKind::IfCond { start }, false)
+                self.push_expr_frame(m, FrameKind::Branch(BranchFrame::IfCond { start }), false)
             }
             Tok::Kw(Kw::Match) => {
                 let start = self.bump().span.start;
-                self.push_expr_frame(m, FrameKind::MatchScrut { start }, false)
+                self.push_expr_frame(m, FrameKind::Match(MatchFrame::Scrut { start }), false)
             }
             Tok::Kw(Kw::Try) => {
                 let start = self.bump().span.start;
-                self.push_expr_frame(m, FrameKind::TryBody { start }, false)
+                self.push_expr_frame(m, FrameKind::Branch(BranchFrame::TryBody { start }), false)
             }
             Tok::Kw(Kw::Raise) => {
                 let start = self.bump().span.start;
                 self.skip_nl();
-                self.push_expr_frame(m, FrameKind::Raise { start }, false)
+                self.push_expr_frame(m, FrameKind::Branch(BranchFrame::Raise { start }), false)
             }
             Tok::Kw(Kw::Let) => {
                 let start = self.bump().span.start;
                 let name = self.expect_name("expected variable name")?;
                 self.expect(&Tok::Eq, "expected '='")?;
                 self.skip_nli();
-                self.push_expr_frame(m, FrameKind::LetVal { start, name }, true)
+                self.push_expr_frame(m, FrameKind::Bind(BindFrame::LetVal { start, name }), true)
             }
             Tok::Kw(Kw::For) => {
                 let start = self.bump().span.start;
@@ -1632,12 +1676,16 @@ impl<'a> Parser<'a> {
                 };
                 self.expect(&Tok::Kw(Kw::In), "expected 'in'")?;
                 self.skip_nl();
-                self.push_expr_frame(m, FrameKind::ForList { start, item, index }, false)
+                self.push_expr_frame(
+                    m,
+                    FrameKind::Bind(BindFrame::ForList { start, item, index }),
+                    false,
+                )
             }
             Tok::Kw(Kw::Query) => {
                 let start = self.bump().span.start;
                 self.expect(&Tok::LParen, "expected '('")?;
-                self.push_expr_frame(m, FrameKind::Query { start }, false)
+                self.push_expr_frame(m, FrameKind::Bind(BindFrame::Query { start }), false)
             }
             Tok::Kw(Kw::Fn) => self.enter_fn_lambda(m),
             _ => Err(self.err_cur("expected expression")),
@@ -1671,7 +1719,7 @@ impl<'a> Parser<'a> {
                 }
                 m.frames.push(Frame {
                     saved: Ctx::fresh(m.ops.len(), keep_forbid),
-                    kind: FrameKind::Lambda { start, params },
+                    kind: FrameKind::Bind(BindFrame::Lambda { start, params }),
                 });
                 m.ctx = Ctx::fresh(m.ops.len(), keep_forbid);
                 m.step = Step::WantExpr;
@@ -1724,25 +1772,26 @@ impl<'a> Parser<'a> {
                     self.skip_nl();
                     let fallback_end = self.bump().span.end;
                     self.enter_depth()?;
-                    m.frames.push(Frame {
-                        saved: m.ctx,
-                        kind: FrameKind::Block {
-                            kind: BlockKind::FnLambda { start, params },
-                            stmts: Vec::new(),
-                            fallback_end,
-                            has_end: true,
-                            fn_idx: None,
-                            wait: StmtWait::Expr,
-                            depth_added: 1,
-                        },
-                    });
+                    let saved = m.ctx;
                     m.ctx = Ctx::fresh(m.ops.len(), false);
-                    m.step = Step::WantStmt;
+                    m.step = Step::WantStmt(BlockFrame {
+                        saved,
+                        kind: BlockKind::FnLambda { start, params },
+                        stmts: Vec::new(),
+                        fallback_end,
+                        has_end: true,
+                        fn_idx: None,
+                        depth_added: 1,
+                    });
                     Ok(())
                 } else {
                     self.skip_nl();
                     let forbid_in = m.ctx.forbid_in;
-                    self.push_expr_frame(m, FrameKind::Lambda { start, params }, forbid_in)
+                    self.push_expr_frame(
+                        m,
+                        FrameKind::Bind(BindFrame::Lambda { start, params }),
+                        forbid_in,
+                    )
                 }
             }
             Tok::Colon => {
@@ -1755,20 +1804,17 @@ impl<'a> Parser<'a> {
                         (colon_end, false)
                     };
                 self.enter_depth()?;
-                m.frames.push(Frame {
-                    saved: m.ctx,
-                    kind: FrameKind::Block {
-                        kind: BlockKind::FnLambda { start, params },
-                        stmts: Vec::new(),
-                        fallback_end,
-                        has_end,
-                        fn_idx: None,
-                        wait: StmtWait::Expr,
-                        depth_added: 1,
-                    },
-                });
+                let saved = m.ctx;
                 m.ctx = Ctx::fresh(m.ops.len(), false);
-                m.step = Step::WantStmt;
+                m.step = Step::WantStmt(BlockFrame {
+                    saved,
+                    kind: BlockKind::FnLambda { start, params },
+                    stmts: Vec::new(),
+                    fallback_end,
+                    has_end,
+                    fn_idx: None,
+                    depth_added: 1,
+                });
                 Ok(())
             }
             _ => Err(self.err_cur("expected '=>' or ':'")),
@@ -1922,20 +1968,14 @@ impl<'a> Parser<'a> {
         mut expr: ExprId,
         blocky: bool,
     ) -> Result<Option<ExprId>, ParseError> {
-        if matches!(
-            m.frames.last(),
-            Some(Frame {
-                kind: FrameKind::StopValue,
-                ..
-            })
-        ) {
+        if m.stop_value && m.frames.is_empty() {
             return Ok(Some(expr));
         }
         if m.ctx.state != ExprState::AfterPipe {
-            expr = self.parse_postfix_after(m, expr)?;
-            if !matches!(m.step, Step::GotExpr(_, _)) {
+            let Some(next) = self.parse_postfix_after(m, expr)? else {
                 return Ok(None);
-            }
+            };
+            expr = next;
         }
         if blocky && *self.peek_kind(0) == Tok::Nl {
             let (n, after) = self.peek_past_nl();
@@ -2029,28 +2069,28 @@ impl<'a> Parser<'a> {
     }
 
     fn reduce_ops(&mut self, m: &mut Machine, mut rhs: ExprId, min_prec: u8) -> ExprId {
-        while m.ops.len() > m.ctx.ops_base {
-            if m.ops[m.ops.len() - 1].prec() < min_prec {
-                break;
-            }
-            let op = m.ops.pop();
+        let mut split = m.ops.len();
+        while split > m.ctx.ops_base && m.ops[split - 1].prec() >= min_prec {
+            split -= 1;
+        }
+        for op in m.ops.drain(split..).rev() {
             let end = self.ast.expr_span(rhs).end;
             match op {
-                Some(Op::Bin { op, lhs, .. }) => {
+                Op::Bin { op, lhs, .. } => {
                     let start = self.ast.expr_span(lhs).start;
                     rhs = self
                         .ast
                         .push_expr(ExprKind::Binary { op, lhs, rhs }, Span { start, end });
                     m.ctx.state = ExprState::Normal;
                 }
-                Some(Op::Cmp { op, lhs }) => {
+                Op::Cmp { op, lhs } => {
                     let start = self.ast.expr_span(lhs).start;
                     rhs = self
                         .ast
                         .push_expr(ExprKind::Compare { op, lhs, rhs }, Span { start, end });
                     m.ctx.state = ExprState::AfterCmp;
                 }
-                Some(Op::Not(start)) => {
+                Op::Not(start) => {
                     self.depth -= 1;
                     rhs = self.ast.push_expr(
                         ExprKind::Unary {
@@ -2061,7 +2101,7 @@ impl<'a> Parser<'a> {
                     );
                     m.ctx.state = ExprState::Normal;
                 }
-                Some(Op::Neg(start)) => {
+                Op::Neg(start) => {
                     self.depth -= 1;
                     rhs = self.ast.push_expr(
                         ExprKind::Unary {
@@ -2071,7 +2111,7 @@ impl<'a> Parser<'a> {
                         Span { start, end },
                     );
                 }
-                Some(Op::Bang(start)) => {
+                Op::Bang(start) => {
                     self.depth -= 1;
                     rhs = self.ast.push_expr(
                         ExprKind::Unary {
@@ -2081,7 +2121,6 @@ impl<'a> Parser<'a> {
                         Span { start, end },
                     );
                 }
-                None => break,
             }
         }
         rhs
@@ -2091,7 +2130,7 @@ impl<'a> Parser<'a> {
         &mut self,
         m: &mut Machine,
         mut base: ExprId,
-    ) -> Result<ExprId, ParseError> {
+    ) -> Result<Option<ExprId>, ParseError> {
         loop {
             match self.peek_kind(0) {
                 Tok::Dot | Tok::OptDot => {
@@ -2106,7 +2145,7 @@ impl<'a> Parser<'a> {
                             },
                             false,
                         )?;
-                        return Ok(base);
+                        return Ok(None);
                     }
                     let field = self.expect_pname("expected field name")?;
                     let start = self.ast.expr_span(base).start;
@@ -2132,9 +2171,9 @@ impl<'a> Parser<'a> {
                         },
                         false,
                     )?;
-                    return Ok(base);
+                    return Ok(None);
                 }
-                _ => return Ok(base),
+                _ => return Ok(Some(base)),
             }
         }
     }
@@ -2210,9 +2249,18 @@ impl<'a> Parser<'a> {
                 self.expect(&Tok::InterpEnd, "expected '}'")?;
                 parts.push(TextPart::Expr(expr));
                 m.ctx = saved;
-                self.advance_text(m, start, parts, true)?;
+                m.step = Step::WantText {
+                    start,
+                    parts,
+                    resumed: true,
+                };
             }
-            other => return self.pop_branch_frame(m, saved, other, expr),
+            FrameKind::Branch(branch) => self.pop_branch_frame(m, saved, branch, expr)?,
+            FrameKind::Bind(bind) => self.pop_bind_frame(m, saved, bind, expr)?,
+            FrameKind::Match(mf) => {
+                let end = self.ast.expr_span(expr).end;
+                self.pop_match_frame(m, saved, mf, expr, end)?;
+            }
         }
         Ok(None)
     }
@@ -2238,15 +2286,14 @@ impl<'a> Parser<'a> {
             if spread {
                 self.bump();
             }
-            self.push_expr_frame(
+            self.push_same_depth_frame(
                 m,
                 FrameKind::List {
                     start,
                     items,
                     spread,
                 },
-                false,
-            )?;
+            );
             return Ok(());
         }
         let end = self.expect(&Tok::RBracket, "expected ']'")?.span.end;
@@ -2277,7 +2324,7 @@ impl<'a> Parser<'a> {
         });
         m.ctx = saved;
         if self.eat_nli_comma_before(&Tok::RBrace) {
-            self.enter_object_entry(m, start, entries)?;
+            m.step = Step::WantObjectEntry { start, entries };
             return Ok(());
         }
         let end = self.expect(&Tok::RBrace, "expected '}'")?.span.end;
@@ -2323,7 +2370,7 @@ impl<'a> Parser<'a> {
                 self.skip_nli();
                 (op, start)
             });
-            self.push_expr_frame(
+            self.push_same_depth_frame(
                 m,
                 FrameKind::CallArg {
                     pipe_lhs,
@@ -2331,8 +2378,7 @@ impl<'a> Parser<'a> {
                     args,
                     implicit: next_imp,
                 },
-                false,
-            )?;
+            );
             return Ok(());
         }
         let end = self.expect(&Tok::RParen, "expected ')'")?.span.end;
@@ -2352,23 +2398,23 @@ impl<'a> Parser<'a> {
         &mut self,
         m: &mut Machine,
         saved: Ctx,
-        kind: FrameKind,
+        kind: BranchFrame,
         expr: ExprId,
-    ) -> Result<Option<ExprId>, ParseError> {
+    ) -> Result<(), ParseError> {
         let end = self.ast.expr_span(expr).end;
         match kind {
-            FrameKind::IfCond { start } => {
+            BranchFrame::IfCond { start } => {
                 self.skip_nl();
                 self.expect(&Tok::Kw(Kw::Then), "expected 'then'")?;
                 self.skip_nl();
                 m.frames.push(Frame {
                     saved,
-                    kind: FrameKind::IfThen { start, cond: expr },
+                    kind: FrameKind::Branch(BranchFrame::IfThen { start, cond: expr }),
                 });
                 m.ctx = Ctx::fresh(m.ops.len(), false);
                 m.step = Step::WantExpr;
             }
-            FrameKind::IfThen { start, cond } => {
+            BranchFrame::IfThen { start, cond } => {
                 let (nl_count, after) = self.peek_past_nl();
                 if *after == Tok::Kw(Kw::Else) {
                     self.pos += nl_count;
@@ -2376,11 +2422,11 @@ impl<'a> Parser<'a> {
                     self.skip_nl();
                     m.frames.push(Frame {
                         saved,
-                        kind: FrameKind::IfElse {
+                        kind: FrameKind::Branch(BranchFrame::IfElse {
                             start,
                             cond,
                             then_branch: expr,
-                        },
+                        }),
                     });
                     m.ctx = Ctx::fresh(m.ops.len(), false);
                     m.step = Step::WantExpr;
@@ -2398,7 +2444,7 @@ impl<'a> Parser<'a> {
                     m.step = Step::GotExpr(id, true);
                 }
             }
-            FrameKind::IfElse {
+            BranchFrame::IfElse {
                 start,
                 cond,
                 then_branch,
@@ -2413,12 +2459,12 @@ impl<'a> Parser<'a> {
                 start,
                 end,
             ),
-            FrameKind::TryBody { start } => {
+            BranchFrame::TryBody { start } => {
                 if *self.peek_kind(0) == Tok::Kw(Kw::Catch) {
                     self.bump();
                     m.frames.push(Frame {
                         saved,
-                        kind: FrameKind::TryCatch { start, body: expr },
+                        kind: FrameKind::Branch(BranchFrame::TryCatch { start, body: expr }),
                     });
                     m.ctx = Ctx::fresh(m.ops.len(), false);
                     m.step = Step::WantExpr;
@@ -2435,7 +2481,7 @@ impl<'a> Parser<'a> {
                     );
                 }
             }
-            FrameKind::TryCatch { start, body } => self.finish_pop(
+            BranchFrame::TryCatch { start, body } => self.finish_pop(
                 m,
                 saved,
                 ExprKind::Try {
@@ -2445,39 +2491,38 @@ impl<'a> Parser<'a> {
                 start,
                 end,
             ),
-            FrameKind::Raise { start } => {
+            BranchFrame::Raise { start } => {
                 self.finish_pop(m, saved, ExprKind::Raise(expr), start, end);
             }
-            other => return self.pop_bind_frame(m, saved, other, expr),
         }
-        Ok(None)
+        Ok(())
     }
 
     fn pop_bind_frame(
         &mut self,
         m: &mut Machine,
         saved: Ctx,
-        kind: FrameKind,
+        kind: BindFrame,
         expr: ExprId,
-    ) -> Result<Option<ExprId>, ParseError> {
+    ) -> Result<(), ParseError> {
         let end = self.ast.expr_span(expr).end;
         match kind {
-            FrameKind::LetVal { start, name } => {
+            BindFrame::LetVal { start, name } => {
                 self.skip_nli();
                 self.expect(&Tok::Kw(Kw::In), "expected 'in'")?;
                 self.skip_nli();
                 m.frames.push(Frame {
                     saved,
-                    kind: FrameKind::LetBody {
+                    kind: FrameKind::Bind(BindFrame::LetBody {
                         start,
                         name,
                         value: expr,
-                    },
+                    }),
                 });
                 m.ctx = Ctx::fresh(m.ops.len(), false);
                 m.step = Step::WantExpr;
             }
-            FrameKind::LetBody { start, name, value } => {
+            BindFrame::LetBody { start, name, value } => {
                 self.finish_pop(
                     m,
                     saved,
@@ -2490,10 +2535,10 @@ impl<'a> Parser<'a> {
                     end,
                 );
             }
-            FrameKind::ForList { start, item, index } => {
+            BindFrame::ForList { start, item, index } => {
                 self.pop_for_list(m, saved, start, item, index, expr)?;
             }
-            FrameKind::ForExpr {
+            BindFrame::ForExpr {
                 start,
                 item,
                 index,
@@ -2510,11 +2555,11 @@ impl<'a> Parser<'a> {
                 start,
                 end,
             ),
-            FrameKind::Query { start } => {
+            BindFrame::Query { start } => {
                 let q_end = self.expect(&Tok::RParen, "expected ')'")?.span.end;
                 self.finish_pop(m, saved, ExprKind::Query(expr), start, q_end);
             }
-            FrameKind::Lambda { start, params } => self.finish_pop(
+            BindFrame::Lambda { start, params } => self.finish_pop(
                 m,
                 saved,
                 ExprKind::Lambda {
@@ -2524,40 +2569,23 @@ impl<'a> Parser<'a> {
                 start,
                 end,
             ),
-            FrameKind::Block {
-                kind,
-                stmts,
-                has_end,
-                fn_idx,
-                wait,
-                depth_added,
-                ..
-            } => {
-                let state = BlockState {
-                    kind,
-                    stmts,
-                    has_end,
-                    fn_idx,
-                    wait,
-                    depth_added,
-                };
-                self.pop_block_stmt(m, saved, state, expr, end)?;
+            BindFrame::Block { block, wait } => {
+                self.pop_block_stmt(m, block, wait, expr, end)?;
             }
-            other => return self.pop_match_frame(m, saved, other, expr, end),
         }
-        Ok(None)
+        Ok(())
     }
 
     fn pop_match_frame(
         &mut self,
         m: &mut Machine,
         saved: Ctx,
-        kind: FrameKind,
+        kind: MatchFrame,
         expr: ExprId,
         end: Pos,
-    ) -> Result<Option<ExprId>, ParseError> {
+    ) -> Result<(), ParseError> {
         match kind {
-            FrameKind::MatchScrut { start } => {
+            MatchFrame::Scrut { start } => {
                 let colon_end = self.expect(&Tok::Colon, "expected ':'")?.span.end;
                 let indented = *self.peek_kind(0) == Tok::Nl && *self.peek_kind(1) == Tok::Indent;
                 if indented {
@@ -2571,7 +2599,7 @@ impl<'a> Parser<'a> {
                 }
                 self.advance_match(m, saved, start, expr, Vec::new(), indented, colon_end)?;
             }
-            FrameKind::MatchArm {
+            MatchFrame::Arm {
                 start,
                 scrutinee,
                 mut arms,
@@ -2589,9 +2617,8 @@ impl<'a> Parser<'a> {
                 });
                 self.advance_match(m, saved, start, scrutinee, arms, indented, end)?;
             }
-            _ => return Ok(Some(expr)),
         }
-        Ok(None)
+        Ok(())
     }
 
     fn pop_for_list(
@@ -2607,35 +2634,31 @@ impl<'a> Parser<'a> {
         if *self.peek_kind(0) == Tok::Nl && *self.peek_kind(1) == Tok::Indent {
             self.skip_nl();
             let fallback_end = self.bump().span.end;
-            m.frames.push(Frame {
-                saved,
-                kind: FrameKind::Block {
-                    kind: BlockKind::For {
-                        start,
-                        item,
-                        index,
-                        list,
-                    },
-                    stmts: Vec::new(),
-                    fallback_end,
-                    has_end: true,
-                    fn_idx: None,
-                    wait: StmtWait::Expr,
-                    depth_added: 1,
-                },
-            });
             m.ctx = Ctx::fresh(m.ops.len(), false);
-            m.step = Step::WantStmt;
-        } else {
-            self.skip_nl();
-            m.frames.push(Frame {
+            m.step = Step::WantStmt(BlockFrame {
                 saved,
-                kind: FrameKind::ForExpr {
+                kind: BlockKind::For {
                     start,
                     item,
                     index,
                     list,
                 },
+                stmts: Vec::new(),
+                fallback_end,
+                has_end: true,
+                fn_idx: None,
+                depth_added: 1,
+            });
+        } else {
+            self.skip_nl();
+            m.frames.push(Frame {
+                saved,
+                kind: FrameKind::Bind(BindFrame::ForExpr {
+                    start,
+                    item,
+                    index,
+                    list,
+                }),
             });
             m.ctx = Ctx::fresh(m.ops.len(), false);
             m.step = Step::WantExpr;
@@ -2646,13 +2669,13 @@ impl<'a> Parser<'a> {
     fn pop_block_stmt(
         &mut self,
         m: &mut Machine,
-        saved: Ctx,
-        mut state: BlockState,
+        mut block: BlockFrame,
+        wait: StmtWait,
         expr: ExprId,
         end: Pos,
     ) -> Result<(), ParseError> {
-        let is_let = matches!(state.wait, StmtWait::Let { .. });
-        let sid = match state.wait {
+        let is_let = matches!(wait, StmtWait::Let { .. });
+        let sid = match wait {
             StmtWait::Expr => {
                 let span = self.ast.expr_span(expr);
                 self.ast.push_stmt(Stmt::Expr(expr), span)
@@ -2673,29 +2696,18 @@ impl<'a> Parser<'a> {
                 self.ast.push_stmt(Stmt::Return { value: expr, span }, span)
             }
         };
-        state.stmts.push(sid);
-        let stmt_idx = state.stmts.len() - 1;
-        m.frames.push(Frame {
-            saved,
-            kind: FrameKind::Block {
-                kind: state.kind,
-                stmts: state.stmts,
-                fallback_end: end,
-                has_end: state.has_end,
-                fn_idx: state.fn_idx,
-                wait: StmtWait::Expr,
-                depth_added: state.depth_added,
-            },
-        });
+        block.stmts.push(sid);
+        let stmt_idx = block.stmts.len() - 1;
+        block.fallback_end = end;
         if is_let && matches!(self.peek_kind(0), Tok::Kw(Kw::Let | Kw::Use | Kw::Return)) {
-            m.step = Step::WantStmt;
+            m.step = Step::WantStmt(block);
             return Ok(());
         }
         if self.match_nl() || matches!(self.peek_kind(0), Tok::Dedent | Tok::RParen | Tok::Eof) {
-            m.step = Step::WantStmt;
+            m.step = Step::WantStmt(block);
             return Ok(());
         }
-        Err(self.leftover_error(Some(expr), state.fn_idx, Some(stmt_idx)))
+        Err(self.leftover_error(Some(expr), block.fn_idx, Some(stmt_idx)))
     }
 
     #[allow(
@@ -2721,14 +2733,14 @@ impl<'a> Parser<'a> {
             self.skip_nl();
             m.frames.push(Frame {
                 saved,
-                kind: FrameKind::MatchArm {
+                kind: FrameKind::Match(MatchFrame::Arm {
                     start,
                     scrutinee,
                     arms,
                     indented,
                     arm_start,
                     pattern,
-                },
+                }),
             });
             m.ctx = Ctx::fresh(m.ops.len(), false);
             m.step = Step::WantExpr;
@@ -2847,23 +2859,10 @@ impl<'a> Parser<'a> {
 
     fn parse_value_only(&mut self) -> Result<ExprId, ParseError> {
         let mut m = Machine::new(false);
-        m.frames.push(Frame {
-            saved: m.ctx,
-            kind: FrameKind::StopValue,
-        });
-        if let Some(first) = self.take_name() {
-            let func = self.parse_funcname(first)?;
-            if *self.peek_kind(0) == Tok::LParen {
-                self.push_call(&mut m, None, func)?;
-            } else {
-                let span = func.span;
-                return Ok(self.ast.push_expr(ExprKind::Var(func), span));
-            }
-        } else {
-            self.step_primary_delim(&mut m)?;
-        }
+        m.stop_value = true;
+        self.step_value_primary(&mut m)?;
         if let Step::GotExpr(id, _) = m.step
-            && m.frames.len() == 1
+            && m.frames.is_empty()
         {
             return Ok(id);
         }
