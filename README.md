@@ -186,7 +186,7 @@ You can release any Go module or Rust crate on its own through the `Release` wor
 - Go modules: `go/dtl/vX.Y.Z`, `go/dtl/cmd/dtl-lsp/vX.Y.Z`, `go/dql/vX.Y.Z`, `go/dql/cmd/dql-lsp/vX.Y.Z`, `go/langserver/vX.Y.Z` (or dispatch `go/base` for `langserver`, `dtl`, and `dql`, then `go/lsp` for `dtl-lsp` and `dql-lsp`)
 - Rust crates: `crates/dtl-lang/vX.Y.Z`, `crates/dql-lang/vX.Y.Z`, `crates/dql-run/vX.Y.Z`, `crates/dql-sql/vX.Y.Z`, `crates/dql-lsp/vX.Y.Z`
 
-Each release validates only the selected folder and writes release notes from commits touching that folder since its previous tag. After a Go release, the workflow automatically opens a PR on `chore/update-go-deps` to bump internal Go module dependencies in `cmd/*-lsp` and clean up obsolete `go/go.work` replace lines. Set `dry_run` to check a release without pushing a tag. For Rust crates, set `publish_crates_io` only after removing `publish = false` and matching the crate version in `Cargo.toml`.
+Each release validates only the selected folder and writes release notes from commits touching that folder since its previous tag. After a Go release, the workflow automatically opens a PR on `chore/update-go-deps` to bump internal Go module dependencies in `cmd/*-lsp` and clean up obsolete `go/go.work` replace lines. Set `dry_run` to check a release without creating tags, releases, or PRs. For Rust crates, set `publish_crates_io` only after removing `publish = false` and matching the crate version in `Cargo.toml`.
 
 ## Licence
 

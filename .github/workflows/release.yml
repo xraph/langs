@@ -247,7 +247,7 @@ jobs:
         run: |
           set -euo pipefail
           tag="${TARGET}/${VERSION}"
-          prev=$(git tag --list "${TARGET}/v*" --sort=-v:refname | grep -Fxv "$tag" | head -n 1 || true)
+          prev=$(git -c versionsort.suffix=- tag --list "${TARGET}/v*" --sort=-v:refname | grep -Fxv "$tag" | head -n 1 || true)
           range="${prev:+$prev..}HEAD"
           {
             echo "## $TARGET $VERSION"
@@ -314,7 +314,7 @@ jobs:
 
   bump-go-deps:
     needs: [plan, release-go]
-    if: needs.plan.outputs.kind == 'go' && needs.plan.outputs.dry_run != 'true'
+    if: needs.plan.outputs.kind == 'go' && needs.plan.outputs.dry_run != 'true' && needs.plan.outputs.target != 'go/lsp' && needs.plan.outputs.target != 'go/dtl/cmd/dtl-lsp' && needs.plan.outputs.target != 'go/dql/cmd/dql-lsp'
     runs-on: ubuntu-latest
     concurrency:
       group: bump-go-deps-${{ github.repository }}
@@ -346,16 +346,17 @@ jobs:
 
           summary=""
           for base in "${base_modules[@]}"; do
-            latest_tag=$(git tag --list "${base}/v*" --sort=-v:refname | head -n 1 || true)
+            latest_tag=$(git -c versionsort.suffix=- tag --list "${base}/v*" --sort=-v:refname | head -n 1 || true)
             if [ -z "$latest_tag" ]; then
               echo "no tag found yet for $base; skipping"
               continue
             fi
             ver="${latest_tag##*/}"
             mod="github.com/xraph/langs/${base}"
+            mod_re=${mod//./\\.}
             for dep in "${dep_modules[@]}"; do
-              if grep -Eq "[[:space:]]${mod}[[:space:]]" "$dep/go.mod"; then
-                cur=$(awk -v m="$mod" '$1 == m { print $2; exit }' "$dep/go.mod")
+              if grep -Eq "[[:space:]]${mod_re}[[:space:]]" "$dep/go.mod"; then
+                cur=$(awk -v m="$mod" '$1 == m { print $2; exit } $1 == "require" && $2 == m { print $3; exit }' "$dep/go.mod")
                 if [ "$cur" != "$ver" ]; then
                   echo "updating $dep: $mod $cur -> $ver"
                   go mod edit -C "$dep" -require="${mod}@${ver}"
@@ -378,8 +379,9 @@ jobs:
 
           for base in "${base_modules[@]}"; do
             mod="github.com/xraph/langs/${base}"
-            if ! find go -name go.mod -not -path 'go/dtl/benchmarks/go.mod' -exec grep -Eq "[[:space:]]${mod}[[:space:]]+v0\\.0\\.0" {} +; then
-              if grep -Eq "${mod}[[:space:]]+v0\\.0\\.0[[:space:]]+=>" go/go.work; then
+            mod_re=${mod//./\\.}
+            if ! find go -name go.mod -not -path 'go/dtl/benchmarks/go.mod' -exec grep -Eq "[[:space:]]${mod_re}[[:space:]]+v0\\.0\\.0" {} +; then
+              if grep -Eq "(^|[[:space:]])${mod_re}[[:space:]]+v0\\.0\\.0[[:space:]]+=>" go/go.work; then
                 echo "dropping obsolete replace for $mod@v0.0.0 from go/go.work"
                 go work edit -dropreplace="${mod}@v0.0.0" go/go.work
                 summary="${summary}- \`go/go.work\`: drop \`replace ${mod} v0.0.0\`"$'\n'
@@ -482,7 +484,7 @@ jobs:
           TAG: ${{ needs.plan.outputs.tag }}
         run: |
           set -euo pipefail
-          prev=$(git tag --list "${TARGET}/v*" --sort=-v:refname | grep -Fxv "$TAG" | head -n 1 || true)
+          prev=$(git -c versionsort.suffix=- tag --list "${TARGET}/v*" --sort=-v:refname | grep -Fxv "$TAG" | head -n 1 || true)
           range="${prev:+$prev..}HEAD"
           {
             echo "## $TARGET $VERSION"
