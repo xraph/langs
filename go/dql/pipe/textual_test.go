@@ -424,3 +424,46 @@ func TestParseTextLenient_sourceErrorStillFails(t *testing.T) {
 		t.Fatalf("unterminated string should still hard-error in lenient mode")
 	}
 }
+
+func TestParseText_rejectsTrailingAndUnexpectedTokens(t *testing.T) {
+	cases := []struct {
+		name  string
+		query string
+	}{
+		{"select trailing field", `source asset | select a b`},
+		{"select incomplete alias", `source asset | select a as`},
+		{"select bad alias keyword", `source asset | select a foo b`},
+		{"select trailing after alias", `source asset | select a as b c`},
+		{"sort unknown direction", `source asset | sort x up`},
+		{"sort trailing after direction", `source asset | sort x desc nonsense`},
+		{"sort unexpected sign before direction", `source asset | sort x -desc`},
+		{"topPerGroup trailing after orderBy", `source asset | topPerGroup 3 by a, b orderBy c desc zz`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if q, err := ParseText(tc.query); err == nil {
+				t.Fatalf("ParseText(%q) unexpectedly succeeded: %+v", tc.query, q)
+			}
+		})
+	}
+}
+
+func TestParseText_selectAndSortValidForms(t *testing.T) {
+	cases := []string{
+		`source asset | select a`,
+		`source asset | select a, b`,
+		`source asset | select a as x, b as y`,
+		`source asset | select "a b" as c`,
+		`source asset | sort x`,
+		`source asset | sort x asc`,
+		`source asset | sort x desc, y`,
+		`source asset | topPerGroup 3 by a, b orderBy c desc`,
+	}
+	for _, q := range cases {
+		t.Run(q, func(t *testing.T) {
+			if _, err := ParseText(q); err != nil {
+				t.Fatalf("ParseText(%q) unexpected error: %v", q, err)
+			}
+		})
+	}
+}

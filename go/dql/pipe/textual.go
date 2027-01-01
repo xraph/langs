@@ -508,8 +508,16 @@ func parseSelect(toks []token) (map[string]any, error) {
 			continue
 		}
 		f := map[string]any{"field": p[0].value()}
-		if len(p) == 3 && strings.ToLower(p[1].text) == "as" {
+		if len(p) == 1 {
+			// field only
+		} else if len(p) == 3 && strings.ToLower(p[1].text) == "as" {
 			f["as"] = p[2].value()
+		} else if len(p) > 3 && strings.ToLower(p[1].text) == "as" {
+			return nil, fmt.Errorf("select: unexpected token %q", p[3].text)
+		} else if len(p) == 2 && strings.ToLower(p[1].text) == "as" {
+			return nil, fmt.Errorf("select: expected alias after `as`")
+		} else {
+			return nil, fmt.Errorf("select: unexpected token %q", p[1].text)
 		}
 		sel = append(sel, f)
 	}
@@ -546,7 +554,12 @@ func parseSort(toks []token) (map[string]any, error) {
 			d := strings.ToLower(p[1].text)
 			if d == "asc" || d == "desc" {
 				key["dir"] = d
+			} else {
+				return nil, fmt.Errorf("sort: unexpected direction %q (expected asc or desc)", p[1].text)
 			}
+		}
+		if len(p) > 2 {
+			return nil, fmt.Errorf("sort: unexpected token %q", p[2].text)
 		}
 		by = append(by, key)
 	}
