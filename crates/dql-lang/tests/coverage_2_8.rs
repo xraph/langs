@@ -1,0 +1,1366 @@
+//! Integration tests covering reachable branches in piece 2.8 codecs, reader, writer, and classic lowering.
+
+use std::collections::BTreeMap;
+
+use dql_lang::{
+    AggSpec, AssertScope, CallArg, CallMode, CompareOp, ComputeSource, Condition, DedupeKeep,
+    DocLimits, DqlError, ErrorKind, Expand, FillMethod, FlagOrList, GapfillMethod, Head, JoinOn,
+    JoinSide, JoinType, Literal, LookupMode, NearTarget, NullsOrder, Operand, OrderKey,
+    OrderTarget, ParamDecl, ParamOr, ParamType, PivotFn, Plan, PlanOptions, ProjectSpec,
+    SampleMethod, SampleSize, SelectItem, SortDir, Source, Stage, Step, TestOp, UnknownKeyPolicy,
+    WalkBudget, WalkDir, WalkOptions, WalkStart, WalkStep, read_json, read_yaml, write_json,
+    write_yaml,
+};
+
+fn read_j(input: &str) -> Result<dql_lang::ReadDocument, Vec<DqlError>> {
+    read_json(input, &DocLimits::CRATE, UnknownKeyPolicy::Error)
+}
+
+fn read_y(input: &str) -> Result<dql_lang::ReadDocument, Vec<DqlError>> {
+    read_yaml(input, &DocLimits::CRATE, UnknownKeyPolicy::Error)
+}
+
+fn assert_first_err(res: Result<dql_lang::ReadDocument, Vec<DqlError>>, expected: ErrorKind) {
+    let errs = res.expect_err("expected error");
+    assert!(!errs.is_empty(), "expected at least one error");
+    assert_eq!(errs[0].kind, expected, "unexpected error: {:?}", errs[0]);
+}
+
+fn assert_has_err(res: Result<dql_lang::ReadDocument, Vec<DqlError>>, expected: ErrorKind) {
+    let errs = res.expect_err("expected error");
+    assert!(
+        errs.iter().any(|e| e.kind == expected),
+        "expected {expected:?} in {errs:?}"
+    );
+}
+
+fn base_plan(pipe: Vec<Stage>) -> Plan {
+    Plan {
+        params: Vec::new(),
+        given: BTreeMap::new(),
+        options: PlanOptions::default(),
+        head: Head::Source(Source::Dataset("orders".to_string())),
+        pipe,
+    }
+}
+
+fn stage(step: Step) -> Stage {
+    Stage {
+        id: None,
+        from: None,
+        step,
+        at: None,
+    }
+}
+
+fn assert_no_secret(res: &Result<dql_lang::ReadDocument, Vec<DqlError>>, secret: &str) {
+    let errs = res.as_ref().expect_err("expected error");
+    for err in errs {
+        assert!(
+            !err.message.contains(secret),
+            "error leaked secret value: {}",
+            err.message
+        );
+    }
+}
+
+#[test]
+fn classic_alias_rewriting_and_errors() {
+    // Classic join types: right, full, and invalid join shapes/types.
+    let doc = read_j(
+        r#"{
+            "from": "orders",
+            "join": [
+                {"dataset": "users", "alias": "u", "type": "right", "on": {"left": "user_id", "right": "id"}},
+                {"dataset": "orgs", "alias": "o", "type": "full", "on": {"left": "org_id", "right": "id"}}
+            ],
+            "where": {
+                "and": [
+                    {"not": {"expr": "u.active == true"}},
+                    {"field": "other.flag", "op": "==", "value": 1},
+                    {"field": "u.score", "op": ">=", "value": 2},
+                    {"field": "o.tier", "op": "<=", "value": 3}
+                ]
+            },
+            "computed": [
+                {"name": "label", "expr": "\"unterminated\\"}
+            ],
+            "groupBy": ["u.country", "status"],
+            "aggregate": [
+                {"fn": "SUM", "field": "u.amount", "as": "total"},
+                {"fn": "SUM", "expr": "o.fee * 2", "as": "fees"}
+            ],
+            "orderBy": [{"expr": "u.amount + 1", "dir": "desc"}]
+        }"#,
+    )
+    .expect("classic query with join aliases should parse");
+
+    let pipe = &doc.plan.pipe;
+    assert!(matches!(
+        &pipe[0].step,
+        Step::Join {
+            join_type: JoinType::Right,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &pipe[1].step,
+        Step::Join {
+            join_type: JoinType::Full,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &pipe[2].step,
+        Step::Compute { target, .. } if target == "label"
+    ));
+    assert!(matches!(&pipe[3].step, Step::Filter { .. }));
+    assert!(matches!(
+        &pipe[4].step,
+        Step::Aggregate { keys, aggs }
+            if keys == &["u_country", "status"]
+                && aggs[0].field.as_deref() == Some("u_amount")
+                && aggs[1].expr.as_ref().map(|e| e.source.as_str()) == Some("o_fee * 2")
+    ));
+    assert!(matches!(
+        &pipe[5].step,
+        Step::Sort { by }
+            if matches!(&by[0].target, OrderTarget::Expr(e) if e.source == "u_amount + 1")
+    ));
+}
+
+#[test]
+fn classic_select_aliases_and_errors() {
+    // Select items with join aliases: wildcard, alias rename rewrite, expr without renames,
+    // and alias followed by dot and non-ident char.
+    let star = read_j(
+        r#"{
+            "from": "orders",
+            "join": [{"dataset": "users", "alias": "u", "type": "left", "on": {"left": "user_id", "right": "id"}}],
+            "select": ["*"]
+        }"#,
+    )
+    .expect("classic select star with join");
+    assert!(matches!(
+        &star.plan.pipe[2].step,
+        Step::Project {
+            spec: ProjectSpec::Select(items)
+        } if matches!(items.first(), Some(SelectItem::All { .. }))
+    ));
+
+    let no_rename_expr = read_j(
+        r#"{
+            "from": "orders",
+            "join": [{"dataset": "users", "alias": "u", "type": "left", "on": {"left": "user_id", "right": "id"}}],
+            "select": [
+                {"field": "u.id", "as": "uid"},
+                {"expr": "u.+1", "as": "odd"}
+            ]
+        }"#,
+    )
+    .expect("classic select with explicit alias and trailing dot");
+    assert!(matches!(
+        &no_rename_expr.plan.pipe[2].step,
+        Step::Project {
+            spec: ProjectSpec::Select(items),
+        } if matches!(&items[0], SelectItem::Field { field, alias: Some(a) } if field == "u_id" && a == "uid")
+            && matches!(&items[1], SelectItem::Expr { expr, alias } if expr.source == "u.+1" && alias == "odd")
+    ));
+
+    let rename_hit = read_j(
+        r#"{
+            "from": "orders",
+            "join": [{"dataset": "users", "alias": "u", "type": "left", "on": {"left": "user_id", "right": "id"}}],
+            "select": ["u.name", "u.email", "u_name", {"expr": "u.name + u_name", "as": "both"}]
+        }"#,
+    )
+    .expect("classic select with rename collision");
+    assert!(
+        matches!(&rename_hit.plan.pipe[2].step, Step::Rename { map } if map == &[
+            ("u_name".to_string(), "name".to_string()),
+            ("u_email".to_string(), "email".to_string()),
+        ])
+    );
+    assert!(matches!(
+        &rename_hit.plan.pipe[3].step,
+        Step::Project {
+            spec: ProjectSpec::Select(items),
+        } if matches!(&items[0], SelectItem::Field { field, alias: None } if field == "name")
+            && matches!(&items[1], SelectItem::Field { field, alias: None } if field == "email")
+            && matches!(&items[2], SelectItem::Field { field, alias: None } if field == "name")
+            && matches!(&items[3], SelectItem::Expr { expr, .. } if expr.source == "name + name")
+    ));
+
+    // Classic validation errors.
+    assert_first_err(read_j(r#"{"from":"t","join":"bad"}"#), ErrorKind::BadShape);
+    assert_first_err(read_j(r#"{"from":"t","join":[1]}"#), ErrorKind::BadShape);
+    assert_first_err(
+        read_j(r#"{"from":"t","join":[{"dataset":"u","type":"sideways"}]}"#),
+        ErrorKind::UnknownWord,
+    );
+    assert_first_err(
+        read_j(r#"{"from":"t","computed":"bad"}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"from":"t","computed":[1]}"#),
+        ErrorKind::BadShape,
+    );
+}
+
+#[test]
+fn doc_read_helper_and_header_errors() {
+    // Hit MAX_ERRORS (20) inside push_err using classic keys + unknown keys in pipe mode.
+    let too_many = read_j(
+        r#"{
+            "mode": "pipe",
+            "from": "t",
+            "where": "x",
+            "having": "x",
+            "computed": [],
+            "groupBy": [],
+            "aggregate": [],
+            "select": [],
+            "orderBy": [],
+            "limit": 1,
+            "offset": 0,
+            "join": [],
+            "u1": 1, "u2": 2, "u3": 3, "u4": 4, "u5": 5,
+            "u6": 6, "u7": 7, "u8": 8, "u9": 9, "u10": 10,
+            "u11": 11, "u12": 12, "u13": 13, "u14": 14, "u15": 15
+        }"#,
+    );
+    assert_eq!(too_many.expect_err("expected capped errors").len(), 20);
+
+    // Non-object root and non-string mode.
+    assert_first_err(read_j("[1,2,3]"), ErrorKind::BadShape);
+    assert_first_err(read_j(r#"{"mode": 42}"#), ErrorKind::BadShape);
+
+    // Missing/bad header shapes.
+    assert_first_err(read_j(r#"{"mode":"pipe"}"#), ErrorKind::MissingSource);
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","write":"insert","from":123}"#),
+        ErrorKind::MissingSource,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","write":"upsert","from":"t"}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(read_j(r#"{"mode":"pipe","from":123}"#), ErrorKind::BadShape);
+    assert_first_err(read_j(r#"{"mode":"pipe","from":{}}"#), ErrorKind::BadShape);
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":{"dataset":"a","call":"b"}}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":{"call":"fn","args":"bad"}}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":{"call":"fn","named":"bad"}}"#),
+        ErrorKind::BadShape,
+    );
+    let call_plain = read_j(r#"{"mode":"pipe","from":{"call":"fn"}}"#).expect("bare call source");
+    assert!(matches!(
+        call_plain.plan.head,
+        Head::Source(Source::Call { ref name, ref args, ref named })
+            if name == "fn" && args.is_empty() && named.is_empty()
+    ));
+
+    // Walk source without start list and with non-object budget.
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":{"walk":"edges","links":["e"]}}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":{"walk":"edges","start":["a"],"links":["e"],"budget":1}}"#),
+        ErrorKind::BadShape,
+    );
+
+    // Params, parameters, viz, opt_str, opt_bool, str_list errors.
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","params":"bad"}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","params":[1]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(
+            r#"{"mode":"pipe","from":"t","params":[{"name":"p","type":"string","required":"yes"}]}"#,
+        ),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","parameters":"bad"}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","viz":123}"#),
+        ErrorKind::BadShape,
+    );
+    let viz_no_cfg = read_j(r#"{"mode":"pipe","from":"t","viz":{"type":"bar","autoViz":true}}"#)
+        .expect("viz without config");
+    assert!(
+        viz_no_cfg
+            .plan
+            .options
+            .viz
+            .is_some_and(|v| v.config.is_empty())
+    );
+}
+
+#[test]
+fn doc_read_option_and_condition_errors() {
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","expand":"a"}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","expand":[1]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","projectId":7}"#),
+        ErrorKind::BadShape,
+    );
+
+    // Condition errors and deep condition depth limit (65 nested `not`).
+    let mut deep_not = r#"{"expr":"true"}"#.to_string();
+    for _ in 0..65 {
+        deep_not = format!(r#"{{"not":{deep_not}}}"#);
+    }
+    assert_first_err(
+        read_j(&format!(
+            r#"{{"mode":"pipe","from":"t","pipe":[{{"op":"filter","where":{deep_not}}}]}}"#
+        )),
+        ErrorKind::TooDeep,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"filter","where":123}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"filter","where":{"and":1}}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"filter","where":{"and":[]}}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(
+            r#"{"mode":"pipe","from":"t","pipe":[{"op":"filter","where":{"field":"a","op":"in"}}]}"#,
+        ),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(
+            r#"{"mode":"pipe","from":"t","pipe":[{"op":"filter","where":{"field":"a","op":"in","value":123}}]}"#,
+        ),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(
+            r#"{"mode":"pipe","from":"t","pipe":[{"op":"filter","where":{"field":"a","op":"=="}}]}"#,
+        ),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(
+            r#"{"mode":"pipe","from":"t","pipe":[{"op":"filter","where":{"field":"a","op":"contains"}}]}"#,
+        ),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(
+            r#"{"mode":"pipe","from":"t","pipe":[{"op":"filter","where":{"field":"a","op":"between","value":5}}]}"#,
+        ),
+        ErrorKind::BadShape,
+    );
+    let cmp_secret = read_j(
+        r#"{"mode":"pipe","from":"t","pipe":[{"op":"filter","where":{"field":"a","op":"between","value":"secret-tok"}}]}"#,
+    );
+    assert_no_secret(&cmp_secret, "secret-tok");
+    assert_first_err(cmp_secret, ErrorKind::BadShape);
+}
+
+#[test]
+fn doc_read_list_and_scalar_errors() {
+    // Order list, param_or_str, param_or_i64, param_or_f64, agg list, join on errors.
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"sort","by":1}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"sort","by":[1]}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(
+            r#"{"mode":"pipe","from":"t","pipe":[{"op":"sort","by":[{"field":"a","expr":"b"}]}]}"#,
+        ),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(
+            r#"{"mode":"pipe","from":"t","pipe":[{"op":"match","columns":["a"],"for":{"bad":1}}]}"#,
+        ),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"limit","n":"nope"}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"limit","n":true}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(
+            r#"{"mode":"pipe","from":"t","pipe":[{"op":"near","field":"v","to":[1.0],"within":"nope"}]}"#,
+        ),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(
+            r#"{"mode":"pipe","from":"t","pipe":[{"op":"near","field":"v","to":[1.0],"within":true}]}"#,
+        ),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"aggregate","aggs":1}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"aggregate","aggs":[1]}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(
+            r#"{"mode":"pipe","from":"t","pipe":[{"op":"aggregate","aggs":[{"fn":"COUNT","as":"c","args":1}]}]}"#,
+        ),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(
+            r#"{"mode":"pipe","from":"t","pipe":[{"op":"join","type":"inner","dataset":"u","on":1}]}"#,
+        ),
+        ErrorKind::BadShape,
+    );
+}
+
+#[test]
+fn doc_read_pipe_and_compound_errors() {
+    // Non-list pipe, non-object stage, missing/non-string op, empty stage id (`is_valid_ident("")`).
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":123}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[1]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{}]}"#),
+        ErrorKind::UnknownStep,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"limit","id":"","n":1}]}"#),
+        ErrorKind::BadShape,
+    );
+    // Invalid stage inside a nested pipe covers top_level == false path.
+    assert_first_err(
+        read_j(
+            r#"{"mode":"pipe","from":"t","pipe":[{"op":"merge","sources":[{"pipe":[{"op":"bogus"}]}]}]}"#,
+        ),
+        ErrorKind::UnknownStep,
+    );
+
+    // Pipe depth limit (> 8 nested pipes).
+    let mut nested = r#"[{"op":"limit","n":1}]"#.to_string();
+    for _ in 0..9 {
+        nested = format!(r#"[{{"op":"merge","sources":[{{"pipe":{nested}}}]}}]"#);
+    }
+    assert_first_err(
+        read_j(&format!(r#"{{"mode":"pipe","from":"t","pipe":{nested}}}"#)),
+        ErrorKind::TooDeep,
+    );
+
+    // Compound step errors.
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"merge","sources":1}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"merge","sources":[{}]}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(
+            r#"{"mode":"pipe","from":"t","pipe":[{"op":"intersect","sources":[{"pipe":[{"op":"limit","n":1}]},{"pipe":[{"op":"limit","n":2}]}],"by":123}]}"#,
+        ),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"except","right":{"pipe":[]}}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"except","left":{"pipe":[]}}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(
+            r#"{"mode":"pipe","from":"t","pipe":[{"op":"except","left":{"pipe":[]},"right":{"pipe":[]},"by":1}]}"#,
+        ),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(
+            r#"{"mode":"pipe","from":"t","pipe":[{"op":"branch","then":[{"op":"limit","n":1}]}]}"#,
+        ),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"branch","when":"x == 1"}]}"#),
+        ErrorKind::BadShape,
+    );
+}
+
+#[test]
+fn doc_read_leaf_step_errors_and_variants() {
+    // Missing/bad leaf step fields.
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"rename"}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"rename","map":{}}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"timeBucket","field":"ts","as":"b"}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"sort"}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"topPerGroup"}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"topPerGroup","n":3}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"topPerGroup","n":3,"by":[]}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"aggregate"}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"histogram","field":"x"}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"asOf"}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"match","columns":["a"]}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"project","select":1}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"project","select":[1]}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(
+            r#"{"mode":"pipe","from":"t","pipe":[{"op":"project","select":[{"field":"a","expr":"b"}]}]}"#,
+        ),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"compute","as":"x"}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"compute","as":"x","kind":"formula"}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"sheet"}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"sheet","formulas":[]}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"sheet","formulas":[1]}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"transform","compute":[]}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"transform","compute":[1]}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"cast"}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"cast","casts":[1]}]}"#),
+        ErrorKind::BadShape,
+    );
+}
+
+#[test]
+fn doc_read_leaf_step_errors_part_two_and_variants() {
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"gapfill","field":"ts"}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"callFunction","name":"f","args":1}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"near","field":"v"}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(
+            r#"{"mode":"pipe","from":"t","pipe":[{"op":"near","field":"v","to":{"$text":"hi","x":1}}]}"#,
+        ),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"near","field":"v","to":123}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"walk","links":["e"],"start":1}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(
+            r#"{"mode":"pipe","from":"t","pipe":[{"op":"walk","links":["e"],"start":{"table":"n","ids":1}}]}"#,
+        ),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","write":"update","from":"t","pipe":[{"op":"set"}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","write":"update","from":"t","pipe":[{"op":"set","set":{}}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","write":"insert","from":"t","pipe":[{"op":"rows"}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","write":"insert","from":"t","pipe":[{"op":"rows","rows":123}]}"#),
+        ErrorKind::BadShape,
+    );
+}
+
+#[test]
+fn doc_read_leaf_step_valid_variants() {
+    // Valid leaf step variants previously uncovered.
+    let doc = read_j(
+        r#"{
+            "mode": "pipe",
+            "from": "t",
+            "pipe": [
+                {"op": "project"},
+                {"op": "pivot", "columnKey": "k", "valueField": "v", "aggregate": "min"},
+                {"op": "pivot", "columnKey": "k", "valueField": "v", "aggregate": "max"},
+                {"op": "sample", "n": 10, "method": "random"},
+                {"op": "gapfill", "field": "ts", "interval": "1h", "method": "null"},
+                {"op": "callFunction", "name": "f", "args": {"cfg": {"k": 1}}},
+                {"op": "near", "field": "v", "to": "$vec"},
+                {"op": "walk", "start": {"table": "nodes", "ids": ["a", "b"]}, "links": ["e"]}
+            ]
+        }"#,
+    )
+    .expect("valid leaf step variants");
+    let steps = &doc.plan.pipe;
+    assert!(matches!(
+        &steps[0].step,
+        Step::Project { spec: ProjectSpec::Select(items) } if matches!(items.as_slice(), [SelectItem::All { alias: None }])
+    ));
+    assert!(matches!(
+        &steps[1].step,
+        Step::Pivot {
+            aggregate: PivotFn::Min,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &steps[2].step,
+        Step::Pivot {
+            aggregate: PivotFn::Max,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &steps[3].step,
+        Step::Sample {
+            method: Some(SampleMethod::Random),
+            ..
+        }
+    ));
+    assert!(matches!(
+        &steps[4].step,
+        Step::Gapfill {
+            method: Some(GapfillMethod::Null),
+            ..
+        }
+    ));
+    assert!(matches!(
+        &steps[5].step,
+        Step::CallFunction { args, .. } if matches!(&args[0].1, CallArg::Literal(Literal::Object(_)))
+    ));
+    assert!(matches!(
+        &steps[6].step,
+        Step::Near { target: NearTarget::Param(p), .. } if p == "vec"
+    ));
+    assert!(matches!(
+        &steps[7].step,
+        Step::Walk(ws) if ws.start.as_ref().is_some_and(|s| s.table == "nodes" && s.ids.len() == 2)
+    ));
+
+    let set_list = read_j(
+        r#"{"mode":"pipe","write":"update","from":"t","pipe":[{"op":"set","set":{"tags":["a","b"]}}]}"#,
+    )
+    .expect("set with list literal");
+    assert!(
+        matches!(&set_list.plan.pipe[0].step, Step::Set { assignments } if assignments[0].0 == "tags")
+    );
+}
+
+fn write_sample_plan_steps() -> Vec<Stage> {
+    let mut steps = vec![
+        stage(Step::Filter {
+            filter: Condition::And(vec![
+                Condition::Test {
+                    field: "a".to_string(),
+                    op: TestOp::Compare(CompareOp::Ge, Operand::Literal(Literal::Int(1))),
+                    at: None,
+                },
+                Condition::Test {
+                    field: "b".to_string(),
+                    op: TestOp::Compare(CompareOp::Le, Operand::Literal(Literal::Int(9))),
+                    at: None,
+                },
+            ]),
+        }),
+        stage(Step::Project {
+            spec: ProjectSpec::Select(Vec::new()),
+        }),
+        stage(Step::FillNulls {
+            columns: vec!["x".to_string()],
+            method: FillMethod::Value,
+            value: None,
+            partition_by: Vec::new(),
+            order_by: Vec::new(),
+        }),
+        stage(Step::Pivot {
+            row_keys: Vec::new(),
+            column_key: "k".to_string(),
+            value_field: "v".to_string(),
+            aggregate: PivotFn::Min,
+            fill_value: None,
+            prefix: None,
+        }),
+        stage(Step::Pivot {
+            row_keys: Vec::new(),
+            column_key: "k".to_string(),
+            value_field: "v".to_string(),
+            aggregate: PivotFn::Max,
+            fill_value: None,
+            prefix: None,
+        }),
+        stage(Step::Sample {
+            size: SampleSize::Count(ParamOr::Value(5)),
+            seed: None,
+            method: Some(SampleMethod::Random),
+        }),
+        stage(Step::Gapfill {
+            field: "ts".to_string(),
+            interval: ParamOr::Value("1h".to_string()),
+            start: None,
+            end: None,
+            to: None,
+            method: Some(GapfillMethod::Null),
+            value: None,
+            group_by: Vec::new(),
+            carry: Vec::new(),
+        }),
+        stage(Step::Gapfill {
+            field: "ts".to_string(),
+            interval: ParamOr::Value("1h".to_string()),
+            start: None,
+            end: None,
+            to: None,
+            method: Some(GapfillMethod::Value),
+            value: None,
+            group_by: Vec::new(),
+            carry: Vec::new(),
+        }),
+    ];
+    steps.extend(write_sample_plan_tail());
+    steps
+}
+
+fn write_sample_plan_tail() -> Vec<Stage> {
+    vec![
+        stage(Step::Window {
+            func: "ROW_NUMBER".to_string(),
+            field: None,
+            offset: None,
+            default: None,
+            partition_by: Vec::new(),
+            order_by: vec![OrderKey {
+                target: OrderTarget::Field("ts".to_string()),
+                dir: SortDir::Asc,
+                nulls: Some(NullsOrder::First),
+            }],
+            target: "rn".to_string(),
+        }),
+        stage(Step::Near {
+            field: "emb".to_string(),
+            target: NearTarget::Param("q".to_string()),
+            within: None,
+            alias: None,
+        }),
+        stage(Step::Walk(WalkStep {
+            start: Some(WalkStart {
+                table: "nodes".to_string(),
+                ids: vec![Operand::Literal(Literal::Text("n1".to_string()))],
+            }),
+            options: WalkOptions {
+                links: vec!["edge".to_string()],
+                direction: Some(WalkDir::Out),
+                to: None,
+                depth_from: None,
+                depth: None,
+                rule: None,
+                path: false,
+                budget: Some(WalkBudget {
+                    rows: Some(ParamOr::Value(100)),
+                    bytes: None,
+                    ms: Some(ParamOr::Value(50)),
+                }),
+                alias: None,
+            },
+        })),
+    ]
+}
+
+#[test]
+fn doc_write_options_params_and_step_variants() {
+    let mut viz_cfg = BTreeMap::new();
+    viz_cfg.insert("stacked".to_string(), Literal::Bool(true));
+
+    let mut call_named = BTreeMap::new();
+    call_named.insert("region".to_string(), Operand::BareWord("us".to_string()));
+
+    let plan = Plan {
+        params: vec![
+            ParamDecl {
+                name: "i".to_string(),
+                ty: ParamType::Int32,
+                required: false,
+                default: None,
+                description: None,
+                at: None,
+            },
+            ParamDecl {
+                name: "f".to_string(),
+                ty: ParamType::Float,
+                required: false,
+                default: None,
+                description: None,
+                at: None,
+            },
+            ParamDecl {
+                name: "b".to_string(),
+                ty: ParamType::Bool,
+                required: false,
+                default: None,
+                description: None,
+                at: None,
+            },
+            ParamDecl {
+                name: "d".to_string(),
+                ty: ParamType::Datetime,
+                required: false,
+                default: None,
+                description: None,
+                at: None,
+            },
+        ],
+        given: BTreeMap::new(),
+        options: PlanOptions {
+            project_id: None,
+            viz: Some(dql_lang::Viz {
+                kind: Some("line".to_string()),
+                config: viz_cfg,
+                auto_viz: Some(false),
+            }),
+            expand: Some(Expand::All),
+            with_formulas: Some(FlagOrList::All),
+            with_functions: Some(FlagOrList::Names(vec!["fn_a".to_string()])),
+            omit_pipe_stats: true,
+        },
+        head: Head::Source(Source::Call {
+            name: "fetch".to_string(),
+            args: vec![Operand::BareWord("daily".to_string())],
+            named: call_named,
+        }),
+        pipe: write_sample_plan_steps(),
+    };
+    let json = write_json(&plan).expect("write_json should succeed");
+    let yaml = write_yaml(&plan).expect("write_yaml should succeed");
+    let from_j = read_j(&json).expect("written JSON must re-read");
+    let from_y = read_y(&yaml).expect("written YAML must re-read");
+    assert!(from_j.plan.options.omit_pipe_stats);
+    assert_eq!(from_j.plan.options.expand, Some(Expand::All));
+    assert_eq!(from_j.plan.options.with_formulas, Some(FlagOrList::All));
+    assert_eq!(
+        from_j.plan.options.with_functions,
+        Some(FlagOrList::Names(vec!["fn_a".to_string()]))
+    );
+    assert_eq!(from_j.plan.params.len(), 4);
+    assert_eq!(from_y.plan.params.len(), 4);
+    assert!(json.contains("\"op\":\"project\",\"select\":[{\"field\":\"*\"}]"));
+    assert!(json.contains("\"method\":\"random\""));
+    assert!(json.contains("\"method\":\"null\""));
+    assert!(json.contains("\"to\":\"$q\""));
+    assert!(json.contains("\"budget\":{\"rows\":100,\"ms\":50}"));
+}
+
+#[test]
+fn doc_write_omissions_and_non_finite_yaml() {
+    // Also cover FlagOrList::Names for with_formulas and FlagOrList::All for with_functions.
+    let mut p2 = base_plan(vec![
+        stage(Step::Assert {
+            expr: dql_lang::Expr {
+                source: "a > 0".to_string(),
+                at: None,
+            },
+            scope: AssertScope::Row,
+            message: None,
+        }),
+        stage(Step::Compute {
+            target: "c".to_string(),
+            source: ComputeSource::Expr(dql_lang::Expr {
+                source: "1".to_string(),
+                at: None,
+            }),
+        }),
+        stage(Step::Dedupe {
+            by: vec!["id".to_string()],
+            keep: DedupeKeep::First,
+            order_by: Vec::new(),
+        }),
+        stage(Step::Aggregate {
+            keys: Vec::new(),
+            aggs: vec![AggSpec {
+                func: "count".to_string(),
+                field: None,
+                expr: None,
+                args: Vec::new(),
+                target: "n".to_string(),
+            }],
+        }),
+        stage(Step::Lookup {
+            dataset: "d".to_string(),
+            on: JoinOn {
+                left: "a".to_string(),
+                right: "b".to_string(),
+            },
+            mode: LookupMode::Left,
+            side: JoinSide {
+                alias: None,
+                select: Vec::new(),
+                filter: None,
+                limit: None,
+            },
+            cache_ttl_ms: None,
+        }),
+        stage(Step::CallFunction {
+            name: "f".to_string(),
+            args: Vec::new(),
+            alias: None,
+            mode: CallMode::PerRow,
+            pure: false,
+            literal_args: false,
+        }),
+    ]);
+    p2.options.viz = Some(dql_lang::Viz {
+        kind: None,
+        config: BTreeMap::new(),
+        auto_viz: None,
+    });
+    p2.options.with_formulas = Some(FlagOrList::Names(vec!["f1".to_string()]));
+    p2.options.with_functions = Some(FlagOrList::All);
+    p2.head = Head::Source(Source::Call {
+        name: "bare".to_string(),
+        args: Vec::new(),
+        named: BTreeMap::new(),
+    });
+    p2.pipe.push(stage(Step::Window {
+        func: "LAG".to_string(),
+        field: Some("x".to_string()),
+        offset: None,
+        default: None,
+        partition_by: Vec::new(),
+        order_by: Vec::new(),
+        target: "prev_x".to_string(),
+    }));
+    p2.pipe.push(stage(Step::Walk(WalkStep {
+        start: None,
+        options: WalkOptions {
+            links: vec!["edge".to_string()],
+            direction: None,
+            to: None,
+            depth_from: None,
+            depth: None,
+            rule: None,
+            path: false,
+            budget: Some(WalkBudget {
+                rows: None,
+                bytes: None,
+                ms: None,
+            }),
+            alias: None,
+        },
+    })));
+    let j2 = write_json(&p2).expect("write_json p2");
+    assert!(j2.contains("\"withFormulas\":[\"f1\"]"));
+    assert!(j2.contains("\"withFunctions\":true"));
+    assert!(!j2.contains("\"viz\""));
+    assert!(!j2.contains("\"budget\""));
+    assert!(j2.contains("\"from\":{\"call\":\"bare\"}"));
+}
+
+#[test]
+fn doc_write_non_finite_yaml_rejected() {
+    let mut non_finite = base_plan(Vec::new());
+    non_finite
+        .given
+        .insert("bad".to_string(), Literal::Float(f64::NAN));
+    let yaml_err = write_yaml(&non_finite).expect_err("non-finite float rejected in YAML");
+    assert_eq!(yaml_err.kind, ErrorKind::BadNumber);
+}
+
+#[test]
+fn json_codec_errors_escapes_and_pointers() {
+    // Non-string id triggers DocValue::as_str -> None; non-list pipe triggers DocValue::as_list -> None.
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"limit","id":1,"n":1}]}"#),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":42}"#),
+        ErrorKind::BadShape,
+    );
+
+    // RFC 6901 escaping (~ -> ~0, / -> ~1) in duplicate key pointer.
+    let dup = read_j(r#"{"a~b/c":1,"a~b/c":2}"#).expect_err("duplicate key");
+    assert_eq!(dup[0].kind, ErrorKind::BadDocument);
+    assert_eq!(
+        dup[0].at,
+        Some(dql_lang::Place::Pointer("/a~0b~1c".to_string()))
+    );
+
+    // String escape decoding (\/, \b, \f, \r) and round-trip encoding (\b, \f, \r).
+    let esc_doc = read_j(r#"{"mode":"pipe","from":"t","parameters":{"s":"a\/b\bc\fd\re"}}"#)
+        .expect("valid escapes");
+    assert_eq!(
+        esc_doc.plan.given.get("s"),
+        Some(&Literal::Text("a/b\x08c\x0cd\re".to_string()))
+    );
+    let written = write_json(&esc_doc.plan).expect("write escapes");
+    assert!(written.contains(r"\b"));
+    assert!(written.contains(r"\f"));
+    assert!(written.contains(r"\r"));
+
+    // Syntax error paths.
+    assert_first_err(read_j(r#"{"a":"\u12"#), ErrorKind::BadDocument);
+    assert_first_err(read_j(r#"{"a":"\u12"}"#), ErrorKind::BadDocument);
+    assert_first_err(read_j(r#"{"a":"\"#), ErrorKind::BadDocument);
+    assert_first_err(read_j(r#"{"a":"unterminated"#), ErrorKind::BadDocument);
+    assert_first_err(read_j(r#"{"a" 1}"#), ErrorKind::BadDocument);
+    assert_first_err(read_j(r"[1}"), ErrorKind::BadDocument);
+    assert_first_err(read_j(r#"{"a":1]"#), ErrorKind::BadDocument);
+    assert_first_err(read_j(r#"{"a":1"#), ErrorKind::BadDocument);
+    assert_first_err(read_j(r"[1"), ErrorKind::BadDocument);
+}
+
+#[test]
+fn yaml_codec_preprocess_quotes_and_escapes() {
+    // Empty input, content after `...`, CRLF line endings,
+    // trailing block scalar reset, unclosed quote at EOF.
+    assert_first_err(read_y(""), ErrorKind::BadDocument);
+    assert_first_err(read_y("from: t\n...\nextra: 1\n"), ErrorKind::BadDocument);
+    let crlf = read_y("from: t\r\nlimit: 5\r\n").expect("CRLF line endings");
+    assert_eq!(crlf.plan.pipe.len(), 1);
+    assert_first_err(read_y("from: \"unterminated"), ErrorKind::BadDocument);
+    assert_first_err(read_y("from: 'unterminated"), ErrorKind::BadDocument);
+
+    // Block scalar followed by another key resets in_block_scalar; invalid header suffix.
+    let bs_reset =
+        read_y("mode: pipe\nfrom: t\nparameters:\n  a: |\n    line1\n  b: |foo\npipe: []\n");
+    assert_first_err(bs_reset, ErrorKind::BadDocument);
+
+    let bs_ok = read_y(
+        "mode: pipe\nfrom: t\nparameters:\n  a:   |\n    line1\n  b: 2\n  c: |-\n    x\n  list:\n    -   |\n      indented\n  note: val # inline\npipe: []\n",
+    )
+    .expect("block scalar reset and inline comments");
+    assert_eq!(
+        bs_ok.plan.given.get("a"),
+        Some(&Literal::Text("line1\n".to_string()))
+    );
+    assert_eq!(bs_ok.plan.given.get("b"), Some(&Literal::Int(2)));
+    assert_eq!(
+        bs_ok.plan.given.get("note"),
+        Some(&Literal::Text("val".to_string()))
+    );
+
+    // Double-quoted multiline escapes: trailing backslash on line, escaped LF/CRLF,
+    // trailing whitespace trimming, blank line folding, CRLF folding, leading spaces.
+    let multi = read_y(
+        "mode: pipe\nfrom: t\nparameters:\n  e: \"a\\\n    b\"\n  ec: \"a\\\r\n    b\"\n  f: \"hi  \r\n    \r\n    there\"\n  g: \"\\0\\a\\b\\v\\f\\e\\ \\N\\_\\L\\P\"\npipe: []\n",
+    )
+    .expect("yaml escapes and multiline folding");
+    assert_eq!(
+        multi.plan.given.get("e"),
+        Some(&Literal::Text("ab".to_string()))
+    );
+    assert_eq!(
+        multi.plan.given.get("ec"),
+        Some(&Literal::Text("ab".to_string()))
+    );
+    assert_eq!(
+        multi.plan.given.get("f"),
+        Some(&Literal::Text("hi\nthere".to_string()))
+    );
+    assert_eq!(
+        multi.plan.given.get("g"),
+        Some(&Literal::Text(
+            "\0\x07\x08\x0b\x0c\x1b \u{0085}\u{00A0}\u{2028}\u{2029}".to_string()
+        ))
+    );
+
+    // Invalid escapes and numbers.
+    assert_first_err(read_y("a: \"\\x1"), ErrorKind::BadDocument);
+    assert_first_err(read_y("a: \"\\x1\""), ErrorKind::BadDocument);
+    assert_first_err(read_y("a: \"\\xZZ\""), ErrorKind::BadDocument);
+    assert_first_err(read_y("a: \"\\U00110000\""), ErrorKind::BadDocument);
+    assert_first_err(read_y("a: \"\\"), ErrorKind::BadDocument);
+    assert_first_err(read_y("a: 0o7777777777777777777777"), ErrorKind::BadNumber);
+
+    // Float exponents with +/- and non-float token ending in `e`.
+    let num_doc =
+        read_y("mode: pipe\nfrom: t\nparameters:\n  p: 1e+2\n  n: 2e-1\n  s: 1e\npipe: []\n")
+            .expect("yaml float exponents and plain string");
+    assert_eq!(num_doc.plan.given.get("p"), Some(&Literal::Float(100.0)));
+    assert_eq!(num_doc.plan.given.get("n"), Some(&Literal::Float(0.2)));
+    assert_eq!(
+        num_doc.plan.given.get("s"),
+        Some(&Literal::Text("1e".to_string()))
+    );
+
+    // Empty anchor name and anchor name terminated by `:`.
+    assert_first_err(read_y("a: & val"), ErrorKind::BadDocument);
+    let colon_anchor = read_y("mode: pipe\nfrom: &anc:\n  t\npipe: []\n");
+    assert_first_err(colon_anchor, ErrorKind::BadDocument);
+    let colon_anc_ok =
+        read_y("mode: pipe\nfrom: t\nparameters:\n  a: &anc: hi\n  b: *anc:\npipe: []\n");
+    assert_first_err(colon_anc_ok, ErrorKind::BadDocument);
+    let anc_eol = read_y("mode: pipe\nfrom: t\nparameters:\n  a: &anc:\n  b: *anc\npipe: []\n")
+        .expect("anchor stopping before colon at EOL");
+    assert_eq!(
+        anc_eol.plan.given.get("a"),
+        Some(&Literal::Text(":".to_string()))
+    );
+    assert_eq!(
+        anc_eol.plan.given.get("b"),
+        Some(&Literal::Text(":".to_string()))
+    );
+
+    // Multiline flow line containing `#` comment and trailing backslash in double-quoted line.
+    let flow_comment = read_y("mode: pipe\nfrom: t\nparameters:\n  l: [1, # cmt\n    2, 's', \"d\", plain # tail\n  ]\n  m: {}\npipe: []\n")
+        .expect("flow collection with comment and quotes");
+    assert_eq!(
+        flow_comment.plan.given.get("l"),
+        Some(&Literal::List(vec![
+            Literal::Int(1),
+            Literal::Int(2),
+            Literal::Text("s".to_string()),
+            Literal::Text("d".to_string()),
+            Literal::Text("plain".to_string()),
+        ]))
+    );
+    assert_eq!(
+        flow_comment.plan.given.get("m"),
+        Some(&Literal::Object(BTreeMap::new()))
+    );
+}
+
+#[test]
+fn yaml_codec_flow_and_block_parsing() {
+    // Flow syntax errors.
+    assert_first_err(read_y("a: ["), ErrorKind::BadDocument);
+    assert_first_err(read_y("a: [*]"), ErrorKind::BadDocument);
+    assert_first_err(read_y("a: [1}"), ErrorKind::BadDocument);
+    assert_first_err(read_y("a: {x: 1]"), ErrorKind::BadDocument);
+    assert_first_err(read_y("a: {x}"), ErrorKind::BadDocument);
+    assert_first_err(read_y("a: [1"), ErrorKind::BadDocument);
+    assert_first_err(read_y("a: [1,"), ErrorKind::BadDocument);
+
+    // Inline trailing content and invalid alias syntax.
+    assert_first_err(read_y("a: [1, 2] extra"), ErrorKind::BadDocument);
+    assert_first_err(read_y("a: \"hi\" extra"), ErrorKind::BadDocument);
+    assert_first_err(read_y("a: *"), ErrorKind::BadDocument);
+    assert_first_err(read_y("a: *foo bar"), ErrorKind::BadDocument);
+
+    // Single-quoted block mapping key, quoted segments inside unquoted keys, and comment on scalar.
+    let block = read_y(
+        "mode: pipe\nfrom: t\nparameters:\n  'sq': 1\n  empty_bs: |\n  empty_bs2: |2\n    hi\n  next: 1\n  rows:\n    - a: |\n        block\n    - b:\n    - |\n      seq_block\n    - &seq_anc - 9\n    - &map_anc\n      k: 1\n    - &orphan_anc\n    - \n      sub: 2\n  nested_scalar:\n    hello # cmt\n  x 'a''b': 1\n  y \"a\\\"b\": 2\npipe: []\n",
+    )
+    .expect("block parsing edge cases");
+    assert_eq!(block.plan.given.get("sq"), Some(&Literal::Int(1)));
+    assert_eq!(
+        block.plan.given.get("empty_bs"),
+        Some(&Literal::Text(String::new()))
+    );
+    assert_eq!(
+        block.plan.given.get("empty_bs2"),
+        Some(&Literal::Text("hi\n".to_string()))
+    );
+    assert_eq!(
+        block.plan.given.get("nested_scalar"),
+        Some(&Literal::Text("hello".to_string()))
+    );
+    assert_eq!(block.plan.given.get("x 'a''b'"), Some(&Literal::Int(1)));
+    assert_eq!(block.plan.given.get("y \"a\\\"b\""), Some(&Literal::Int(2)));
+
+    // Block scalar with line dedented below explicit indent.
+    let dedent = read_y("mode: pipe\nfrom: t\nparameters:\n  a: |2\n    hi\n  b: 1\npipe: []\n")
+        .expect("block scalar stops on dedent");
+    assert_eq!(
+        dedent.plan.given.get("a"),
+        Some(&Literal::Text("hi\n".to_string()))
+    );
+    assert_eq!(dedent.plan.given.get("b"), Some(&Literal::Int(1)));
+
+    // Root-level scalar and root-level block scalar (fail document shape check after YAML parses).
+    assert_first_err(read_y("hello\n"), ErrorKind::BadShape);
+    assert_first_err(read_y("|\n  hello\n"), ErrorKind::BadShape);
+
+    // Trailing content after root scalar and unexpected value inside map without pending key.
+    assert_first_err(read_y("hello\na: 1\n"), ErrorKind::BadDocument);
+    assert_first_err(read_y("a: 1\n  hello\n"), ErrorKind::BadDocument);
+
+    // Seq map entry with empty value (no child) gets null via finalize_block_frame.
+    let seq_null = read_y("mode: pipe\nfrom: t\nparameters:\n  s:\n    - a:\npipe: []\n")
+        .expect("seq map entry empty value");
+    let mut expected_obj = BTreeMap::new();
+    expected_obj.insert("a".to_string(), Literal::Null);
+    assert_eq!(
+        seq_null.plan.given.get("s"),
+        Some(&Literal::List(vec![Literal::Object(expected_obj)]))
+    );
+}
+
+#[test]
+fn yaml_codec_alias_errors_and_limits() {
+    // Byte limit.
+    let tiny_bytes = DocLimits {
+        max_bytes: 4,
+        max_yaml_expanded_bytes: 1024,
+        max_doc_depth: 128,
+    };
+    assert_first_err(
+        read_yaml("from: orders\n", &tiny_bytes, UnknownKeyPolicy::Error),
+        ErrorKind::SourceTooLong,
+    );
+
+    // Expanded byte limit hit on Bool value.
+    let tiny_exp = DocLimits {
+        max_bytes: 1024,
+        max_yaml_expanded_bytes: 10,
+        max_doc_depth: 128,
+    };
+    assert_first_err(
+        read_yaml("a: true\n", &tiny_exp, UnknownKeyPolicy::Error),
+        ErrorKind::SourceTooLong,
+    );
+
+    // Cyclic and undefined aliases in map keys and values.
+    assert_first_err(read_y("&k *k: 1\n"), ErrorKind::BadDocument);
+    assert_first_err(read_y("*missing: 1\n"), ErrorKind::BadDocument);
+    assert_first_err(read_y("a: &v *v\n"), ErrorKind::BadDocument);
+
+    // Block parser depth limits (seq-map-entry and nested seq dash).
+    let shallow = DocLimits {
+        max_bytes: 4096,
+        max_yaml_expanded_bytes: 4096,
+        max_doc_depth: 3,
+    };
+    assert_has_err(
+        read_yaml(
+            "- a:\n  - b:\n    - c:\n      - d: 1\n",
+            &shallow,
+            UnknownKeyPolicy::Error,
+        ),
+        ErrorKind::TooDeep,
+    );
+    assert_has_err(
+        read_yaml("- - - - 1\n", &shallow, UnknownKeyPolicy::Error),
+        ErrorKind::TooDeep,
+    );
+
+    // Expander depth limits when an alias embeds a map or seq at the depth boundary.
+    let exp_depth = DocLimits {
+        max_bytes: 4096,
+        max_yaml_expanded_bytes: 4096,
+        max_doc_depth: 3,
+    };
+    assert_has_err(
+        read_yaml(
+            "m: &m\n  x: 1\na:\n  b:\n    c: *m\n",
+            &exp_depth,
+            UnknownKeyPolicy::Error,
+        ),
+        ErrorKind::TooDeep,
+    );
+    assert_has_err(
+        read_yaml(
+            "s: &s\n  - 1\na:\n  b:\n    c: *s\n",
+            &exp_depth,
+            UnknownKeyPolicy::Error,
+        ),
+        ErrorKind::TooDeep,
+    );
+}
