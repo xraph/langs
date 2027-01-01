@@ -10,6 +10,9 @@ mod json_codec;
 mod normalize;
 mod plan;
 mod schema_gen;
+mod text_lex;
+mod text_read;
+mod text_write;
 mod types;
 mod yaml_codec;
 
@@ -27,6 +30,8 @@ pub use plan::{
     WriteHead,
 };
 pub use schema_gen::{json_schema, step_reference_markdown};
+pub use text_read::{ReadText, TextLimits, read_text};
+pub use text_write::write_text;
 pub use types::{
     CastErrorMode, CastType, ColumnOrigin, CompareOp, Condition, Expr, InList, Interval, Literal,
     NullsOrder, Operand, OrderKey, OrderTarget, ParamDecl, ParamOr, ParamType, Point, SortDir,
