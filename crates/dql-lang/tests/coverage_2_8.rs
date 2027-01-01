@@ -1384,3 +1384,929 @@ fn yaml_nested_mapping_under_valued_entry_rejected() {
         ErrorKind::BadDocument,
     );
 }
+
+fn assert_err_at(json: &str, expected_kind: ErrorKind, expected_ptr: &str) {
+    match read_j(json) {
+        Ok(_) => panic!("expected error for {json}"),
+        Err(errs) => {
+            assert!(!errs.is_empty(), "expected at least one error for {json}");
+            assert_eq!(
+                errs[0].kind, expected_kind,
+                "wrong kind for {json}: {:?}",
+                errs[0]
+            );
+            assert_eq!(
+                errs[0].at,
+                Some(dql_lang::Place::Pointer(expected_ptr.to_string())),
+                "wrong pointer for {json}: {:?}",
+                errs[0]
+            );
+        }
+    }
+}
+
+fn assert_err_cases(cases: &[(&str, ErrorKind, &str)]) {
+    for &(json, kind, ptr) in cases {
+        assert_err_at(json, kind, ptr);
+    }
+}
+
+#[test]
+fn json_codec_invalid_low_surrogate_hex() {
+    assert_err_at(r#"{"a":"\uD800\uZZZZ"}"#, ErrorKind::BadDocument, "/a");
+}
+
+#[test]
+fn classic_join_and_computed_field_errors() {
+    assert_err_cases(&[
+        (
+            r#"{"from":"t","join":[{"dataset":1,"type":"inner","on":{"left":"a","right":"b"}}]}"#,
+            ErrorKind::BadShape,
+            "/join/0/dataset",
+        ),
+        (
+            r#"{"from":"t","join":[{"dataset":"u","alias":1,"type":"inner","on":{"left":"a","right":"b"}}]}"#,
+            ErrorKind::BadShape,
+            "/join/0/alias",
+        ),
+        (
+            r#"{"from":"t","join":[{"dataset":"u","type":1,"on":{"left":"a","right":"b"}}]}"#,
+            ErrorKind::BadShape,
+            "/join/0/type",
+        ),
+        (
+            r#"{"from":"t","join":[{"dataset":"u","type":"inner","on":1}]}"#,
+            ErrorKind::BadShape,
+            "/join/0/on",
+        ),
+        (
+            r#"{"from":"t","computed":[{"name":1,"expr":"x"}]}"#,
+            ErrorKind::BadShape,
+            "/computed/0/name",
+        ),
+        (
+            r#"{"from":"t","computed":[{"name":"c","expr":1}]}"#,
+            ErrorKind::BadShape,
+            "/computed/0/expr",
+        ),
+    ]);
+}
+
+#[test]
+fn yaml_codec_remaining_syntax_and_header_regions() {
+    // Doc start/end markers followed by tab and inline comment (trim_end strips trailing tab).
+    let tab_doc = read_y("---\t# start\nfrom: t\n...\t# end\n").expect("tab after doc markers");
+    assert!(matches!(
+        &tab_doc.plan.head,
+        Head::Source(Source::Dataset(name)) if name == "t"
+    ));
+
+    // Block header suffixes with chomp + indent in both orders.
+    let headers =
+        read_y("mode: pipe\nfrom: t\nparameters:\n  a: |-2\n    hi\n  b: |2-\n    yo\npipe: []\n")
+            .expect("block scalar chomp and indent suffixes");
+    assert_eq!(
+        headers.plan.given.get("a"),
+        Some(&Literal::Text("hi".to_string()))
+    );
+    assert_eq!(
+        headers.plan.given.get("b"),
+        Some(&Literal::Text("yo".to_string()))
+    );
+
+    // Single-quoted CRLF folding, tab after colon on quoted key, and indented seq item value.
+    let misc = read_y(
+        "mode: pipe\r\nfrom: t\r\nparameters:\r\n  sq: 'hi\r\n    there'\r\n  'k':\t1\r\n  s:\r\n    -\r\n      hello\r\npipe: []\r\n",
+    )
+    .expect("single-quoted CRLF, quoted key tab, and nested seq value");
+    assert_eq!(
+        misc.plan.given.get("sq"),
+        Some(&Literal::Text("hi there".to_string()))
+    );
+    assert_eq!(misc.plan.given.get("k"), Some(&Literal::Int(1)));
+    assert_eq!(
+        misc.plan.given.get("s"),
+        Some(&Literal::List(vec![Literal::Text("hello".to_string())]))
+    );
+
+    // Syntax error paths across escapes, flow values, anchors, block scalars, and keys.
+    let bad_docs = [
+        "a: \"\\u12\"",
+        "a: \"\\U1234\"",
+        "a: ['unterminated]",
+        "a: [\"\\xZZ\"]",
+        "a: [&]",
+        "'unterminated",
+        "\"\\xZZ\": 1",
+        "& : 1",
+        "- & : 1",
+        "- k: & foo",
+        "- k: |bad",
+        "- k: [1",
+        "- \"\\xZZ\": 1",
+        "- & foo",
+        "- |bad",
+        "- [1",
+        "& foo",
+        "|bad",
+        "[1",
+    ];
+    for input in bad_docs {
+        assert_first_err(read_y(input), ErrorKind::BadDocument);
+    }
+
+    // Overflowing octal integers in flow scalar and block mapping key.
+    assert_first_err(
+        read_y("a: [0o7777777777777777777777]"),
+        ErrorKind::BadNumber,
+    );
+    assert_first_err(read_y("0o7777777777777777777777: 1"), ErrorKind::BadNumber);
+}
+
+#[test]
+fn yaml_codec_expanded_limits_and_empty_object_write() {
+    let cases = [
+        ("abcdef: 1\n", 5),
+        ("a: null\n", 8),
+        ("a: 1\n", 10),
+        ("a: 1.5\n", 10),
+        ("a: [1, 2, 3]\n", 10),
+        ("a: {x: 1, y: 2}\n", 10),
+    ];
+    for (input, max_yaml_expanded_bytes) in cases {
+        let limits = DocLimits {
+            max_bytes: 1024,
+            max_yaml_expanded_bytes,
+            max_doc_depth: 128,
+        };
+        assert_first_err(
+            read_yaml(input, &limits, UnknownKeyPolicy::Error),
+            ErrorKind::SourceTooLong,
+        );
+    }
+
+    let mut plan = base_plan(Vec::new());
+    plan.given
+        .insert("empty".to_string(), Literal::Object(BTreeMap::new()));
+    let yaml = write_yaml(&plan).expect("write_yaml with empty object");
+    assert!(yaml.contains("empty: {}\n"), "unexpected yaml:\n{yaml}");
+}
+
+fn assert_pipe_bad(cases: &[(&str, &str)]) {
+    for &(step, ptr) in cases {
+        let json = format!(r#"{{"mode":"pipe","from":"t","pipe":[{step}]}}"#);
+        assert_err_at(&json, ErrorKind::BadShape, ptr);
+    }
+}
+
+#[test]
+fn doc_read_helper_and_cond_err_paths() {
+    assert_pipe_bad(&[
+        (r#"{"op":"groupBy","keys":1}"#, "/pipe/0/keys"),
+        (
+            r#"{"op":"timeBucket","field":"ts","interval":{"$text":1},"as":"b"}"#,
+            "/pipe/0/interval/$text",
+        ),
+        (
+            r#"{"op":"timeBucket","field":"ts","interval":1,"as":"b"}"#,
+            "/pipe/0/interval",
+        ),
+        (
+            r#"{"op":"timeBucket","field":"ts","interval":"1h","as":"b","tz":1}"#,
+            "/pipe/0/tz",
+        ),
+        (
+            r#"{"op":"window","fn":"LAG","as":"p","offset":"bad"}"#,
+            "/pipe/0/offset",
+        ),
+        (
+            r#"{"op":"filter","where":{"field":"a","op":"==","value":{"$text":1}}}"#,
+            "/pipe/0/where/value/$text",
+        ),
+        (r#"{"op":"sort","by":[{"field":1}]}"#, "/pipe/0/by/0/field"),
+        (r#"{"op":"sort","by":[{"expr":1}]}"#, "/pipe/0/by/0/expr"),
+        (
+            r#"{"op":"sort","by":[{"field":"a","dir":1}]}"#,
+            "/pipe/0/by/0/dir",
+        ),
+        (
+            r#"{"op":"sort","by":[{"field":"a","nulls":1}]}"#,
+            "/pipe/0/by/0/nulls",
+        ),
+        (
+            r#"{"op":"filter","where":{"expr":1}}"#,
+            "/pipe/0/where/expr",
+        ),
+        (
+            r#"{"op":"filter","where":{"field":1,"op":"==","value":1}}"#,
+            "/pipe/0/where/field",
+        ),
+        (
+            r#"{"op":"filter","where":{"field":"a","op":1,"value":1}}"#,
+            "/pipe/0/where/op",
+        ),
+        (
+            r#"{"op":"filter","where":{"field":"a","op":"in","value":[{"$text":1}]}}"#,
+            "/pipe/0/where/value/0/$text",
+        ),
+        (
+            r#"{"op":"filter","where":{"field":"a","op":"contains","value":{"$text":1}}}"#,
+            "/pipe/0/where/value/$text",
+        ),
+        (
+            r#"{"op":"filter","where":{"field":"a","op":"between","value":[{"$text":1},2]}}"#,
+            "/pipe/0/where/value/0/$text",
+        ),
+        (
+            r#"{"op":"filter","where":{"field":"a","op":"between","value":[1,{"$text":1}]}}"#,
+            "/pipe/0/where/value/1/$text",
+        ),
+        (r#"{"op":"limit","from":1,"n":1}"#, "/pipe/0/from"),
+    ]);
+}
+
+#[test]
+fn doc_read_params_viz_and_write_header_err_paths() {
+    assert_err_cases(&[
+        (
+            r#"{"mode":"pipe","from":"t","params":[{"name":1,"type":"string"}]}"#,
+            ErrorKind::BadShape,
+            "/params/0/name",
+        ),
+        (
+            r#"{"mode":"pipe","from":"t","params":[{"name":"p","type":1}]}"#,
+            ErrorKind::BadShape,
+            "/params/0/type",
+        ),
+        (
+            r#"{"mode":"pipe","from":"t","params":[{"name":"p","type":"string","description":1}]}"#,
+            ErrorKind::BadShape,
+            "/params/0/description",
+        ),
+        (
+            r#"{"mode":"pipe","from":"t","viz":{"type":1}}"#,
+            ErrorKind::BadShape,
+            "/viz/type",
+        ),
+        (
+            r#"{"mode":"pipe","from":"t","viz":{"config":1}}"#,
+            ErrorKind::BadShape,
+            "/viz/config",
+        ),
+        (
+            r#"{"mode":"pipe","from":"t","viz":{"autoViz":1}}"#,
+            ErrorKind::BadShape,
+            "/viz/autoViz",
+        ),
+        (
+            r#"{"mode":"pipe","from":"t","withFormulas":1}"#,
+            ErrorKind::BadShape,
+            "/withFormulas",
+        ),
+        (
+            r#"{"mode":"pipe","from":"t","withFunctions":1}"#,
+            ErrorKind::BadShape,
+            "/withFunctions",
+        ),
+        (
+            r#"{"mode":"pipe","from":"t","omit_pipe_stats":1}"#,
+            ErrorKind::BadShape,
+            "/omit_pipe_stats",
+        ),
+        (
+            r#"{"mode":"pipe","from":"t","withFormulas":[1]}"#,
+            ErrorKind::BadShape,
+            "/withFormulas/0",
+        ),
+        (
+            r#"{"mode":"pipe","write":1,"from":"t"}"#,
+            ErrorKind::BadShape,
+            "/write",
+        ),
+        (
+            r#"{"mode":"pipe","write":"update","from":"t","all":1}"#,
+            ErrorKind::BadShape,
+            "/all",
+        ),
+        (
+            r#"{"mode":"pipe","write":"delete","from":"t","all":1}"#,
+            ErrorKind::BadShape,
+            "/all",
+        ),
+    ]);
+}
+
+#[test]
+fn doc_read_source_and_walk_header_err_paths() {
+    assert_err_cases(&[
+        (
+            r#"{"mode":"pipe","from":{"dataset":1}}"#,
+            ErrorKind::BadShape,
+            "/from/dataset",
+        ),
+        (
+            r#"{"mode":"pipe","from":{"call":1}}"#,
+            ErrorKind::BadShape,
+            "/from/call",
+        ),
+        (
+            r#"{"mode":"pipe","from":{"call":"f","args":[{"$text":1}]}}"#,
+            ErrorKind::BadShape,
+            "/from/args/0/$text",
+        ),
+        (
+            r#"{"mode":"pipe","from":{"call":"f","named":{"k":{"$text":1}}}}"#,
+            ErrorKind::BadShape,
+            "/from/named/k/$text",
+        ),
+        (
+            r#"{"mode":"pipe","from":{"walk":1,"start":["a"],"links":["e"]}}"#,
+            ErrorKind::BadShape,
+            "/from/walk",
+        ),
+        (
+            r#"{"mode":"pipe","from":{"walk":"n","start":[{"$text":1}],"links":["e"]}}"#,
+            ErrorKind::BadShape,
+            "/from/start/0/$text",
+        ),
+        (
+            r#"{"mode":"pipe","from":{"walk":"n","start":["a"],"links":1}}"#,
+            ErrorKind::BadShape,
+            "/from/links",
+        ),
+        (
+            r#"{"mode":"pipe","from":{"walk":"n","start":["a"],"links":["e"],"direction":1}}"#,
+            ErrorKind::BadShape,
+            "/from/direction",
+        ),
+        (
+            r#"{"mode":"pipe","from":{"walk":"n","start":["a"],"links":["e"],"to":1}}"#,
+            ErrorKind::BadShape,
+            "/from/to",
+        ),
+        (
+            r#"{"mode":"pipe","from":{"walk":"n","start":["a"],"links":["e"],"depthFrom":"x"}}"#,
+            ErrorKind::BadShape,
+            "/from/depthFrom",
+        ),
+        (
+            r#"{"mode":"pipe","from":{"walk":"n","start":["a"],"links":["e"],"depth":"x"}}"#,
+            ErrorKind::BadShape,
+            "/from/depth",
+        ),
+        (
+            r#"{"mode":"pipe","from":{"walk":"n","start":["a"],"links":["e"],"rule":1}}"#,
+            ErrorKind::BadShape,
+            "/from/rule",
+        ),
+        (
+            r#"{"mode":"pipe","from":{"walk":"n","start":["a"],"links":["e"],"path":1}}"#,
+            ErrorKind::BadShape,
+            "/from/path",
+        ),
+        (
+            r#"{"mode":"pipe","from":{"walk":"n","start":["a"],"links":["e"],"budget":{"rows":"x"}}}"#,
+            ErrorKind::BadShape,
+            "/from/budget/rows",
+        ),
+        (
+            r#"{"mode":"pipe","from":{"walk":"n","start":["a"],"links":["e"],"budget":{"bytes":"x"}}}"#,
+            ErrorKind::BadShape,
+            "/from/budget/bytes",
+        ),
+        (
+            r#"{"mode":"pipe","from":{"walk":"n","start":["a"],"links":["e"],"budget":{"ms":"x"}}}"#,
+            ErrorKind::BadShape,
+            "/from/budget/ms",
+        ),
+        (
+            r#"{"mode":"pipe","from":{"walk":"n","start":["a"],"links":["e"],"as":1}}"#,
+            ErrorKind::BadShape,
+            "/from/as",
+        ),
+    ]);
+}
+
+#[test]
+fn doc_read_agg_join_side_and_shape_err_paths() {
+    assert_pipe_bad(&[
+        (
+            r#"{"op":"aggregate","aggs":[{"fn":1,"as":"c"}]}"#,
+            "/pipe/0/aggs/0/fn",
+        ),
+        (
+            r#"{"op":"aggregate","aggs":[{"fn":"count","as":1}]}"#,
+            "/pipe/0/aggs/0/as",
+        ),
+        (
+            r#"{"op":"aggregate","aggs":[{"fn":"sum","as":"s","field":1}]}"#,
+            "/pipe/0/aggs/0/field",
+        ),
+        (
+            r#"{"op":"aggregate","aggs":[{"fn":"sum","as":"s","expr":1}]}"#,
+            "/pipe/0/aggs/0/expr",
+        ),
+        (
+            r#"{"op":"aggregate","aggs":[{"fn":"pct","as":"p","args":[{"$text":1}]}]}"#,
+            "/pipe/0/aggs/0/args/0/$text",
+        ),
+        (
+            r#"{"op":"join","type":"inner","dataset":"u","on":{"left":1,"right":"b"}}"#,
+            "/pipe/0/on/left",
+        ),
+        (
+            r#"{"op":"join","type":"inner","dataset":"u","on":{"left":"a","right":1}}"#,
+            "/pipe/0/on/right",
+        ),
+        (
+            r#"{"op":"lookup","dataset":"u","on":{"left":"a","right":"b"},"as":1}"#,
+            "/pipe/0/as",
+        ),
+        (
+            r#"{"op":"lookup","dataset":"u","on":{"left":"a","right":"b"},"select":1}"#,
+            "/pipe/0/select",
+        ),
+        (
+            r#"{"op":"lookup","dataset":"u","on":{"left":"a","right":"b"},"where":1}"#,
+            "/pipe/0/where",
+        ),
+        (
+            r#"{"op":"lookup","dataset":"u","on":{"left":"a","right":"b"},"limit":"x"}"#,
+            "/pipe/0/limit",
+        ),
+        (r#"{"op":"rename","map":{"a":1}}"#, "/pipe/0/map/a"),
+        (r#"{"op":"drop","columns":1}"#, "/pipe/0/columns"),
+        (r#"{"op":"dropNulls","columns":1}"#, "/pipe/0/columns"),
+        (r#"{"op":"dropNulls","any":1}"#, "/pipe/0/any"),
+        (r#"{"op":"flatten","field":1}"#, "/pipe/0/field"),
+        (r#"{"op":"flatten","field":"a","as":1}"#, "/pipe/0/as"),
+        (
+            r#"{"op":"flatten","field":"a","indexAs":1}"#,
+            "/pipe/0/indexAs",
+        ),
+        (
+            r#"{"op":"flatten","field":"a","preserveEmpty":1}"#,
+            "/pipe/0/preserveEmpty",
+        ),
+        (r#"{"op":"unnestObject","field":1}"#, "/pipe/0/field"),
+        (
+            r#"{"op":"unnestObject","field":"a","prefix":1}"#,
+            "/pipe/0/prefix",
+        ),
+        (
+            r#"{"op":"unnestObject","field":"a","drop":1}"#,
+            "/pipe/0/drop",
+        ),
+        (r#"{"op":"nest","by":1,"into":"g"}"#, "/pipe/0/by"),
+        (r#"{"op":"nest","by":["a"],"into":1}"#, "/pipe/0/into"),
+        (
+            r#"{"op":"nest","by":["a"],"into":"g","include":1}"#,
+            "/pipe/0/include",
+        ),
+        (
+            r#"{"op":"unpivot","idCols":1,"nameAs":"k","valueAs":"v"}"#,
+            "/pipe/0/idCols",
+        ),
+        (
+            r#"{"op":"unpivot","valueCols":1,"nameAs":"k","valueAs":"v"}"#,
+            "/pipe/0/valueCols",
+        ),
+        (
+            r#"{"op":"unpivot","nameAs":1,"valueAs":"v"}"#,
+            "/pipe/0/nameAs",
+        ),
+        (
+            r#"{"op":"unpivot","nameAs":"k","valueAs":1}"#,
+            "/pipe/0/valueAs",
+        ),
+        (r#"{"op":"distinct","by":1}"#, "/pipe/0/by"),
+    ]);
+}
+
+#[test]
+fn doc_read_agg_call_with_and_project_err_paths() {
+    assert_pipe_bad(&[
+        (
+            r#"{"op":"timeBucket","field":1,"interval":"1h","as":"b"}"#,
+            "/pipe/0/field",
+        ),
+        (
+            r#"{"op":"timeBucket","field":"ts","interval":"1h","as":"b","origin":1}"#,
+            "/pipe/0/origin",
+        ),
+        (
+            r#"{"op":"topPerGroup","n":"bad","by":[{"field":"a"}]}"#,
+            "/pipe/0/n",
+        ),
+        (r#"{"op":"topPerGroup","n":1,"by":1}"#, "/pipe/0/by"),
+        (
+            r#"{"op":"topPerGroup","n":1,"by":[{"field":"a"}],"partitionBy":1}"#,
+            "/pipe/0/partitionBy",
+        ),
+        (r#"{"op":"aggregate","keys":1,"aggs":[]}"#, "/pipe/0/keys"),
+        (r#"{"op":"histogram","field":1,"bins":5}"#, "/pipe/0/field"),
+        (
+            r#"{"op":"histogram","field":"x","bins":"bad"}"#,
+            "/pipe/0/bins",
+        ),
+        (
+            r#"{"op":"histogram","field":"x","bins":5,"min":"bad"}"#,
+            "/pipe/0/min",
+        ),
+        (
+            r#"{"op":"histogram","field":"x","bins":5,"max":"bad"}"#,
+            "/pipe/0/max",
+        ),
+        (
+            r#"{"op":"histogram","field":"x","bins":5,"asCount":1}"#,
+            "/pipe/0/asCount",
+        ),
+        (
+            r#"{"op":"histogram","field":"x","bins":5,"asStart":1}"#,
+            "/pipe/0/asStart",
+        ),
+        (
+            r#"{"op":"histogram","field":"x","bins":5,"asEnd":1}"#,
+            "/pipe/0/asEnd",
+        ),
+        (r#"{"op":"crossJoin","dataset":1}"#, "/pipe/0/dataset"),
+        (r#"{"op":"crossJoin","dataset":"u","as":1}"#, "/pipe/0/as"),
+        (r#"{"op":"tap","label":1}"#, "/pipe/0/label"),
+        (r#"{"op":"callApp","appId":1}"#, "/pipe/0/appId"),
+        (
+            r#"{"op":"callApp","appId":"a","method":1}"#,
+            "/pipe/0/method",
+        ),
+        (
+            r#"{"op":"callApp","appId":"a","payload":1}"#,
+            "/pipe/0/payload",
+        ),
+        (
+            r#"{"op":"callApp","appId":"a","capability":1}"#,
+            "/pipe/0/capability",
+        ),
+        (r#"{"op":"callApp","appId":"a","batch":1}"#, "/pipe/0/batch"),
+        (
+            r#"{"op":"callApp","appId":"a","dataset":1}"#,
+            "/pipe/0/dataset",
+        ),
+        (r#"{"op":"algo","name":1}"#, "/pipe/0/name"),
+        (r#"{"op":"algo","name":"a","params":1}"#, "/pipe/0/params"),
+        (r#"{"op":"asOf","at":1}"#, "/pipe/0/at"),
+        (r#"{"op":"match","columns":1,"for":"q"}"#, "/pipe/0/columns"),
+        (
+            r#"{"op":"match","columns":["a"],"for":"q","as":1}"#,
+            "/pipe/0/as",
+        ),
+    ]);
+}
+
+#[test]
+fn doc_read_with_project_and_returning_err_paths() {
+    assert_pipe_bad(&[
+        (r#"{"op":"with","link":1}"#, "/pipe/0/link"),
+        (r#"{"op":"with","link":"e","as":1}"#, "/pipe/0/as"),
+        (r#"{"op":"with","link":"e","select":1}"#, "/pipe/0/select"),
+        (r#"{"op":"with","link":"e","where":1}"#, "/pipe/0/where"),
+        (r#"{"op":"with","link":"e","orderBy":1}"#, "/pipe/0/orderBy"),
+        (r#"{"op":"with","link":"e","limit":"x"}"#, "/pipe/0/limit"),
+        (
+            r#"{"op":"project","select":[{"field":1}]}"#,
+            "/pipe/0/select/0/field",
+        ),
+        (
+            r#"{"op":"project","select":[{"field":"a","as":1}]}"#,
+            "/pipe/0/select/0/as",
+        ),
+        (
+            r#"{"op":"project","select":[{"expr":1,"as":"x"}]}"#,
+            "/pipe/0/select/0/expr",
+        ),
+        (
+            r#"{"op":"project","select":[{"expr":"1","as":1}]}"#,
+            "/pipe/0/select/0/as",
+        ),
+        (r#"{"op":"project","drop":1}"#, "/pipe/0/drop"),
+    ]);
+    assert_err_at(
+        r#"{"mode":"pipe","write":"insert","from":"t","pipe":[{"op":"returning","columns":1}]}"#,
+        ErrorKind::BadShape,
+        "/pipe/0/columns",
+    );
+}
+
+#[test]
+fn doc_read_compute_sheet_transform_and_cast_err_paths() {
+    assert_pipe_bad(&[
+        (r#"{"op":"compute","as":1,"expr":"1"}"#, "/pipe/0/as"),
+        (
+            r#"{"op":"compute","as":"c","kind":1,"expr":"1"}"#,
+            "/pipe/0/kind",
+        ),
+        (r#"{"op":"compute","as":"c","expr":1}"#, "/pipe/0/expr"),
+        (
+            r#"{"op":"compute","as":"c","kind":"formula","formula":1}"#,
+            "/pipe/0/formula",
+        ),
+        (
+            r#"{"op":"sheet","formulas":[{"as":1,"expr":"1"}]}"#,
+            "/pipe/0/formulas/0/as",
+        ),
+        (
+            r#"{"op":"sheet","formulas":[{"as":"a","expr":1}]}"#,
+            "/pipe/0/formulas/0/expr",
+        ),
+        (
+            r#"{"op":"sheet","formulas":[{"as":"a","reduce":1}]}"#,
+            "/pipe/0/formulas/0/reduce",
+        ),
+        (
+            r#"{"op":"sheet","formulas":[{"as":"a","expr":"1"}],"onError":1}"#,
+            "/pipe/0/onError",
+        ),
+        (
+            r#"{"op":"sheet","formulas":[{"as":"a","expr":"1"}],"columnBudgetBytes":"x"}"#,
+            "/pipe/0/columnBudgetBytes",
+        ),
+        (
+            r#"{"op":"transform","compute":[{"as":1,"expr":"1"}]}"#,
+            "/pipe/0/compute/0/as",
+        ),
+        (
+            r#"{"op":"transform","compute":[{"as":"a","expr":1}]}"#,
+            "/pipe/0/compute/0/expr",
+        ),
+        (
+            r#"{"op":"transform","compute":[{"as":"a","from":1}]}"#,
+            "/pipe/0/compute/0/from",
+        ),
+        (
+            r#"{"op":"transform","compute":[{"as":"a","expr":"1"}],"drop":1}"#,
+            "/pipe/0/drop",
+        ),
+        (
+            r#"{"op":"transform","compute":[{"as":"a","expr":"1"}],"replace":1}"#,
+            "/pipe/0/replace",
+        ),
+        (
+            r#"{"op":"cast","casts":[{"field":1,"to":"string"}]}"#,
+            "/pipe/0/casts/0/field",
+        ),
+        (
+            r#"{"op":"cast","casts":[{"field":"a","to":1}]}"#,
+            "/pipe/0/casts/0/to",
+        ),
+        (
+            r#"{"op":"cast","casts":[{"field":"a","to":"string","onError":1}]}"#,
+            "/pipe/0/casts/0/onError",
+        ),
+        (r#"{"op":"fillNulls","columns":1}"#, "/pipe/0/columns"),
+        (r#"{"op":"fillNulls","method":1}"#, "/pipe/0/method"),
+        (
+            r#"{"op":"fillNulls","value":{"$text":1}}"#,
+            "/pipe/0/value/$text",
+        ),
+        (
+            r#"{"op":"fillNulls","partitionBy":1}"#,
+            "/pipe/0/partitionBy",
+        ),
+        (r#"{"op":"fillNulls","orderBy":1}"#, "/pipe/0/orderBy"),
+    ]);
+}
+
+#[test]
+fn doc_read_pivot_dedupe_sample_gapfill_and_window_err_paths() {
+    assert_pipe_bad(&[
+        (
+            r#"{"op":"pivot","rowKeys":1,"columnKey":"k","valueField":"v"}"#,
+            "/pipe/0/rowKeys",
+        ),
+        (
+            r#"{"op":"pivot","columnKey":1,"valueField":"v"}"#,
+            "/pipe/0/columnKey",
+        ),
+        (
+            r#"{"op":"pivot","columnKey":"k","valueField":1}"#,
+            "/pipe/0/valueField",
+        ),
+        (
+            r#"{"op":"pivot","columnKey":"k","valueField":"v","aggregate":1}"#,
+            "/pipe/0/aggregate",
+        ),
+        (
+            r#"{"op":"pivot","columnKey":"k","valueField":"v","fillValue":{"$text":1}}"#,
+            "/pipe/0/fillValue/$text",
+        ),
+        (
+            r#"{"op":"pivot","columnKey":"k","valueField":"v","prefix":1}"#,
+            "/pipe/0/prefix",
+        ),
+        (r#"{"op":"dedupe","by":1}"#, "/pipe/0/by"),
+        (r#"{"op":"dedupe","by":["a"],"keep":1}"#, "/pipe/0/keep"),
+        (
+            r#"{"op":"dedupe","by":["a"],"orderBy":1}"#,
+            "/pipe/0/orderBy",
+        ),
+        (r#"{"op":"sample","n":"bad"}"#, "/pipe/0/n"),
+        (r#"{"op":"sample","ratio":"bad"}"#, "/pipe/0/ratio"),
+        (r#"{"op":"sample","n":5,"seed":"bad"}"#, "/pipe/0/seed"),
+        (r#"{"op":"sample","n":5,"method":1}"#, "/pipe/0/method"),
+        (r#"{"op":"assert","expr":1}"#, "/pipe/0/expr"),
+        (
+            r#"{"op":"assert","expr":"a > 0","scope":1}"#,
+            "/pipe/0/scope",
+        ),
+        (
+            r#"{"op":"assert","expr":"a > 0","message":1}"#,
+            "/pipe/0/message",
+        ),
+        (
+            r#"{"op":"gapfill","field":1,"interval":"1h"}"#,
+            "/pipe/0/field",
+        ),
+        (
+            r#"{"op":"gapfill","field":"ts","interval":1}"#,
+            "/pipe/0/interval",
+        ),
+        (
+            r#"{"op":"gapfill","field":"ts","interval":"1h","start":1}"#,
+            "/pipe/0/start",
+        ),
+        (
+            r#"{"op":"gapfill","field":"ts","interval":"1h","end":1}"#,
+            "/pipe/0/end",
+        ),
+        (
+            r#"{"op":"gapfill","field":"ts","interval":"1h","to":1}"#,
+            "/pipe/0/to",
+        ),
+        (
+            r#"{"op":"gapfill","field":"ts","interval":"1h","method":1}"#,
+            "/pipe/0/method",
+        ),
+        (
+            r#"{"op":"gapfill","field":"ts","interval":"1h","value":{"$text":1}}"#,
+            "/pipe/0/value/$text",
+        ),
+        (
+            r#"{"op":"gapfill","field":"ts","interval":"1h","groupBy":1}"#,
+            "/pipe/0/groupBy",
+        ),
+        (
+            r#"{"op":"gapfill","field":"ts","interval":"1h","carry":1}"#,
+            "/pipe/0/carry",
+        ),
+        (r#"{"op":"window","fn":1,"as":"w"}"#, "/pipe/0/fn"),
+        (r#"{"op":"window","fn":"LAG","as":1}"#, "/pipe/0/as"),
+        (
+            r#"{"op":"window","fn":"LAG","as":"w","field":1}"#,
+            "/pipe/0/field",
+        ),
+        (
+            r#"{"op":"window","fn":"LAG","as":"w","default":{"$text":1}}"#,
+            "/pipe/0/default/$text",
+        ),
+        (
+            r#"{"op":"window","fn":"LAG","as":"w","partitionBy":1}"#,
+            "/pipe/0/partitionBy",
+        ),
+        (
+            r#"{"op":"window","fn":"LAG","as":"w","orderBy":1}"#,
+            "/pipe/0/orderBy",
+        ),
+    ]);
+}
+
+#[test]
+fn doc_read_join_call_near_walk_and_write_err_paths() {
+    assert_pipe_bad(&[
+        (
+            r#"{"op":"lookup","dataset":1,"on":{"left":"a","right":"b"}}"#,
+            "/pipe/0/dataset",
+        ),
+        (
+            r#"{"op":"lookup","dataset":"u","on":{"left":"a","right":"b"},"mode":1}"#,
+            "/pipe/0/mode",
+        ),
+        (
+            r#"{"op":"lookup","dataset":"u","on":{"left":"a","right":"b"},"cacheTtlMs":"x"}"#,
+            "/pipe/0/cacheTtlMs",
+        ),
+        (
+            r#"{"op":"join","type":1,"dataset":"u","on":{"left":"a","right":"b"}}"#,
+            "/pipe/0/type",
+        ),
+        (
+            r#"{"op":"join","type":"inner","dataset":1,"on":{"left":"a","right":"b"}}"#,
+            "/pipe/0/dataset",
+        ),
+        (
+            r#"{"op":"join","type":"inner","dataset":"u","on":{"left":"a","right":"b"},"as":1}"#,
+            "/pipe/0/as",
+        ),
+        (
+            r#"{"op":"asofJoin","dataset":1,"leftTime":"ts"}"#,
+            "/pipe/0/dataset",
+        ),
+        (
+            r#"{"op":"asofJoin","dataset":"u","leftTime":1}"#,
+            "/pipe/0/leftTime",
+        ),
+        (
+            r#"{"op":"asofJoin","dataset":"u","leftTime":"ts","rightTime":"ts","leftKey":1}"#,
+            "/pipe/0/leftKey",
+        ),
+        (
+            r#"{"op":"asofJoin","dataset":"u","leftTime":"ts","rightTime":"ts","rightKey":1}"#,
+            "/pipe/0/rightKey",
+        ),
+        (
+            r#"{"op":"asofJoin","dataset":"u","leftTime":"ts","rightTime":"ts","direction":1}"#,
+            "/pipe/0/direction",
+        ),
+        (
+            r#"{"op":"asofJoin","dataset":"u","leftTime":"ts","rightTime":"ts","tolerance":1}"#,
+            "/pipe/0/tolerance",
+        ),
+        (
+            r#"{"op":"asofJoin","dataset":"u","leftTime":"ts","rightTime":"ts","as":1}"#,
+            "/pipe/0/as",
+        ),
+    ]);
+}
+
+#[test]
+fn doc_read_call_near_walk_and_write_err_paths() {
+    assert_pipe_bad(&[
+        (r#"{"op":"callFunction","name":1}"#, "/pipe/0/name"),
+        (r#"{"op":"callFunction","name":"f","as":1}"#, "/pipe/0/as"),
+        (
+            r#"{"op":"callFunction","name":"f","mode":1}"#,
+            "/pipe/0/mode",
+        ),
+        (
+            r#"{"op":"callFunction","name":"f","pure":1}"#,
+            "/pipe/0/pure",
+        ),
+        (
+            r#"{"op":"callFunction","name":"f","literalArgs":1}"#,
+            "/pipe/0/literalArgs",
+        ),
+        (
+            r#"{"op":"callFunction","name":"f","args":{"x":{"$param":1}}}"#,
+            "/pipe/0/args/x/$param",
+        ),
+        (
+            r#"{"op":"callFunction","name":"f","args":{"x":{"$text":1}}}"#,
+            "/pipe/0/args/x/$text",
+        ),
+        (r#"{"op":"near","field":1,"to":"$v"}"#, "/pipe/0/field"),
+        (r#"{"op":"near","field":"v","to":["bad"]}"#, "/pipe/0/to/0"),
+        (
+            r#"{"op":"near","field":"v","to":{"$text":1}}"#,
+            "/pipe/0/to/$text",
+        ),
+        (
+            r#"{"op":"near","field":"v","to":{"lat":"x","lon":1.0}}"#,
+            "/pipe/0/to/lat",
+        ),
+        (
+            r#"{"op":"near","field":"v","to":{"lat":1.0,"lon":"x"}}"#,
+            "/pipe/0/to/lon",
+        ),
+        (
+            r#"{"op":"near","field":"v","to":"$v","as":1}"#,
+            "/pipe/0/as",
+        ),
+        (
+            r#"{"op":"walk","start":{"table":1,"ids":["a"]},"links":["e"]}"#,
+            "/pipe/0/start/table",
+        ),
+        (
+            r#"{"op":"walk","start":{"table":"n","ids":[{"$text":1}]},"links":["e"]}"#,
+            "/pipe/0/start/ids/0/$text",
+        ),
+    ]);
+    assert_err_cases(&[
+        (
+            r#"{"mode":"pipe","write":"update","from":"t","pipe":[{"op":"set","set":{"a":{"expr":1}}}]}"#,
+            ErrorKind::BadShape,
+            "/pipe/0/set/a/expr",
+        ),
+        (
+            r#"{"mode":"pipe","write":"update","from":"t","pipe":[{"op":"set","set":{"a":{"$text":1}}}]}"#,
+            ErrorKind::BadShape,
+            "/pipe/0/set/a/$text",
+        ),
+        (
+            r#"{"mode":"pipe","write":"update","from":"t","pipe":[{"op":"set","set":{"a":{"$param":1}}}]}"#,
+            ErrorKind::BadShape,
+            "/pipe/0/set/a",
+        ),
+        (
+            r#"{"mode":"pipe","write":"insert","from":"t","pipe":[{"op":"rows","rows":[1]}]}"#,
+            ErrorKind::BadShape,
+            "/pipe/0/rows/0",
+        ),
+    ]);
+}
