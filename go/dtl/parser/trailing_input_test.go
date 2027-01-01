@@ -866,7 +866,8 @@ func TestSpecExamplesOnWhereAnExpressionEnds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, section, found := strings.Cut(string(spec), "\n### 14. ")
+	specText := strings.ReplaceAll(string(spec), "\r\n", "\n")
+	_, section, found := strings.Cut(specText, "\n### 14. ")
 	if !found {
 		t.Fatal("section 14 is gone")
 	}
