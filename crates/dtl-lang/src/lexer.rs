@@ -299,7 +299,15 @@ impl<'a> Lexer<'a> {
                     self.pos += 2;
                     self.col += 2;
                 }
-                (Some(b'\n' | b'\r'), _) => self.bump_newline(),
+                (Some(b'\n' | b'\r'), _) => {
+                    if !self.interp_braces.is_empty() {
+                        return Err(syntax_err(
+                            self.cur_pos(),
+                            "newline inside string interpolation",
+                        ));
+                    }
+                    self.bump_newline();
+                }
                 _ => self.bump_ascii(),
             }
         }
