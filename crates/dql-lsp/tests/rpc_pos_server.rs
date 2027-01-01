@@ -2910,3 +2910,134 @@ fn initialization_options_malformed_specs_and_limits_fall_back_safely() {
         assert_empty(&s_dql.open_document("file:///q.dql", "dql", 1, "source orders | limit 5"));
     }
 }
+
+#[test]
+fn server_json_rejects_plus_in_unicode_escape() {
+    let mut s = init_server(LanguageMode::Dtl);
+    let cases = [
+        r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///\u+041.dtl","languageId":"dtl","version":1,"text":"1 + 2"}}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"\u+041"}"#,
+    ];
+    for input in cases {
+        let out = s.handle_message(input);
+        assert_rpc_error(&out, -32700, &JVal::Null);
+    }
+}
+
+#[test]
+fn server_json_rejects_duplicate_object_keys() {
+    let mut s = init_server(LanguageMode::Dql);
+    let cases = [
+        r#"{"jsonrpc":"2.0","id":true,"id":2,"method":"unknown/x"}"#,
+        r#"{"jsonrpc":"2.0","method":"exit","id":3,"method":"shutdown"}"#,
+        r#"{"jsonrpc":"1.0","jsonrpc":"2.0","id":4,"method":"unknown/x"}"#,
+        r#"{"a":1,"a":2}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"unknown/x","params":{"k":1,"k":2}}"#,
+    ];
+    for input in cases {
+        let out = s.handle_message(input);
+        assert_rpc_error(&out, -32700, &JVal::Null);
+    }
+    assert_eq!(s.exit_code(), None);
+    let probe = s.handle_message(r#"{"jsonrpc":"2.0","id":6,"method":"unknown/x"}"#);
+    assert_rpc_error(&probe, -32601, &JVal::Int(6));
+}
+
+#[test]
+fn detect_doc_format_stops_line_comment_at_cr() {
+    let src = "-- comment\rfn f() -> int: 1";
+    assert_eq!(
+        detect_doc_format(LanguageMode::Dtl, "file:///a.dtl", "dtl", src),
+        DocFormat::DtlFile
+    );
+    let mut s = Server::new(LanguageMode::Dtl, WorkspaceContext::default());
+    assert_empty(&s.open_document("file:///a.dtl", "dtl", 1, src));
+}
+
+#[test]
+fn detect_doc_format_scans_unicode_identifiers() {
+    assert_eq!(
+        detect_doc_format(
+            LanguageMode::Dtl,
+            "file:///a.dtl",
+            "dtl",
+            "type T = record { a: int }\nfn f() -> int: 1"
+        ),
+        DocFormat::DtlFile
+    );
+    assert_eq!(
+        detect_doc_format(LanguageMode::Dtl, "file:///a.dtl", "dtl", "typeé"),
+        DocFormat::DtlExpr
+    );
+    assert_eq!(
+        detect_doc_format(LanguageMode::Dtl, "file:///a.dtl", "dtl", "fné + 1"),
+        DocFormat::DtlExpr
+    );
+}
+
+#[test]
+fn server_json_accepts_integers_outside_i64() {
+    let mut s = init_server(LanguageMode::Dql);
+    let in_params = s.handle_message(
+        r#"{"jsonrpc":"2.0","id":2,"method":"unknown/x","params":{"n":9223372036854775808}}"#,
+    );
+    assert_rpc_error(&in_params, -32601, &JVal::Int(2));
+
+    let pos_overflow_id =
+        s.handle_message(r#"{"jsonrpc":"2.0","id":9223372036854775808,"method":"shutdown"}"#);
+    assert_rpc_error(&pos_overflow_id, -32600, &JVal::Null);
+
+    let neg_overflow_id =
+        s.handle_message(r#"{"jsonrpc":"2.0","id":-9223372036854775809,"method":"shutdown"}"#);
+    assert_rpc_error(&neg_overflow_id, -32600, &JVal::Null);
+}
+
+#[test]
+fn read_frame_rejects_non_token_names_and_control_or_non_ascii_values() {
+    let valid =
+        b"X-Tab: a\tb\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: 2\r\n\r\n{}";
+    let mut ok_cursor = io::Cursor::new(valid.as_slice());
+    assert_eq!(read_frame(&mut ok_cursor, 0), Ok(Some("{}".to_string())));
+
+    let cases = [
+        b"X-\x00Bad: ok\r\nContent-Length: 2\r\n\r\n{}".as_slice(),
+        b"X-Ok: a\x00b\r\nContent-Length: 2\r\n\r\n{}".as_slice(),
+        b"X-Ok: a\x7fb\r\nContent-Length: 2\r\n\r\n{}".as_slice(),
+        "X-é: 1\r\nContent-Length: 2\r\n\r\n{}".as_bytes(),
+        "X-Ok: é\r\nContent-Length: 2\r\n\r\n{}".as_bytes(),
+    ];
+    for bytes in cases {
+        let mut cursor = io::Cursor::new(bytes);
+        let err = read_frame(&mut cursor, 0).expect_err("invalid header must fail");
+        assert_eq!(err.kind, RpcErrorKind::InvalidHeader, "input: {bytes:?}");
+    }
+}
+
+#[test]
+fn write_frame_rejects_empty_payload() {
+    let mut buf = Vec::new();
+    let err = write_frame(&mut buf, "").expect_err("empty payload must fail");
+    assert_eq!(err.kind, RpcErrorKind::Protocol);
+    assert_empty(&buf);
+}
+
+#[test]
+fn server_exit_latches_exit_code() {
+    let mut s = init_server(LanguageMode::Dtl);
+    assert_empty(&s.handle_message(r#"{"jsonrpc":"2.0","method":"exit"}"#));
+    assert_eq!(s.exit_code(), Some(1));
+    let sd = s.handle_message(r#"{"jsonrpc":"2.0","id":2,"method":"shutdown"}"#);
+    assert_rpc_error(&sd, -32600, &JVal::Int(2));
+    assert_empty(&s.handle_message(&did_open_msg("file:///after.dtl", "dtl", 1, "1 @")));
+    assert_empty(&s.diagnostics("file:///after.dtl"));
+    assert_empty(&s.handle_message(r#"{"jsonrpc":"2.0","method":"exit"}"#));
+    assert_eq!(s.exit_code(), Some(1));
+
+    let mut pre = Server::new(LanguageMode::Dtl, WorkspaceContext::default());
+    assert_empty(&pre.handle_message(r#"{"jsonrpc":"2.0","method":"exit"}"#));
+    assert_eq!(pre.exit_code(), Some(1));
+    let init = pre.handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#);
+    assert_rpc_error(&init, -32600, &JVal::Int(1));
+    assert_empty(&pre.handle_message(r#"{"jsonrpc":"2.0","method":"exit"}"#));
+    assert_eq!(pre.exit_code(), Some(1));
+}
