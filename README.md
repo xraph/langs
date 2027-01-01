@@ -1,6 +1,6 @@
 # xraph-lang
 
-DTL and DQL in Rust, as crates you can use on their own. There is no language code here yet.
+DTL and DQL in Rust and Go, plus the shared language specs in `spec/`. The Rust crates and Go modules work on their own without any database.
 
 | Folder | What it is |
 |---|---|
@@ -14,6 +14,39 @@ DTL and DQL in Rust, as crates you can use on their own. There is no language co
 | `go/dql` | Go module for DQL (and `go/dql/cmd/dql-lsp`) |
 | `go/langserver` | Go adapter for language servers |
 | `spec` | DTL, DQL and access specs, test cases and tools |
+
+## What each implementation supports
+
+This table shows what works in each folder today.
+
+### DTL
+
+| Feature | Rust (`crates/dtl-lang`) | Go (`go/dtl`) |
+|---|---|---|
+| Lexer and parser (standalone expressions and function files) | Yes (`parse_expr`, `parse_expr_with_bools`, `parse_file`) | Yes (`lexer`, `parser`, `ast`) |
+| Static type and schema checking | Yes (`check_standalone`, `check_file`, `check_file_as`, `check_with_schema`) | Yes (`compiler`) |
+| Evaluator and runtime | Not yet | Yes (`executor`, `registry`, with depth and timeout limits) |
+| Standard library | Signatures for checking (`builtins_sig`) | Yes (`stdlib`: collections, text, math, stats, datetime, casting, `path::`, `regex::`, `json::`, `encoding::`, `hash::`) |
+| Host hooks and capabilities | Host function specs for checking (`HostFunctionSpec`) | Yes (`capability`, custom builtins in `registry`) |
+| Editor / LSP support | Not yet (`crates/dql-lsp` is stubbed) | Yes (`go/dtl/cmd/dtl-lsp`: diagnostics, completion, hover, signature help; `go/dtl/syntaxes`) |
+
+### DQL
+
+| Feature | Rust (`crates/dql-*`) | Go (`go/dql`) |
+|---|---|---|
+| Document read and write (JSON and YAML) | Yes: JSON and YAML (`read_json`, `read_yaml`, `write_json`, `write_yaml`) | JSON read (`parser.Parse` on `json.RawMessage`) |
+| Text syntax read and write | Yes (`read_text`, `write_text`) | No |
+| Classic mode and lowering | Yes (`crates/dql-lang`) | Yes (`dsl`, `parser`, `planner`) |
+| Pipe mode and operator catalogue | Yes: 49 canonical steps (`catalogue()`) | Yes: 40 operators (`pipe`, see [`spec/dql-operators.md`](spec/dql-operators.md)) |
+| Plan validation and warnings | Yes (`crates/dql-lang`) | Yes (`parser`, `pipe`, `planner`) |
+| Schema and reference generation | Yes (`json_schema`, `step_reference_markdown`) | Yes (`pipe.Reference`, `pipe.ReferenceMDX`) |
+| SQL generation | Not yet (`crates/dql-sql` is stubbed) | Yes: parameterized PostgreSQL with tenant scoping (`sqlgen`, `scope`) |
+| Execution (in-memory, streaming, sheets) | Not yet (`crates/dql-run` is stubbed) | Yes (`exec`, `processor`, `pipe`, `sheet`, `expand`) |
+| Editor / LSP support | Not yet (`crates/dql-lsp` is stubbed) | Yes (`go/dql/cmd/dql-lsp`: diagnostics, completion, hover; `go/dql/syntaxes`) |
+
+### Language server adapter
+
+Go ships `go/langserver` with JSON-RPC framing, sessions and handler dispatch, `go/langserver/lsp` for UTF-16 positions and ranges, `go/langserver/stdio` (standard library only), and `go/langserver/ws` (WebSocket transport using `gorilla/websocket`). Rust editor support is planned in `crates/dql-lsp`.
 
 ## Check your work
 
