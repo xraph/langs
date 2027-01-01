@@ -11,8 +11,9 @@ use crate::builtins_sig::{
 use crate::types::{
     DataDep, DtlType, MAX_RECORD_DEPTH, MAX_RECORD_NODES, Stability, UseSite,
     coalesce_strict_compatible, decimal_compatible, elem_type_of, eq_compatible,
-    extract_plain_string, is_decimal_float_pair, ord_compatible, record_budget_stats,
-    record_field_insert, resolve_type_expr, try_coalesce_types, try_merge_types,
+    extract_plain_string, is_decimal_float_pair, is_numeric_literal, ord_compatible,
+    record_budget_stats, record_field_insert, resolve_type_expr, try_coalesce_types,
+    try_merge_types,
 };
 use crate::{
     Ast, BinOp, CallArg, CmpOp, ExprId, ExprKind, File, FuncName, Function, Ident, LambdaBody,
@@ -305,6 +306,7 @@ struct SavedEnv {
 
 struct CallState<'a> {
     resolved: ResolvedCall<'a>,
+    pipe_input: Option<ExprId>,
     args: Vec<CallArg>,
     idx: usize,
     arg_tys: Vec<DtlType>,
@@ -447,6 +449,7 @@ enum TailFrame<'a> {
     },
     ForDone(ExprId),
     PipeIn {
+        input: ExprId,
         stage: PipeStage,
         id: ExprId,
     },
@@ -1095,12 +1098,33 @@ impl<'a> Checker<'a> {
         let mut fields = Vec::new();
         let mut counts = Vec::new();
         let mut total_nodes = 1usize;
+        let mut saw_opaque_spread = false;
+        let mut saw_json_spread = false;
         for entry in entries {
             let (k, opt, ty) = match entry {
                 ObjItem::KeyValue(k) => (k, false, iter.next().unwrap_or(DtlType::Any)),
                 ObjItem::Shorthand(k, ty) => (k, false, ty),
                 ObjItem::Spread => {
-                    if let DtlType::Record(sf) = iter.next().unwrap_or(DtlType::Any) {
+                    let sp_ty = iter.next().unwrap_or(DtlType::Any);
+                    if sp_ty.is_nullable() {
+                        return Err(self.err(
+                            CheckErrorKind::MayBeEmpty,
+                            pos,
+                            "spread value may be empty".to_owned(),
+                            None,
+                        ));
+                    }
+                    if sp_ty.contains_bytes() {
+                        return Err(self.err(
+                            CheckErrorKind::TypeMismatch,
+                            pos,
+                            "bytes does not support object spread".to_owned(),
+                            None,
+                        ));
+                    }
+                    if sp_ty.contains_json() {
+                        saw_json_spread = true;
+                    } else if let DtlType::Record(sf) = sp_ty {
                         for (k, opt, fty) in sf {
                             if !record_field_insert(
                                 &mut fields,
@@ -1113,6 +1137,8 @@ impl<'a> Checker<'a> {
                                 return Err(self.record_too_deep(pos));
                             }
                         }
+                    } else {
+                        saw_opaque_spread = true;
                     }
                     continue;
                 }
@@ -1121,7 +1147,18 @@ impl<'a> Checker<'a> {
                 return Err(self.record_too_deep(pos));
             }
         }
-        self.record_and_push(id, DtlType::Record(fields), vals);
+        let out = if saw_json_spread {
+            DtlType::Json
+        } else if saw_opaque_spread
+            && !fields
+                .iter()
+                .any(|(_, _, t)| t.contains_json() || t.contains_bytes() || t.is_nullable())
+        {
+            DtlType::Object
+        } else {
+            DtlType::Record(fields)
+        };
+        self.record_and_push(id, out, vals);
         Ok(())
     }
 
@@ -1173,7 +1210,9 @@ impl<'a> Checker<'a> {
                 let ty = pop_val(vals);
                 self.record_and_push(id, DtlType::Array(Box::new(ty)), vals);
             }
-            TailFrame::PipeIn { stage, id } => self.step_pipe_in(stage, id, frames, vals)?,
+            TailFrame::PipeIn { input, stage, id } => {
+                self.step_pipe_in(input, stage, id, frames, vals)?;
+            }
             TailFrame::CallNext(state) => self.step_call_next(state, frames)?,
             TailFrame::CallArgDone(mut state) => {
                 let ty = pop_val(vals);
@@ -1190,6 +1229,8 @@ impl<'a> Checker<'a> {
             TailFrame::CallDone(state) => {
                 self.step_finish_call(
                     state.resolved,
+                    state.pipe_input,
+                    &state.args,
                     &state.arg_tys,
                     state.span,
                     state.id,
@@ -1274,6 +1315,7 @@ impl<'a> Checker<'a> {
 
     fn step_pipe_in(
         &mut self,
+        input: ExprId,
         stage: PipeStage,
         id: ExprId,
         frames: &mut Vec<Frame<'a>>,
@@ -1285,6 +1327,7 @@ impl<'a> Checker<'a> {
                 let resolved = self.resolve_call(&func, 1 + args.len())?;
                 frames.push(Frame::Tail(TailFrame::CallNext(Box::new(CallState {
                     resolved,
+                    pipe_input: Some(input),
                     args,
                     idx: 0,
                     arg_tys: vec![input_ty],
@@ -1389,13 +1432,7 @@ impl<'a> Checker<'a> {
                 self.record_and_push(id, ty, vals);
             }
             ExprKind::Call { func, args } => self.step_call(id, span, func, args, frames)?,
-            ExprKind::Pipe { input, stage } => {
-                frames.push(Frame::Tail(TailFrame::PipeIn {
-                    stage: stage.clone(),
-                    id,
-                }));
-                frames.push(Frame::Expr(*input));
-            }
+            ExprKind::Pipe { input, stage } => step_pipe(id, *input, stage, frames),
             ExprKind::Binary { op, lhs, rhs } => {
                 frames.push(Frame::Op(OpFrame::BinLhs {
                     op: *op,
@@ -1490,6 +1527,7 @@ impl<'a> Checker<'a> {
         let resolved = self.resolve_call(func, args.len())?;
         frames.push(Frame::Tail(TailFrame::CallNext(Box::new(CallState {
             resolved,
+            pipe_input: None,
             args: args.to_vec(),
             idx: 0,
             arg_tys: Vec::with_capacity(args.len()),
@@ -1728,9 +1766,15 @@ impl<'a> Checker<'a> {
         }
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "call completion needs pipe/arg expressions alongside resolved target and state"
+    )]
     fn step_finish_call(
         &mut self,
         resolved: ResolvedCall<'a>,
+        pipe_input: Option<ExprId>,
+        args: &[CallArg],
         arg_tys: &[DtlType],
         span: Span,
         id: ExprId,
@@ -1774,10 +1818,15 @@ impl<'a> Checker<'a> {
                     sig.name == "len",
                     span.start,
                 )?;
-                if self.mode.site().is_some()
-                    && matches!(sig.ret, RetKind::DecimalOrFloat | RetKind::Coalesce)
-                    && has_decimal_float_mix(arg_tys)
-                {
+                let bad_dec_mix = self.mode.site().is_some()
+                    && match sig.ret {
+                        RetKind::DecimalOrFloat => has_decimal_float_mix(arg_tys),
+                        RetKind::Coalesce => {
+                            !self.coalesce_args_decimal_ok(pipe_input, args, arg_tys)
+                        }
+                        _ => false,
+                    };
+                if bad_dec_mix {
                     return Err(self.err(
                         CheckErrorKind::TypeMismatch,
                         span.start,
@@ -1790,8 +1839,13 @@ impl<'a> Checker<'a> {
                     self.effects.data_deps.insert(dep);
                 }
                 self.used_functions.insert(sig.name.to_owned());
-                let ret = resolve_return(sig, arg_tys, self.empty_totals_null)
+                let raw_ret = resolve_return(sig, arg_tys, self.empty_totals_null)
                     .ok_or_else(|| self.record_too_deep(span.start))?;
+                let ret = if self.mode.site().is_some() && matches!(sig.ret, RetKind::Coalesce) {
+                    coalesce_decimal_result(arg_tys, raw_ret)
+                } else {
+                    raw_ret
+                };
                 self.record_and_push(id, ret, vals);
             }
             ResolvedCall::Query => {
@@ -1913,6 +1967,31 @@ impl<'a> Checker<'a> {
             ));
         }
         Ok(())
+    }
+
+    fn coalesce_args_decimal_ok(
+        &self,
+        pipe_input: Option<ExprId>,
+        args: &[CallArg],
+        arg_tys: &[DtlType],
+    ) -> bool {
+        if !has_decimal_float_mix(arg_tys) {
+            return true;
+        }
+        let shift = usize::from(pipe_input.is_some());
+        arg_tys.iter().enumerate().all(|(i, ty)| {
+            if !matches!(ty.unwrap_nullable(), DtlType::Float) {
+                return !matches!(ty.unwrap_nullable(), DtlType::Array(_));
+            }
+            let eid = if i == 0 && pipe_input.is_some() {
+                pipe_input
+            } else {
+                args.get(i - shift).map(|a| match a {
+                    CallArg::Expr(e) | CallArg::Implicit { rhs: e, .. } => *e,
+                })
+            };
+            eid.is_some_and(|id| is_numeric_literal(self.ast, id))
+        })
     }
 
     fn record_too_deep(&self, pos: Pos) -> CheckError {
@@ -2444,20 +2523,9 @@ impl<'a> Checker<'a> {
                         None,
                     ));
                 }
-                let dec_lit_pair = matches!(
-                    (lhs.unwrap_nullable(), rhs.unwrap_nullable()),
-                    (DtlType::Decimal, DtlType::Float) | (DtlType::Float, DtlType::Decimal)
-                );
-                let merged = self.coalesce_checked(lhs, rhs, pos)?;
-                Ok(if dec_lit_pair {
-                    if merged.is_nullable() {
-                        DtlType::Decimal.make_nullable()
-                    } else {
-                        DtlType::Decimal
-                    }
-                } else {
-                    merged
-                })
+                let pair = [lhs, rhs];
+                let merged = self.coalesce_checked(pair[0].clone(), pair[1].clone(), pos)?;
+                Ok(coalesce_decimal_result(&pair, merged))
             }
             BinOp::And | BinOp::Or => {
                 self.require_condition(&rhs, self.ast.expr_span(rhs_id).start)?;
@@ -2762,7 +2830,7 @@ impl<'a> Checker<'a> {
                 .iter()
                 .rev()
                 .find(|(n, _, _)| n == name)
-                .map(|(_, _, t)| t.clone())
+                .map(|(_, opt, t)| record_field_ty(*opt, t))
                 .ok_or_else(|| {
                     self.err(
                         CheckErrorKind::TypeMismatch,
@@ -2840,15 +2908,11 @@ impl<'a> Checker<'a> {
                         .iter()
                         .rev()
                         .find(|(n, _, _)| n == &key)
-                        .map_or(DtlType::Any, |(_, _, t)| t.clone())
+                        .map_or(DtlType::Any, |(_, opt, t)| record_field_ty(*opt, t))
                 } else {
                     let mut acc: Option<DtlType> = None;
                     for (_, opt, fty) in fields {
-                        let next = if *opt {
-                            fty.clone().make_nullable()
-                        } else {
-                            fty.clone()
-                        };
+                        let next = record_field_ty(*opt, fty);
                         acc = Some(match acc {
                             None => next,
                             Some(prev) => self.merge_two_checked(prev, next, pos)?,
@@ -2873,6 +2937,38 @@ impl<'a> Checker<'a> {
         } else {
             res
         })
+    }
+}
+
+fn record_field_ty(opt: bool, ty: &DtlType) -> DtlType {
+    if opt {
+        ty.clone().make_nullable()
+    } else {
+        ty.clone()
+    }
+}
+
+fn coalesce_decimal_result(arg_tys: &[DtlType], ret: DtlType) -> DtlType {
+    let all_num_or_null = arg_tys.iter().all(|t| {
+        matches!(
+            t.unwrap_nullable(),
+            DtlType::Decimal | DtlType::Int | DtlType::Float | DtlType::Null
+        )
+    });
+    let has_dec = arg_tys
+        .iter()
+        .any(|t| t.unwrap_nullable() == &DtlType::Decimal);
+    let has_flt = arg_tys
+        .iter()
+        .any(|t| t.unwrap_nullable() == &DtlType::Float);
+    if all_num_or_null && has_dec && has_flt {
+        if ret.is_nullable() {
+            DtlType::Decimal.make_nullable()
+        } else {
+            DtlType::Decimal
+        }
+    } else {
+        ret
     }
 }
 
@@ -2998,6 +3094,15 @@ fn step_if(
         id,
     }));
     frames.push(Frame::Expr(cond));
+}
+
+fn step_pipe(id: ExprId, input: ExprId, stage: &PipeStage, frames: &mut Vec<Frame<'_>>) {
+    frames.push(Frame::Tail(TailFrame::PipeIn {
+        input,
+        stage: stage.clone(),
+        id,
+    }));
+    frames.push(Frame::Expr(input));
 }
 
 fn step_text(id: ExprId, span: Span, parts: &[TextPart], frames: &mut Vec<Frame<'_>>) {
