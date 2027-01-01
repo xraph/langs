@@ -191,6 +191,13 @@ fn f1_nested_let_lambdas_do_not_blow_up() {
         "capture chain took {:?}",
         start.elapsed()
     );
+    let start_s = Instant::now();
+    assert!(check_with_schema(&cap_parsed, &[], UseSite::ComputedColumn, &opts).is_ok());
+    assert!(
+        start_s.elapsed() < Duration::from_millis(1000),
+        "schema capture chain took {:?}",
+        start_s.elapsed()
+    );
 
     let mut call_src = String::from("let f0 = (x => x + x) in ");
     for i in 1..=20 {
@@ -208,6 +215,16 @@ fn f1_nested_let_lambdas_do_not_blow_up() {
         start_call.elapsed() < Duration::from_millis(1000),
         "call chain took {:?}",
         start_call.elapsed()
+    );
+    let start_call_s = Instant::now();
+    match check_with_schema(&call_parsed, &[], UseSite::ComputedColumn, &opts) {
+        Ok(_) => {}
+        Err(err) => assert_eq!(err.kind, CheckErrorKind::TooDeep),
+    }
+    assert!(
+        start_call_s.elapsed() < Duration::from_millis(1000),
+        "schema call chain took {:?}",
+        start_call_s.elapsed()
     );
 }
 
@@ -531,8 +548,8 @@ fn f12_f13_f14_bytes_chains_isolation_and_dup_bindings() {
         t.elapsed()
     );
 
-    let unused = schema_ok("h_unused_noisy()", &cols, UseSite::Check, &opts);
-    assert_eq!(unused.ty, DtlType::Int);
+    let unused = schema_ok("h_unused_noisy() == 1", &cols, UseSite::Check, &opts);
+    assert_eq!(unused.ty, DtlType::Bool);
     assert!(!unused.uses_query);
 
     let iso = parse_file(
@@ -623,8 +640,8 @@ fn f15_to_f21_and_deep_match_pattern_stack_safety() {
         DtlType::Nullable(Box::new(DtlType::String))
     );
     assert_eq!(
-        schema_ok("h_dead_ret()", &cols, UseSite::Check, &opts).ty,
-        DtlType::Int
+        schema_ok("h_dead_ret() == 1", &cols, UseSite::Check, &opts).ty,
+        DtlType::Bool
     );
     assert_eq!(
         schema_err("tags[maybe_qty]", &cols, UseSite::ComputedColumn, &opts).kind,
