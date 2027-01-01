@@ -1364,3 +1364,23 @@ fn yaml_codec_alias_errors_and_limits() {
         ErrorKind::TooDeep,
     );
 }
+
+#[test]
+fn yaml_tab_indented_comment_and_blank_line() {
+    let doc = read_y("mode: pipe\r\nfrom: asset\r\n\t# comment\r\n\t   \r\npipe: []\r\n")
+        .expect("tab-indented comment and whitespace-only line should be ignored");
+    assert!(matches!(
+        &doc.plan.head,
+        Head::Source(Source::Dataset(name)) if name == "asset"
+    ));
+    assert_eq!(doc.plan.pipe, []);
+}
+
+#[test]
+fn yaml_nested_mapping_under_valued_entry_rejected() {
+    assert_has_err(read_y("a: 1\n  b: 2\n"), ErrorKind::BadDocument);
+    assert_has_err(
+        read_y("mode: pipe\nfrom: asset\n  extra: 1\npipe: []\n"),
+        ErrorKind::BadDocument,
+    );
+}
