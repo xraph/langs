@@ -1,19 +1,43 @@
-# xraph-lang
+# xraph/langs
 
-DTL and DQL in Rust and Go, plus the shared language specs in `spec/`. The Rust crates and Go modules work on their own without any database.
+DTL (Data Transformation Language), DQL (Data Query Language), and `langserver` in Rust and Go, together with the shared language specifications in [`spec/`](spec/). Every crate and Go module works on its own without any database.
+
+[![Rust CI](https://github.com/xraph/langs/actions/workflows/ci.yml/badge.svg)](https://github.com/xraph/langs/actions/workflows/ci.yml)
+[![Go CI](https://github.com/xraph/langs/actions/workflows/go.yml/badge.svg)](https://github.com/xraph/langs/actions/workflows/go.yml)
+[![Rust 1.101.0](https://img.shields.io/badge/Rust-1.101.0-dea584?logo=rust&logoColor=white)](Cargo.toml)
+[![Go 1.26](https://img.shields.io/badge/Go-1.26-00add8?logo=go&logoColor=white)](go/go.work)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
+[Specifications](#specifications) · [Support matrix](#what-each-implementation-supports) · [Repository layout](#repository-layout) · [Quick start](#quick-start) · [Check your work](#check-your-work) · [Releases](#releases)
+
+## Specifications
+
+| Resource | Description |
+|---|---|
+| [`spec/dtl.md`](spec/dtl.md) | Canonical DTL specification |
+| [`spec/dql.md`](spec/dql.md) | Canonical DQL specification |
+| [`spec/access.md`](spec/access.md) | Access-control expression rules built on DTL |
+| [`spec/dql-operators.md`](spec/dql-operators.md) | Generated Go DQL pipe operator reference (40 operators) |
+| [`spec/dtl-go.md`](spec/dtl-go.md) | Go DTL language specification |
+| [`spec/cases/dtl/`](spec/cases/dtl/) | 15 DTL JSON conformance case files |
+| [`spec/cases/dql/`](spec/cases/dql/) | 60 DQL JSON conformance case files |
+| [`spec/cases/access/`](spec/cases/access/) | 3 access-rule JSON conformance case files |
+| [`spec/tools/`](spec/tools/) | Offline case validator (`check_cases.py`) and exporter (`export_cases.py`) |
+
+## Repository layout
 
 | Folder | What it is |
 |---|---|
-| `crates/dtl-lang` | DTL, the expression language |
-| `crates/dql-lang` | DQL and the query plan |
-| `crates/dql-run` | Runs a plan over any data source |
-| `crates/dql-sql` | Turns a plan into SQL |
-| `crates/dql-lsp` | Editor support |
-| `tools/rules` | Checks the rules in `rules.conf` |
-| `go/dtl` | Go module for DTL (and `go/dtl/cmd/dtl-lsp`) |
-| `go/dql` | Go module for DQL (and `go/dql/cmd/dql-lsp`) |
-| `go/langserver` | Go adapter for language servers |
-| `spec` | DTL, DQL and access specs, test cases and tools |
+| [`crates/dtl-lang`](crates/dtl-lang) | DTL, the expression language (Rust) |
+| [`crates/dql-lang`](crates/dql-lang) | DQL and the query plan (Rust) |
+| [`crates/dql-run`](crates/dql-run) | Runs a query plan over any data source (Rust) |
+| [`crates/dql-sql`](crates/dql-sql) | Turns a query plan into SQL (Rust) |
+| [`crates/dql-lsp`](crates/dql-lsp) | Editor support for DTL and DQL (Rust) |
+| [`tools/rules`](tools/rules) | Checks the rules in [`rules.conf`](rules.conf) |
+| [`go/dtl`](go/dtl) | Go module for DTL (and [`go/dtl/cmd/dtl-lsp`](go/dtl/cmd/dtl-lsp)) |
+| [`go/dql`](go/dql) | Go module for DQL (and [`go/dql/cmd/dql-lsp`](go/dql/cmd/dql-lsp)) |
+| [`go/langserver`](go/langserver) | Go adapter for language servers |
+| [`spec`](spec) | DTL, DQL and access specs, test cases and tools |
 
 ## What each implementation supports
 
@@ -21,32 +45,63 @@ This table shows what works in each folder today.
 
 ### DTL
 
-| Feature | Rust (`crates/dtl-lang`) | Go (`go/dtl`) |
+| Feature | Rust ([`crates/dtl-lang`](crates/dtl-lang)) | Go ([`go/dtl`](go/dtl)) |
 |---|---|---|
 | Lexer and parser (standalone expressions and function files) | Yes (`parse_expr`, `parse_expr_with_bools`, `parse_file`) | Yes (`lexer`, `parser`, `ast`) |
 | Static type and schema checking | Yes (`check_standalone`, `check_file`, `check_file_as`, `check_with_schema`) | Type checking only (`compiler`; no dataset schema checking) |
 | Evaluator and runtime | Not yet | Yes (`executor`, `registry`, with depth and timeout limits) |
 | Standard library | Signatures for checking (`builtins_sig`) | Yes (`stdlib`: collections, text, math, stats, datetime, casting, `path::`, `regex::`, `json::`, `encoding::`, `hash::`) |
 | Host hooks and capabilities | Host function specs for checking (`HostFunctionSpec`) | Yes (`capability`, custom builtins in `registry`) |
-| Editor / LSP support | Not yet (`crates/dql-lsp` is stubbed) | Yes (`go/dtl/cmd/dtl-lsp`: diagnostics, completion, hover, signature help; `go/dtl/syntaxes`) |
+| Editor / LSP support | Not yet ([`crates/dql-lsp`](crates/dql-lsp) is stubbed) | Yes ([`go/dtl/cmd/dtl-lsp`](go/dtl/cmd/dtl-lsp): diagnostics, completion, hover, signature help; [`go/dtl/syntaxes`](go/dtl/syntaxes)) |
 
 ### DQL
 
-| Feature | Rust (`crates/dql-*`) | Go (`go/dql`) |
+| Feature | Rust (`crates/dql-*`) | Go ([`go/dql`](go/dql)) |
 |---|---|---|
 | Document read and write (JSON and YAML) | Yes: JSON and YAML (`read_json`, `read_yaml`, `write_json`, `write_yaml`) | JSON read (`parser.Parse` on `json.RawMessage`) |
 | Text syntax read and write | Yes (`read_text`, `write_text`) | Read (`pipe.ParseText`, `pipe.ParseTextLenient`); no writer |
-| Classic mode and lowering | Yes (`crates/dql-lang`) | Yes (`dsl`, `parser`, `planner`) |
+| Classic mode and lowering | Yes ([`crates/dql-lang`](crates/dql-lang)) | Yes (`dsl`, `parser`, `planner`) |
 | Pipe mode and operator catalogue | Yes: 49 canonical steps (`catalogue()`) | Yes: 40 operators (`pipe`, see [`spec/dql-operators.md`](spec/dql-operators.md)) |
-| Plan validation and warnings | Yes: errors and warnings (`crates/dql-lang`) | Errors only (`parser`, `pipe`, `planner`) |
+| Plan validation and warnings | Yes: errors and warnings ([`crates/dql-lang`](crates/dql-lang)) | Errors only (`parser`, `pipe`, `planner`) |
 | Schema and reference generation | Yes (`json_schema`, `step_reference_markdown`) | Yes (`pipe.Schema`, `pipe.Reference`, `pipe.ReferenceMDX`) |
-| SQL generation | Not yet (`crates/dql-sql` is stubbed) | Yes: parameterized PostgreSQL with tenant scoping (`sqlgen`, `scope`) |
-| Execution (in-memory, streaming, sheets) | Not yet (`crates/dql-run` is stubbed) | Yes (`exec`, `processor`, `pipe`, `sheet`, `expand`) |
-| Editor / LSP support | Not yet (`crates/dql-lsp` is stubbed) | Yes (`go/dql/cmd/dql-lsp`: diagnostics, completion, hover; `go/dql/syntaxes`) |
+| SQL generation | Not yet ([`crates/dql-sql`](crates/dql-sql) is stubbed) | Yes: parameterized PostgreSQL with tenant scoping (`sqlgen`, `scope`) |
+| Execution (in-memory, streaming, sheets) | Not yet ([`crates/dql-run`](crates/dql-run) is stubbed) | Yes (`exec`, `processor`, `pipe`, `sheet`, `expand`) |
+| Editor / LSP support | Not yet ([`crates/dql-lsp`](crates/dql-lsp) is stubbed) | Yes ([`go/dql/cmd/dql-lsp`](go/dql/cmd/dql-lsp): diagnostics, completion, hover; [`go/dql/syntaxes`](go/dql/syntaxes)) |
 
 ### Language server adapter
 
-Go ships `go/langserver` with JSON-RPC framing, sessions and handler dispatch, `go/langserver/lsp` for UTF-16 positions and ranges, `go/langserver/stdio` (no third-party dependencies), and `go/langserver/ws` (WebSocket transport using `gorilla/websocket`). Rust editor support is planned in `crates/dql-lsp`.
+Go ships [`go/langserver`](go/langserver) with JSON-RPC framing, sessions and handler dispatch, `go/langserver/lsp` for UTF-16 positions and ranges, `go/langserver/stdio` (no third-party dependencies), and `go/langserver/ws` (WebSocket transport using `gorilla/websocket`). Rust editor support is planned in [`crates/dql-lsp`](crates/dql-lsp).
+
+## Quick start
+
+### Go modules
+
+```sh
+go get github.com/xraph/langs/go/dtl
+go get github.com/xraph/langs/go/dql
+go get github.com/xraph/langs/go/langserver
+```
+
+Run Go tests from the repository root:
+
+```sh
+go test -C go/dtl -race ./...
+go test -C go/dql -race ./...
+go test -C go/langserver -race ./...
+```
+
+### Spec checks
+
+```sh
+python3 -B -I spec/tools/check_cases.py --allow-missing-manifest
+python3 -B -I spec/tools/tests/test_tools.py
+```
+
+### Rust workspace
+
+```sh
+./check.sh
+```
 
 ## Check your work
 
@@ -135,4 +190,4 @@ Each release validates only the selected folder and writes release notes from co
 
 ## Licence
 
-Apache 2.0, see `LICENSE`.
+Apache 2.0, see [`LICENSE`](LICENSE).
