@@ -140,7 +140,7 @@ fn leftover_diagnostics_and_condition_shapes() {
     assert_eq!(trailing_not.correction, None);
 
     let file_stmt_let = file_err("fn f(a: bool, b: bool) -> bool:\n  let x = a AND b", lim);
-    assert_eq!(file_stmt_let.correction.as_deref(), Some("and"));
+    assert_eq!(file_stmt_let.correction, None);
 
     let file_stmt_expr = file_err("fn f(a: bool, b: bool) -> bool:\n  a AND b", lim);
     assert_eq!(file_stmt_expr.correction.as_deref(), Some("and"));

@@ -112,7 +112,7 @@ fn all_recursive_constructs_2mib_stack() {
         }
 
         let open = r#""{"#.repeat(64);
-        let close = r"}".repeat(64);
+        let close = r#"}""#.repeat(64);
         for (name, inner) in [
             (
                 "interp_object",
