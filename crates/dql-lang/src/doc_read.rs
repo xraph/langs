@@ -988,18 +988,11 @@ impl Reader {
             );
             let name = self.req_str(item.get("name"), &join_pointer(&ip, "name"))?;
             let ty_ptr = join_pointer(&ip, "type");
-            let ty = match self.req_str(item.get("type"), &ty_ptr)?.as_str() {
-                "string" => ParamType::String,
-                "int32" => ParamType::Int32,
-                "int64" => ParamType::Int64,
-                "float" => ParamType::Float,
-                "bool" => ParamType::Bool,
-                "datetime" => ParamType::Datetime,
-                _ => {
+            let ty = parse_param_type_str(&self.req_str(item.get("type"), &ty_ptr)?).ok_or_else(
+                || {
                     self.push_err(ErrorKind::UnknownWord, &ty_ptr, "unknown parameter type");
-                    return Err(());
-                }
-            };
+                },
+            )?;
             let required = self
                 .opt_bool(item.get("required"), &join_pointer(&ip, "required"))?
                 .unwrap_or(false);
@@ -1021,30 +1014,11 @@ impl Reader {
     pub(crate) fn parse_options(&mut self, root: &DocValue) -> Result<PlanOptions, ()> {
         let project_id = self.opt_str(root.get("projectId"), "/projectId")?;
         let viz = if let Some(v) = root.get("viz") {
-            let Some(fields) = v.as_object() else {
-                self.push_err(ErrorKind::BadShape, "/viz", "viz must be an object");
-                return Err(());
-            };
-            self.check_unknown_keys(fields, &["type", "config", "autoViz"], "/viz");
-            let kind = self.opt_str(v.get("type"), "/viz/type")?;
-            let config = match v.get("config") {
-                None | Some(DocValue::Null) => BTreeMap::new(),
-                Some(c) => self.parse_literal_map(c, "/viz/config")?,
-            };
-            let auto_viz = self.opt_bool(v.get("autoViz"), "/viz/autoViz")?;
-            Some(Viz {
-                kind,
-                config,
-                auto_viz,
-            })
+            Some(self.parse_viz(v, "/viz")?)
         } else {
             None
         };
-        let expand = match root.get("expand") {
-            None | Some(DocValue::Null | DocValue::Bool(false)) => None,
-            Some(DocValue::Bool(true)) => Some(Expand::All),
-            Some(v) => Some(Expand::Columns(self.parse_str_list(v, "/expand")?)),
-        };
+        let expand = self.parse_expand_opt(root.get("expand"), "/expand")?;
         let with_formulas = self.opt_flag_or_list(root.get("withFormulas"), "/withFormulas")?;
         let with_functions = self.opt_flag_or_list(root.get("withFunctions"), "/withFunctions")?;
         let omit_pipe_stats = self
@@ -1060,7 +1034,38 @@ impl Reader {
         })
     }
 
-    fn opt_flag_or_list(
+    pub(crate) fn parse_viz(&mut self, v: &DocValue, ptr: &str) -> Result<Viz, ()> {
+        let Some(fields) = v.as_object() else {
+            self.push_err(ErrorKind::BadShape, ptr, "viz must be an object");
+            return Err(());
+        };
+        self.check_unknown_keys(fields, &["type", "config", "autoViz"], ptr);
+        let kind = self.opt_str(v.get("type"), &join_pointer(ptr, "type"))?;
+        let config = match v.get("config") {
+            None | Some(DocValue::Null) => BTreeMap::new(),
+            Some(c) => self.parse_literal_map(c, &join_pointer(ptr, "config"))?,
+        };
+        let auto_viz = self.opt_bool(v.get("autoViz"), &join_pointer(ptr, "autoViz"))?;
+        Ok(Viz {
+            kind,
+            config,
+            auto_viz,
+        })
+    }
+
+    pub(crate) fn parse_expand_opt(
+        &mut self,
+        val: Option<&DocValue>,
+        ptr: &str,
+    ) -> Result<Option<Expand>, ()> {
+        match val {
+            None | Some(DocValue::Null | DocValue::Bool(false)) => Ok(None),
+            Some(DocValue::Bool(true)) => Ok(Some(Expand::All)),
+            Some(v) => Ok(Some(Expand::Columns(self.parse_str_list(v, ptr)?))),
+        }
+    }
+
+    pub(crate) fn opt_flag_or_list(
         &mut self,
         val: Option<&DocValue>,
         ptr: &str,
@@ -3307,60 +3312,7 @@ impl Reader {
             .unwrap_or(false);
         let args = match val.get("args") {
             None | Some(DocValue::Null) => Vec::new(),
-            Some(v) => {
-                let ap = join_pointer(ptr, "args");
-                let Some(af) = v.as_object() else {
-                    self.push_err(
-                        ErrorKind::BadShape,
-                        &ap,
-                        "callFunction args must be an object",
-                    );
-                    return Err(());
-                };
-                let mut out = Vec::with_capacity(af.len());
-                for (k, av) in af {
-                    let arg_ptr = join_pointer(&ap, k);
-                    let arg =
-                        if let Some(obj) = av.as_object() {
-                            if obj
-                                .iter()
-                                .any(|(k, _)| matches!(k.as_str(), "$param" | "$text" | "$json"))
-                            {
-                                if obj.len() != 1 {
-                                    self.push_err(
-                                        ErrorKind::BadShape,
-                                        &arg_ptr,
-                                        "wrapper object cannot have extra keys",
-                                    );
-                                    return Err(());
-                                }
-                                match obj[0].0.as_str() {
-                                    "$param" => CallArg::Param(self.req_str(
-                                        Some(&obj[0].1),
-                                        &join_pointer(&arg_ptr, "$param"),
-                                    )?),
-                                    "$text" => CallArg::Literal(Literal::Text(self.req_str(
-                                        Some(&obj[0].1),
-                                        &join_pointer(&arg_ptr, "$text"),
-                                    )?)),
-                                    _ => CallArg::Literal(doc_to_literal(&obj[0].1)),
-                                }
-                            } else {
-                                CallArg::Literal(doc_to_literal(av))
-                            }
-                        } else if let DocValue::Text(s) = av {
-                            if !literal_args && let Some(col) = parse_param_name(s) {
-                                CallArg::Column(col.to_string())
-                            } else {
-                                CallArg::Literal(Literal::Text(s.clone()))
-                            }
-                        } else {
-                            CallArg::Literal(doc_to_literal(av))
-                        };
-                    out.push((k.clone(), arg));
-                }
-                out
-            }
+            Some(v) => self.parse_call_args(v, literal_args, &join_pointer(ptr, "args"))?,
         };
         Ok(Step::CallFunction {
             name,
@@ -3370,6 +3322,62 @@ impl Reader {
             pure,
             literal_args,
         })
+    }
+
+    pub(crate) fn parse_call_args(
+        &mut self,
+        v: &DocValue,
+        literal_args: bool,
+        ap: &str,
+    ) -> Result<Vec<(String, CallArg)>, ()> {
+        let Some(af) = v.as_object() else {
+            self.push_err(
+                ErrorKind::BadShape,
+                ap,
+                "callFunction args must be an object",
+            );
+            return Err(());
+        };
+        let mut out = Vec::with_capacity(af.len());
+        for (k, av) in af {
+            let arg_ptr = join_pointer(ap, k);
+            let arg = if let Some(obj) = av.as_object() {
+                if obj
+                    .iter()
+                    .any(|(k, _)| matches!(k.as_str(), "$param" | "$text" | "$json"))
+                {
+                    if obj.len() != 1 {
+                        self.push_err(
+                            ErrorKind::BadShape,
+                            &arg_ptr,
+                            "wrapper object cannot have extra keys",
+                        );
+                        return Err(());
+                    }
+                    match obj[0].0.as_str() {
+                        "$param" => CallArg::Param(
+                            self.req_str(Some(&obj[0].1), &join_pointer(&arg_ptr, "$param"))?,
+                        ),
+                        "$text" => CallArg::Literal(Literal::Text(
+                            self.req_str(Some(&obj[0].1), &join_pointer(&arg_ptr, "$text"))?,
+                        )),
+                        _ => CallArg::Literal(doc_to_literal(&obj[0].1)),
+                    }
+                } else {
+                    CallArg::Literal(doc_to_literal(av))
+                }
+            } else if let DocValue::Text(s) = av {
+                if !literal_args && let Some(col) = parse_param_name(s) {
+                    CallArg::Column(col.to_string())
+                } else {
+                    CallArg::Literal(Literal::Text(s.clone()))
+                }
+            } else {
+                CallArg::Literal(doc_to_literal(av))
+            };
+            out.push((k.clone(), arg));
+        }
+        Ok(out)
     }
 
     fn parse_near_step(
@@ -3558,28 +3566,56 @@ impl Reader {
             self.push_err(ErrorKind::BadShape, &rp, "rows step requires rows value");
             return Err(());
         };
+        let input = self.parse_rows_input(rv, &rp)?;
+        Ok(Step::Rows { input })
+    }
+
+    pub(crate) fn parse_rows_input(&mut self, rv: &DocValue, rp: &str) -> Result<RowsInput, ()> {
         if let DocValue::Text(s) = rv
             && let Some(name) = parse_param_name(s)
         {
-            return Ok(Step::Rows {
-                input: RowsInput::Param(name.to_string()),
-            });
+            return Ok(RowsInput::Param(name.to_string()));
         }
         let Some(items) = rv.as_list() else {
             self.push_err(
                 ErrorKind::BadShape,
-                &rp,
+                rp,
                 "rows must be a list of objects or parameter",
             );
             return Err(());
         };
         let mut rows = Vec::with_capacity(items.len());
         for (i, item) in items.iter().enumerate() {
-            rows.push(self.parse_literal_map(item, &join_index_pointer(&rp, i))?);
+            rows.push(self.parse_literal_map(item, &join_index_pointer(rp, i))?);
         }
-        Ok(Step::Rows {
-            input: RowsInput::List(rows),
-        })
+        Ok(RowsInput::List(rows))
+    }
+}
+
+pub(crate) fn decode_with_doc_reader<T>(
+    f: impl FnOnce(&mut Reader) -> Result<T, ()>,
+) -> Result<T, (ErrorKind, String)> {
+    let mut reader = Reader::new(&DocLimits::CRATE, UnknownKeyPolicy::Error);
+    match f(&mut reader) {
+        Ok(val) if reader.errors.is_empty() => Ok(val),
+        _ => {
+            let err = reader.errors.into_iter().next().unwrap_or_else(|| {
+                *make_err(ErrorKind::BadDocument, None, "invalid embedded value")
+            });
+            Err((err.kind, err.message))
+        }
+    }
+}
+
+pub(crate) fn parse_param_type_str(s: &str) -> Option<ParamType> {
+    match s {
+        "string" => Some(ParamType::String),
+        "int32" => Some(ParamType::Int32),
+        "int64" => Some(ParamType::Int64),
+        "float" => Some(ParamType::Float),
+        "bool" => Some(ParamType::Bool),
+        "datetime" => Some(ParamType::Datetime),
+        _ => None,
     }
 }
 
@@ -3662,7 +3698,7 @@ pub(crate) fn parse_param_name(s: &str) -> Option<&str> {
     }
 }
 
-fn is_valid_ident(s: &str) -> bool {
+pub(crate) fn is_valid_ident(s: &str) -> bool {
     let mut bytes = s.bytes();
     let Some(first) = bytes.next() else {
         return false;

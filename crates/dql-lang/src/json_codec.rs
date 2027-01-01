@@ -557,24 +557,48 @@ pub(crate) fn parse_json(input: &str, limits: &DocLimits) -> DocResult<DocValue>
             "JSON document exceeds maximum byte limit",
         ));
     }
+    parse_json_inner(input, 0, limits.max_doc_depth, true).map(|(val, _)| val)
+}
+
+pub(crate) fn parse_json_prefix(
+    input: &str,
+    start: usize,
+    max_depth: usize,
+) -> DocResult<(DocValue, usize)> {
+    parse_json_inner(input, start, max_depth, false)
+}
+
+fn parse_json_inner(
+    input: &str,
+    start: usize,
+    max_depth: usize,
+    require_eof: bool,
+) -> DocResult<(DocValue, usize)> {
     let bytes = input.as_bytes();
-    let mut pos = 0usize;
+    let mut pos = start;
     let mut frames: Vec<JsonFrame> = Vec::new();
+    let limits = DocLimits {
+        max_bytes: input.len(),
+        max_yaml_expanded_bytes: input.len(),
+        max_doc_depth: max_depth,
+    };
     loop {
-        let Some(mut finished) = open_json_value(input, &mut pos, &mut frames, limits)? else {
+        let Some(mut finished) = open_json_value(input, &mut pos, &mut frames, &limits)? else {
             continue;
         };
         loop {
             let Some(mut top) = frames.pop() else {
-                skip_ws(bytes, &mut pos);
-                if pos != bytes.len() {
-                    return Err(make_err(
-                        ErrorKind::BadDocument,
-                        Some(String::new()),
-                        "unexpected trailing content in JSON document",
-                    ));
+                if require_eof {
+                    skip_ws(bytes, &mut pos);
+                    if pos != bytes.len() {
+                        return Err(make_err(
+                            ErrorKind::BadDocument,
+                            Some(String::new()),
+                            "unexpected trailing content in JSON document",
+                        ));
+                    }
                 }
-                return Ok(finished);
+                return Ok((finished, pos));
             };
             match &mut top {
                 JsonFrame::Arr { items } => items.push(finished),
@@ -654,6 +678,16 @@ pub(crate) fn format_json(root: &DocValue) -> DocResult<String> {
 }
 
 pub(crate) fn format_json_string(root: &DocValue) -> String {
+    format_json_inner(root, false)
+}
+
+pub(crate) fn format_json_spaced(root: &DocValue) -> String {
+    format_json_inner(root, true)
+}
+
+fn format_json_inner(root: &DocValue, spaced: bool) -> String {
+    let comma = if spaced { ", " } else { "," };
+    let colon = if spaced { ": " } else { ":" };
     let mut out = String::new();
     let mut stack = vec![JsonWriteItem::Value(root)];
     while let Some(item) = stack.pop() {
@@ -661,7 +695,7 @@ pub(crate) fn format_json_string(root: &DocValue) -> String {
             JsonWriteItem::Raw(s) => out.push_str(s),
             JsonWriteItem::Key(k) => {
                 write_json_str(&mut out, k);
-                out.push(':');
+                out.push_str(colon);
             }
             JsonWriteItem::Value(val) => match val {
                 DocValue::Null => out.push_str("null"),
@@ -678,7 +712,7 @@ pub(crate) fn format_json_string(root: &DocValue) -> String {
                     for (idx, child) in items.iter().enumerate().rev() {
                         stack.push(JsonWriteItem::Value(child));
                         if idx > 0 {
-                            stack.push(JsonWriteItem::Raw(","));
+                            stack.push(JsonWriteItem::Raw(comma));
                         }
                     }
                 }
@@ -689,7 +723,7 @@ pub(crate) fn format_json_string(root: &DocValue) -> String {
                         stack.push(JsonWriteItem::Value(child));
                         stack.push(JsonWriteItem::Key(k.as_str()));
                         if idx > 0 {
-                            stack.push(JsonWriteItem::Raw(","));
+                            stack.push(JsonWriteItem::Raw(comma));
                         }
                     }
                 }

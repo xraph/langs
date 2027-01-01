@@ -7,7 +7,7 @@ use crate::plan::{
     AggSpec, AsofDir, AssertScope, CallArg, CallMode, ComputeSource, DedupeKeep, Expand,
     FillMethod, FlagOrList, GapfillMethod, Head, JoinSide, JoinType, LookupMode, NearTarget,
     PivotFn, Plan, ProjectSpec, RowsInput, SampleMethod, SampleSize, SelectItem, SetValue,
-    SheetErrorMode, Source, Stage, Step, TransformItem, WalkDir, WalkOptions, WriteHead,
+    SheetErrorMode, Source, Stage, Step, TransformItem, Viz, WalkDir, WalkOptions, WriteHead,
 };
 use crate::types::{
     CastErrorMode, CastType, CompareOp, Condition, InList, Literal, NullsOrder, Operand, OrderKey,
@@ -39,7 +39,7 @@ fn push(fields: &mut Vec<(String, DocValue)>, key: &str, val: DocValue) {
     fields.push((key.to_string(), val));
 }
 
-struct DocBuilder {
+pub(crate) struct DocBuilder {
     non_finite: bool,
 }
 
@@ -56,6 +56,14 @@ enum LitFrame<'a> {
 }
 
 impl DocBuilder {
+    pub(crate) fn new() -> Self {
+        Self { non_finite: false }
+    }
+
+    pub(crate) fn has_non_finite(&self) -> bool {
+        self.non_finite
+    }
+
     fn check_finite(&mut self, f: f64) -> DocValue {
         if !f.is_finite() {
             self.non_finite = true;
@@ -64,7 +72,7 @@ impl DocBuilder {
         DocValue::Float(f)
     }
 
-    fn literal_to_doc(&mut self, root: &Literal) -> DocValue {
+    pub(crate) fn literal_to_doc(&mut self, root: &Literal) -> DocValue {
         let mut frames: Vec<LitFrame<'_>> = Vec::new();
         let mut node = root;
         loop {
@@ -143,7 +151,7 @@ impl DocBuilder {
         }
     }
 
-    fn literal_value_doc(&mut self, lit: &Literal) -> DocValue {
+    pub(crate) fn literal_value_doc(&mut self, lit: &Literal) -> DocValue {
         let doc = self.literal_to_doc(lit);
         if let Literal::Object(map) = lit
             && map.len() == 1
@@ -326,6 +334,60 @@ impl DocBuilder {
         DocValue::Object(f)
     }
 
+    pub(crate) fn lit_map_to_doc(
+        &mut self,
+        map: &std::collections::BTreeMap<String, Literal>,
+    ) -> DocValue {
+        DocValue::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), self.literal_to_doc(v)))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn viz_to_doc(&mut self, viz: &Viz) -> Vec<(String, DocValue)> {
+        let mut vf = Vec::new();
+        if let Some(kind) = &viz.kind {
+            push(&mut vf, "type", DocValue::Text(kind.clone()));
+        }
+        if !viz.config.is_empty() {
+            push(&mut vf, "config", self.lit_map_to_doc(&viz.config));
+        }
+        if let Some(auto_viz) = viz.auto_viz {
+            push(&mut vf, "autoViz", DocValue::Bool(auto_viz));
+        }
+        vf
+    }
+
+    pub(crate) fn call_args_to_doc(
+        &mut self,
+        args: &[(String, CallArg)],
+        literal_args: bool,
+    ) -> DocValue {
+        let af = args
+            .iter()
+            .map(|(k, arg)| {
+                let av = match arg {
+                    CallArg::Column(col) => DocValue::Text(format!("${col}")),
+                    CallArg::Param(p) => {
+                        DocValue::Object(vec![("$param".to_string(), DocValue::Text(p.clone()))])
+                    }
+                    CallArg::Literal(Literal::Text(s)) if !literal_args => text_operand_doc(s),
+                    CallArg::Literal(lit) => self.literal_value_doc(lit),
+                };
+                (k.clone(), av)
+            })
+            .collect();
+        DocValue::Object(af)
+    }
+
+    pub(crate) fn rows_list_to_doc(
+        &mut self,
+        rows: &[std::collections::BTreeMap<String, Literal>],
+    ) -> DocValue {
+        DocValue::List(rows.iter().map(|row| self.lit_map_to_doc(row)).collect())
+    }
+
     fn push_options(
         &mut self,
         root: &mut Vec<(String, DocValue)>,
@@ -335,45 +397,19 @@ impl DocBuilder {
             push(root, "projectId", DocValue::Text(pid.clone()));
         }
         if let Some(viz) = &opts.viz {
-            let mut vf = Vec::new();
-            if let Some(kind) = &viz.kind {
-                push(&mut vf, "type", DocValue::Text(kind.clone()));
-            }
-            if !viz.config.is_empty() {
-                let cf = viz
-                    .config
-                    .iter()
-                    .map(|(k, v)| (k.clone(), self.literal_to_doc(v)))
-                    .collect();
-                push(&mut vf, "config", DocValue::Object(cf));
-            }
-            if let Some(auto_viz) = viz.auto_viz {
-                push(&mut vf, "autoViz", DocValue::Bool(auto_viz));
-            }
+            let vf = self.viz_to_doc(viz);
             if !vf.is_empty() {
                 push(root, "viz", DocValue::Object(vf));
             }
         }
         if let Some(expand) = &opts.expand {
-            let val = match expand {
-                Expand::All => DocValue::Bool(true),
-                Expand::Columns(cols) => str_list_doc(cols),
-            };
-            push(root, "expand", val);
+            push(root, "expand", expand_to_doc(expand));
         }
         if let Some(wf) = &opts.with_formulas {
-            let val = match wf {
-                FlagOrList::All => DocValue::Bool(true),
-                FlagOrList::Names(names) => str_list_doc(names),
-            };
-            push(root, "withFormulas", val);
+            push(root, "withFormulas", flag_or_list_to_doc(wf));
         }
         if let Some(wf) = &opts.with_functions {
-            let val = match wf {
-                FlagOrList::All => DocValue::Bool(true),
-                FlagOrList::Names(names) => str_list_doc(names),
-            };
-            push(root, "withFunctions", val);
+            push(root, "withFunctions", flag_or_list_to_doc(wf));
         }
         if opts.omit_pipe_stats {
             push(root, "omit_pipe_stats", DocValue::Bool(true));
@@ -1017,24 +1053,7 @@ impl DocBuilder {
             } => {
                 push(&mut f, "name", DocValue::Text(name.clone()));
                 if !args.is_empty() {
-                    let af = args
-                        .iter()
-                        .map(|(k, arg)| {
-                            let av = match arg {
-                                CallArg::Column(col) => DocValue::Text(format!("${col}")),
-                                CallArg::Param(p) => DocValue::Object(vec![(
-                                    "$param".to_string(),
-                                    DocValue::Text(p.clone()),
-                                )]),
-                                CallArg::Literal(Literal::Text(s)) if !*literal_args => {
-                                    text_operand_doc(s)
-                                }
-                                CallArg::Literal(lit) => self.literal_value_doc(lit),
-                            };
-                            (k.clone(), av)
-                        })
-                        .collect();
-                    push(&mut f, "args", DocValue::Object(af));
+                    push(&mut f, "args", self.call_args_to_doc(args, *literal_args));
                 }
                 if let Some(a) = alias {
                     push(&mut f, "as", DocValue::Text(a.clone()));
@@ -1065,11 +1084,7 @@ impl DocBuilder {
                 if let Some(p) = payload
                     && !p.is_empty()
                 {
-                    let pf = p
-                        .iter()
-                        .map(|(k, v)| (k.clone(), self.literal_to_doc(v)))
-                        .collect();
-                    push(&mut f, "payload", DocValue::Object(pf));
+                    push(&mut f, "payload", self.lit_map_to_doc(p));
                 }
                 if let Some(c) = capability {
                     push(&mut f, "capability", DocValue::Text(c.clone()));
@@ -1087,11 +1102,7 @@ impl DocBuilder {
                 if let Some(p) = params
                     && !p.is_empty()
                 {
-                    let pf = p
-                        .iter()
-                        .map(|(k, v)| (k.clone(), self.literal_to_doc(v)))
-                        .collect();
-                    push(&mut f, "params", DocValue::Object(pf));
+                    push(&mut f, "params", self.lit_map_to_doc(p));
                 }
                 "algo"
             }
@@ -1203,17 +1214,7 @@ impl DocBuilder {
             Step::Rows { input } => {
                 let doc = match input {
                     RowsInput::Param(p) => DocValue::Text(format!("${p}")),
-                    RowsInput::List(rows) => DocValue::List(
-                        rows.iter()
-                            .map(|row| {
-                                DocValue::Object(
-                                    row.iter()
-                                        .map(|(k, v)| (k.clone(), self.literal_to_doc(v)))
-                                        .collect(),
-                                )
-                            })
-                            .collect(),
-                    ),
+                    RowsInput::List(rows) => self.rows_list_to_doc(rows),
                 };
                 push(&mut f, "rows", doc);
                 "rows"
@@ -1324,6 +1325,20 @@ fn param_i64_to_doc(p: &ParamOr<i64>) -> DocValue {
     }
 }
 
+pub(crate) fn expand_to_doc(expand: &Expand) -> DocValue {
+    match expand {
+        Expand::All => DocValue::Bool(true),
+        Expand::Columns(cols) => str_list_doc(cols),
+    }
+}
+
+pub(crate) fn flag_or_list_to_doc(wf: &FlagOrList) -> DocValue {
+    match wf {
+        FlagOrList::All => DocValue::Bool(true),
+        FlagOrList::Names(names) => str_list_doc(names),
+    }
+}
+
 fn str_list_doc(items: &[String]) -> DocValue {
     DocValue::List(items.iter().cloned().map(DocValue::Text).collect())
 }
@@ -1403,7 +1418,7 @@ fn push_walk_options(fields: &mut Vec<(String, DocValue)>, opts: &WalkOptions) {
 }
 
 fn plan_to_doc(plan: &Plan) -> DocResult<Vec<(String, DocValue)>> {
-    let mut b = DocBuilder { non_finite: false };
+    let mut b = DocBuilder::new();
     let mut root = Vec::new();
     push(&mut root, "mode", DocValue::Text("pipe".to_string()));
     if !plan.params.is_empty() {
