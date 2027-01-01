@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use dtl_lang::{
     CheckErrorKind, CheckOptions, CheckStage, DataDep, DtlType, FreeName, HostFunctionSpec,
-    ParseLimits, Stability, check_file, check_standalone, parse_expr, parse_expr_with_bools,
-    parse_file,
+    ParseLimits, Stability, check_file, check_file_as, check_standalone, parse_expr,
+    parse_expr_with_bools, parse_file,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -423,6 +423,46 @@ fn host_options_for_case(case: &BTreeMap<String, Json>) -> CheckOptions {
     opts
 }
 
+fn eval_spec_case(
+    file_name: &str,
+    name: &str,
+    source: &str,
+    case: &BTreeMap<String, Json>,
+) -> (Result<dtl_lang::CheckedInfo, dtl_lang::CheckError>, usize) {
+    if case.contains_key("call") {
+        let parsed = parse_file(source, &ParseLimits::CRATE)
+            .unwrap_or_else(|e| panic!("{file_name}/{name}: unexpected parse error: {e}"));
+        let opts = host_options_for_case(case);
+        let call_leaf = case
+            .get("call")
+            .and_then(Json::as_str)
+            .map(|call| call.rsplit_once("::").map_or(call, |(_, leaf)| leaf));
+        return (
+            check_file_as(&parsed, call_leaf, &opts),
+            parsed.ast.exprs().len(),
+        );
+    }
+    let parsed = if file_name == "leftover.json" {
+        let bools: Vec<&str> =
+            case.get("input")
+                .and_then(Json::as_object)
+                .map_or_default(|input| {
+                    input
+                        .iter()
+                        .filter_map(|(k, v)| matches!(v, Json::Bool(_)).then_some(k.as_str()))
+                        .collect()
+                });
+        parse_expr_with_bools(source, &ParseLimits::CRATE, &bools)
+    } else {
+        parse_expr(source, &ParseLimits::CRATE)
+    }
+    .unwrap_or_else(|e| panic!("{file_name}/{name}: unexpected parse error: {e}"));
+    (
+        check_standalone(&parsed, &CheckOptions::default()),
+        parsed.ast.exprs().len(),
+    )
+}
+
 fn check_single_spec_case(
     file_name: &str,
     case: &BTreeMap<String, Json>,
@@ -445,33 +485,7 @@ fn check_single_spec_case(
 
     let is_owner_no_arms = file_name == "match.json" && name == "no arms";
     let is_owner_dup_param = file_name == "functions.json" && name == "form 17";
-
-    let (result, node_count) = if case.contains_key("call") {
-        let parsed = parse_file(source, &ParseLimits::CRATE)
-            .unwrap_or_else(|e| panic!("{file_name}/{name}: unexpected parse error: {e}"));
-        let opts = host_options_for_case(case);
-        (check_file(&parsed, &opts), parsed.ast.exprs().len())
-    } else {
-        let parsed = if file_name == "leftover.json" {
-            let bools: Vec<&str> =
-                case.get("input")
-                    .and_then(Json::as_object)
-                    .map_or_default(|input| {
-                        input
-                            .iter()
-                            .filter_map(|(k, v)| matches!(v, Json::Bool(_)).then_some(k.as_str()))
-                            .collect()
-                    });
-            parse_expr_with_bools(source, &ParseLimits::CRATE, &bools)
-        } else {
-            parse_expr(source, &ParseLimits::CRATE)
-        }
-        .unwrap_or_else(|e| panic!("{file_name}/{name}: unexpected parse error: {e}"));
-        (
-            check_standalone(&parsed, &CheckOptions::default()),
-            parsed.ast.exprs().len(),
-        )
-    };
+    let (result, node_count) = eval_spec_case(file_name, name, source, case);
 
     if is_owner_no_arms {
         verify_err(
@@ -1066,4 +1080,56 @@ fn deep_chains_and_nesting_safe_on_one_mib_stack() {
         })
         .expect("spawn 1 MiB stack thread");
     handle.join().expect("1 MiB stack thread panicked");
+}
+
+#[test]
+fn check_file_as_main_selection_and_effect_isolation() {
+    let opts = CheckOptions::default();
+
+    let first_main = parse_file(
+        "fn f() -> int => helper(4)\nfn helper(a: int) -> int => a * 2",
+        &ParseLimits::CRATE,
+    )
+    .expect("parse first_main");
+    let info = check_file_as(&first_main, Some("f"), &opts).expect("first_main ok");
+    assert_eq!(info.ty, DtlType::Int);
+
+    let fallback = parse_file(
+        "fn first() -> string => \"a\"\nfn last() -> int => 1",
+        &ParseLimits::CRATE,
+    )
+    .expect("parse fallback");
+    let fallback_info = check_file_as(&fallback, Some("missing"), &opts).expect("fallback ok");
+    assert_eq!(fallback_info.ty, DtlType::Int);
+
+    let helper_calls_main = parse_file(
+        "fn f() -> int => helper()\nfn helper() -> int => f()",
+        &ParseLimits::CRATE,
+    )
+    .expect("parse helper_calls_main");
+    let err =
+        check_file_as(&helper_calls_main, Some("f"), &opts).expect_err("helper cannot call main");
+    assert_eq!(err.stage, CheckStage::Check);
+    assert_eq!(err.kind, CheckErrorKind::UnknownFunction);
+
+    let uncalled_effects = parse_file(
+        "fn noisy() -> any:\n  let q = query(\"orders\")\n  let t = dt_in_zone(now(), \"UTC\")\n  let s = upper(\"a\")\n  random()\nfn f() -> int => 42",
+        &ParseLimits::CRATE,
+    )
+    .expect("parse uncalled_effects");
+    let clean = check_file_as(&uncalled_effects, Some("f"), &opts).expect("uncalled_effects ok");
+    assert_eq!(clean.ty, DtlType::Int);
+    assert_eq!(clean.stability, Stability::Stable);
+    assert!(!clean.uses_query);
+    assert!(!clean.uses_outside_service);
+    assert!(clean.data_deps.is_empty());
+
+    let mut empty = parse_file("fn f() -> int => 1", &ParseLimits::CRATE).expect("parse empty");
+    empty.functions.clear();
+    let empty_info = check_file_as(&empty, Some("f"), &opts).expect("empty file ok");
+    assert_eq!(empty_info.ty, DtlType::Null);
+    assert_eq!(empty_info.stability, Stability::Stable);
+    assert!(!empty_info.uses_query);
+    assert!(!empty_info.uses_outside_service);
+    assert!(empty_info.data_deps.is_empty());
 }
