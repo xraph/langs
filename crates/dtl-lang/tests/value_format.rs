@@ -1673,3 +1673,187 @@ fn value_coverage_negative_decimal_budget_and_sort_nan() {
         Ordering::Less
     );
 }
+
+#[test]
+fn h1_object_key_budget_and_memoization() {
+    let make_obj_with_last = |count: usize, last_key: &str| {
+        let mut map = BTreeMap::new();
+        for i in 0..count - 1 {
+            map.insert(Arc::from(format!("key_{i:05}")), Value::Int(1));
+        }
+        map.insert(Arc::from(last_key), Value::Int(1));
+        Value::Object(Arc::new(map))
+    };
+
+    let big_a = make_obj_with_last(10_000, "key_09999");
+    let big_b = make_obj_with_last(10_000, "key_09999_diff");
+
+    let mut eq_steps = 0_u64;
+    let eq_res = dtl_eq_with_budget(&big_a, &big_b, &mut |n| {
+        eq_steps += n;
+        if eq_steps > 5 {
+            Err(limit_steps_err())
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(eq_res, Err(limit_steps_err()));
+
+    let mut acc_steps = 0_u64;
+    let acc_res = dtl_eq_access_with_budget(&big_a, &big_b, &mut |n| {
+        acc_steps += n;
+        if acc_steps > 5 {
+            Err(limit_steps_err())
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(acc_res, Err(limit_steps_err()));
+
+    let pair_a = arr(vec![big_a.clone(), big_a.clone()]);
+    let pair_b = arr(vec![big_a.clone(), big_a]);
+    let mut cache_steps = 0_u64;
+    let cache_res = dtl_eq_with_budget(&pair_a, &pair_b, &mut |n| {
+        cache_steps += n;
+        Ok(())
+    });
+    assert_eq!(cache_res, Ok(true));
+    assert!(
+        cache_steps <= 25_000,
+        "expected proven_eq cache hit, charged {cache_steps} steps"
+    );
+
+    let mid_a = make_obj_with_last(1_000, "key_00999");
+    let mid_b = make_obj_with_last(1_000, "key_00999_diff");
+    let rep_a = arr(vec![mid_a; 50]);
+    let rep_b = arr(vec![mid_b; 50]);
+    let mut rep_steps = 0_u64;
+    let rep_res = dtl_eq_access_with_budget(&rep_a, &rep_b, &mut |n| {
+        rep_steps += n;
+        Ok(())
+    });
+    assert_eq!(rep_res, Ok(EqAccess::No));
+    assert!(
+        rep_steps <= 5_000,
+        "expected mismatch memoization, charged {rep_steps} steps"
+    );
+
+    let unk_a = obj(vec![
+        ("a", Value::Int(1)),
+        ("b", u("r1")),
+        ("c", Value::Int(2)),
+    ]);
+    let unk_b = obj(vec![
+        ("a", Value::Int(1)),
+        ("c", Value::Int(2)),
+        ("d", u("r2")),
+    ]);
+    assert_eq!(
+        dtl_eq_access_with_budget(&unk_a, &unk_b, &mut |_| Ok(())),
+        Ok(EqAccess::Unknown(vec![ur("r1"), ur("r2")]))
+    );
+}
+
+#[test]
+fn m1_format_minimum_container_size_before_iteration() {
+    assert_eq!(
+        format_value(&arr(vec![s(""), s("")]), 3).expect("exact [ ]"),
+        "[ ]"
+    );
+    assert_err_kind(
+        format_value(&arr(vec![s(""), s("")]), 2),
+        RuntimeErrorKind::LimitSize,
+    );
+
+    assert_eq!(
+        format_value(&obj(vec![("", s(""))]), 6).expect("exact map[:]"),
+        "map[:]"
+    );
+    assert_err_kind(
+        format_value(&obj(vec![("", s(""))]), 5),
+        RuntimeErrorKind::LimitSize,
+    );
+
+    let many_empty = Value::Array(Arc::from(vec![s(""); 100_000]));
+    assert_err_kind(format_value(&many_empty, 5), RuntimeErrorKind::LimitSize);
+
+    let mut big_map = BTreeMap::new();
+    for i in 0..100_000_usize {
+        big_map.insert(Arc::from(format!("k{i}")), s(""));
+    }
+    assert_err_kind(
+        format_value(&Value::Object(Arc::new(big_map)), 5),
+        RuntimeErrorKind::LimitSize,
+    );
+}
+
+#[test]
+fn l1_debug_stops_immediately_on_writer_error() {
+    use std::fmt::{self, Write};
+
+    struct LimitWriter {
+        remaining: usize,
+        calls: usize,
+    }
+
+    impl Write for LimitWriter {
+        fn write_str(&mut self, chunk: &str) -> fmt::Result {
+            self.calls += 1;
+            if chunk.len() > self.remaining {
+                return Err(fmt::Error);
+            }
+            self.remaining -= chunk.len();
+            Ok(())
+        }
+    }
+
+    let items: Vec<Value> = (0..10_000_i64).map(Value::Int).collect();
+    let big_arr = arr(items);
+
+    let mut fail_first = LimitWriter {
+        remaining: 0,
+        calls: 0,
+    };
+    assert!(write!(fail_first, "{big_arr:?}").is_err());
+    assert_eq!(fail_first.calls, 1);
+
+    let mut fail_after_5 = LimitWriter {
+        remaining: 5,
+        calls: 0,
+    };
+    assert!(write!(fail_after_5, "{big_arr:?}").is_err());
+    assert!(
+        fail_after_5.calls < 20,
+        "expected early exit, got {} writes",
+        fail_after_5.calls
+    );
+}
+
+#[test]
+fn datetime_century_leap_days() {
+    let cases = [
+        (
+            dt(951_782_400, 0, 0, Some("UTC")),
+            "2000-02-29 00:00:00 +0000 UTC",
+        ),
+        (
+            dt(-2_203_977_600, 0, 0, Some("UTC")),
+            "1900-02-28 00:00:00 +0000 UTC",
+        ),
+        (
+            dt(-2_203_891_200, 0, 0, Some("UTC")),
+            "1900-03-01 00:00:00 +0000 UTC",
+        ),
+        (
+            dt(4_107_456_000, 0, 0, Some("UTC")),
+            "2100-02-28 00:00:00 +0000 UTC",
+        ),
+        (
+            dt(4_107_542_400, 0, 0, Some("UTC")),
+            "2100-03-01 00:00:00 +0000 UTC",
+        ),
+    ];
+    for (moment, expected) in cases {
+        assert_eq!(format_datetime(&moment, 64).expect("valid date"), expected);
+    }
+}
