@@ -43,7 +43,6 @@ fn stmt_let_used_across_all_expr_shapes() {
         "fn f(a: bool, b: bool) -> bool:\n  let used = a AND b\n  return match 1: when _ => used",
         "fn f(a: bool, b: bool) -> bool:\n  let used = a AND b\n  return try 1 catch used",
         "fn f(a: bool, b: bool) -> bool:\n  let used = a AND b\n  return try used",
-        "fn f(a: bool, b: bool) -> int:\n  let used = a AND b\n  used\n  return 1",
         "fn f(a: bool, b: bool) -> bool:\n  let used = a AND b\n  1\n  return used",
         "fn f(a: bool, b: bool) -> bool:\n  let used = a AND b\n  let y = used\n  return y",
         "fn f(a: bool, b: bool) -> bool:\n  let used = a AND b\n  let other = 1\n  return used",
@@ -55,6 +54,7 @@ fn stmt_let_used_across_all_expr_shapes() {
     }
 
     for src in [
+        "fn f(a: bool, b: bool) -> int:\n  let used = a AND b\n  used\n  return 1",
         "fn f(a: bool, b: bool) -> bool:\n  let used = a AND b\n  let used = true\n  return used",
         "fn f(a: bool, b: bool) -> bool:\n  let used = a AND b\n  return true",
         "fn f(a: bool, b: bool) -> bool:\n  let used = a AND b\n  return {other}",
