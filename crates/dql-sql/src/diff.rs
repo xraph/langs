@@ -1726,7 +1726,11 @@ pub fn classify_diff(
         {
             return DiffKind::KnownQ2;
         }
-        if go_mem_rows != go_sql_rows && has_q1_3vl_condition(plan) {
+        if go_mem_rows.is_some()
+            && go_sql_rows.is_some()
+            && go_mem_rows != go_sql_rows
+            && has_q1_3vl_condition(plan)
+        {
             return DiffKind::KnownQ1;
         }
     } else if mem_ok && !sql_ok {
@@ -1785,8 +1789,16 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn is_word_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_'
+fn consume_word_end(query: &str, start: usize, allow_ext: bool) -> usize {
+    let mut pos = start;
+    for c in query[start..].chars() {
+        if c.is_alphanumeric() || c == '_' || (allow_ext && matches!(c, '.' | ':')) {
+            pos += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    pos
 }
 
 fn is_duration_unit(suffix: &str) -> bool {
@@ -1829,7 +1841,7 @@ fn is_clause_breaker(word: &str) -> bool {
             | "sheet"
             | "transform"
             | "cast"
-            | "groupBy"
+            | "groupby"
             | "aggregate"
             | "window"
             | "distinct"
@@ -1838,8 +1850,8 @@ fn is_clause_breaker(word: &str) -> bool {
             | "assert"
             | "join"
             | "lookup"
-            | "asofJoin"
-            | "crossJoin"
+            | "asofjoin"
+            | "crossjoin"
     )
 }
 
@@ -1940,38 +1952,84 @@ enum JoinClause {
     InOn,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum RhsMode {
+    #[default]
+    None,
+    ExpectRhs,
+    AfterIn,
+    InList,
+    BetweenLow,
+    BetweenWaitAnd,
+}
+
 #[derive(Default)]
 struct RedactState {
     in_backtick: bool,
-    expect_bare_rhs: bool,
+    in_given: bool,
+    rhs_mode: RhsMode,
     join_clause: JoinClause,
 }
 
 impl RedactState {
+    fn is_redacting_value_rhs(&self) -> bool {
+        !matches!(self.join_clause, JoinClause::InOn)
+            && matches!(
+                self.rhs_mode,
+                RhsMode::ExpectRhs | RhsMode::InList | RhsMode::BetweenLow
+            )
+    }
+
+    fn finish_value_operand(&mut self) {
+        match self.rhs_mode {
+            RhsMode::BetweenLow => self.rhs_mode = RhsMode::BetweenWaitAnd,
+            RhsMode::InList => {}
+            _ => self.rhs_mode = RhsMode::None,
+        }
+    }
+
     fn push_word(&mut self, word: &str, out: &mut String) {
-        if matches!(word, "join" | "lookup" | "asofJoin") {
+        let lower = word.to_ascii_lowercase();
+        let in_on = matches!(self.join_clause, JoinClause::InOn);
+        if matches!(lower.as_str(), "join" | "lookup" | "asofjoin") {
             self.join_clause = JoinClause::AfterJoin;
-            self.expect_bare_rhs = false;
+            self.in_given = false;
+            self.rhs_mode = RhsMode::None;
             out.push_str(word);
-        } else if word == "on" && matches!(self.join_clause, JoinClause::AfterJoin) {
+        } else if lower == "on" && matches!(self.join_clause, JoinClause::AfterJoin) {
             self.join_clause = JoinClause::InOn;
-            self.expect_bare_rhs = false;
+            self.rhs_mode = RhsMode::None;
             out.push_str(word);
-        } else if self.expect_bare_rhs && !matches!(self.join_clause, JoinClause::InOn) {
-            if matches!(word, "true" | "false" | "null") {
-                out.push_str(word);
+        } else if lower == "given" {
+            self.join_clause = JoinClause::None;
+            self.in_given = true;
+            self.rhs_mode = RhsMode::None;
+            out.push_str(word);
+        } else if lower == "and" && self.rhs_mode == RhsMode::BetweenWaitAnd {
+            self.rhs_mode = RhsMode::ExpectRhs;
+            out.push_str(word);
+        } else if self.is_redacting_value_rhs() {
+            out.push_str(if matches!(lower.as_str(), "true" | "false" | "null") {
+                word
             } else {
-                out.push_str(REDACTED);
-            }
-            self.expect_bare_rhs = false;
-        } else if is_text_rhs_op(word) {
-            self.expect_bare_rhs = true;
+                REDACTED
+            });
+            self.finish_value_operand();
+        } else if !in_on && matches!(lower.as_str(), "in" | "not_in") {
+            self.rhs_mode = RhsMode::AfterIn;
+            out.push_str(word);
+        } else if !in_on && lower == "between" {
+            self.rhs_mode = RhsMode::BetweenLow;
+            out.push_str(word);
+        } else if is_text_rhs_op(&lower) {
+            self.rhs_mode = RhsMode::ExpectRhs;
             out.push_str(word);
         } else {
-            if is_clause_breaker(word) {
+            if is_clause_breaker(&lower) {
                 self.join_clause = JoinClause::None;
+                self.in_given = false;
             }
-            self.expect_bare_rhs = false;
+            self.rhs_mode = RhsMode::None;
             out.push_str(word);
         }
     }
@@ -1989,12 +2047,12 @@ pub fn redact_query_snippet(query: &str) -> String {
         let b = bytes[pos];
         if b == b'`' {
             st.in_backtick = !st.in_backtick;
-            st.expect_bare_rhs = false;
+            st.rhs_mode = RhsMode::None;
             out.push('`');
             pos += 1;
         } else if b == b'\'' {
             pos = consume_quoted_end(query, bytes, pos, b'\'');
-            st.expect_bare_rhs = false;
+            st.finish_value_operand();
             out.push('\'');
             out.push_str(REDACTED);
             out.push('\'');
@@ -2012,7 +2070,7 @@ pub fn redact_query_snippet(query: &str) -> String {
                 out.push_str(REDACTED);
                 out.push('"');
             }
-            st.expect_bare_rhs = false;
+            st.finish_value_operand();
             pos = end;
         } else if (b.is_ascii_digit()
             || (b == b'-' && bytes.get(pos + 1).is_some_and(u8::is_ascii_digit)))
@@ -2020,33 +2078,59 @@ pub fn redact_query_snippet(query: &str) -> String {
         {
             let (end, redact) = consume_numeric_token(bytes, pos);
             out.push_str(if redact { REDACTED } else { &query[pos..end] });
-            st.expect_bare_rhs = false;
+            st.finish_value_operand();
             pos = end;
-        } else if is_word_start(b) {
-            let start = pos;
-            while bytes.get(pos).is_some_and(|&nb| is_ident_byte(nb)) {
-                pos += 1;
-            }
-            st.push_word(&query[start..pos], &mut out);
+        } else if query[pos..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        {
+            let end = consume_word_end(query, pos, st.is_redacting_value_rhs());
+            st.push_word(&query[pos..end], &mut out);
+            pos = end;
         } else if matches!(
             bytes.get(pos..pos + 2),
             Some(b"==" | b"!=" | b"<>" | b"<=" | b">=")
         ) {
             out.push_str(&query[pos..pos + 2]);
-            st.expect_bare_rhs = true;
+            st.rhs_mode = RhsMode::ExpectRhs;
             pos += 2;
+        } else if b == b'=' && st.in_given {
+            out.push('=');
+            st.rhs_mode = RhsMode::ExpectRhs;
+            pos += 1;
         } else if matches!(b, b'<' | b'>') {
             out.push(b as char);
-            st.expect_bare_rhs = true;
+            st.rhs_mode = RhsMode::ExpectRhs;
             pos += 1;
         } else if b == b'|' {
             st.join_clause = JoinClause::None;
-            st.expect_bare_rhs = false;
+            st.in_given = false;
+            st.rhs_mode = RhsMode::None;
             out.push('|');
             pos += 1;
+        } else if b == b'(' {
+            out.push('(');
+            st.rhs_mode = if st.rhs_mode == RhsMode::AfterIn {
+                RhsMode::InList
+            } else {
+                RhsMode::None
+            };
+            pos += 1;
+        } else if b == b')' {
+            out.push(')');
+            if st.rhs_mode == RhsMode::InList {
+                st.rhs_mode = RhsMode::None;
+            }
+            pos += 1;
+        } else if b == b'$' {
+            let end = consume_word_end(query, pos + 1, false);
+            out.push_str(&query[pos..end]);
+            st.finish_value_operand();
+            pos = end;
         } else {
-            if matches!(b, b'$' | b'(' | b'[' | b'{') {
-                st.expect_bare_rhs = false;
+            if matches!(b, b'[' | b'{') {
+                st.rhs_mode = RhsMode::None;
             }
             for c in query[pos..].chars().take(1) {
                 out.push(c);
