@@ -91,6 +91,7 @@ impl Kw {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Tok {
     Eof,
+    Err,
     Nl,
     Indent,
     Dedent,
@@ -155,7 +156,44 @@ pub(crate) fn syntax_err(pos: Pos, message: impl Into<String>) -> ParseError {
     }
 }
 
-pub(crate) struct Lexer<'a> {
+pub(crate) struct Lexed {
+    pub(crate) tokens: Vec<Token>,
+    pub(crate) sentinel: Token,
+    pub(crate) err: Option<ParseError>,
+}
+
+pub(crate) fn lex(src: &str) -> Lexed {
+    let mut lexer = Lexer::new(src);
+    let mut tokens = Vec::new();
+    loop {
+        match lexer.next_token() {
+            Ok(tok) if tok.kind == Tok::Eof => {
+                return Lexed {
+                    tokens,
+                    sentinel: tok,
+                    err: None,
+                };
+            }
+            Ok(tok) => tokens.push(tok),
+            Err(err) => {
+                let pos = err.pos;
+                return Lexed {
+                    tokens,
+                    sentinel: Token {
+                        kind: Tok::Err,
+                        span: Span {
+                            start: pos,
+                            end: pos,
+                        },
+                    },
+                    err: Some(err),
+                };
+            }
+        }
+    }
+}
+
+struct Lexer<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
@@ -171,7 +209,7 @@ pub(crate) struct Lexer<'a> {
 }
 
 impl<'a> Lexer<'a> {
-    pub(crate) fn new(src: &'a str) -> Self {
+    fn new(src: &'a str) -> Self {
         Self {
             src,
             bytes: src.as_bytes(),
@@ -608,7 +646,7 @@ impl<'a> Lexer<'a> {
         Tok::RBrace
     }
 
-    pub(crate) fn next_token(&mut self) -> Result<Token, ParseError> {
+    fn next_token(&mut self) -> Result<Token, ParseError> {
         if self.pending_dedents > 0 {
             self.pending_dedents -= 1;
             return Ok(Token {
