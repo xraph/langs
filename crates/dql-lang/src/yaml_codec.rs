@@ -1,16 +1,1833 @@
-//! YAML 1.2 core-schema codec stub for DQL documents.
+//! Iterative YAML 1.2 core-schema parser, alias expander, and writer for DQL documents.
 
-use crate::error::{DqlError, ErrorKind};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
-pub(crate) fn stub_error() -> DqlError {
-    DqlError {
-        kind: ErrorKind::NotSupported,
-        at: None,
-        step: None,
-        step_id: None,
-        row: None,
-        message: "YAML document reading is not implemented yet".to_string(),
-        suggestion: None,
-        dtl: None,
+use crate::doc_read::DocLimits;
+use crate::error::ErrorKind;
+use crate::json_codec::{
+    DocResult, DocValue, decode_utf16_unit, format_float, join_index_pointer, join_pointer,
+    make_err, write_json_str,
+};
+
+#[derive(Clone, Debug)]
+enum YKind {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(String),
+    Seq(Vec<usize>),
+    Map(Vec<(usize, usize)>),
+    Alias(String),
+}
+
+struct Arena {
+    nodes: Vec<YKind>,
+    anchors: BTreeMap<String, usize>,
+}
+
+impl Arena {
+    fn new() -> Self {
+        Self {
+            nodes: Vec::new(),
+            anchors: BTreeMap::new(),
+        }
     }
+
+    fn alloc(&mut self, kind: YKind, anchor: Option<String>) -> DocResult<usize> {
+        let id = self.nodes.len();
+        self.nodes.push(kind);
+        if let Some(name) = anchor
+            && self.anchors.insert(name, id).is_some()
+        {
+            return Err(make_err(
+                ErrorKind::BadDocument,
+                Some(String::new()),
+                "duplicate YAML anchor name",
+            ));
+        }
+        Ok(id)
+    }
+}
+
+struct Line<'a> {
+    indent: usize,
+    content: &'a str,
+}
+
+fn preprocess_lines(input: &str) -> DocResult<Vec<Line<'_>>> {
+    let mut lines = Vec::new();
+    let mut started = false;
+    let mut ended = false;
+    let mut doc_count = 0usize;
+    let mut in_block_scalar: Option<usize> = None;
+    let body = input
+        .strip_suffix("\r\n")
+        .or_else(|| input.strip_suffix('\n'))
+        .unwrap_or(input);
+
+    for raw in body.split('\n') {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let bytes = line.as_bytes();
+        let mut indent = 0usize;
+        while indent < bytes.len() && bytes[indent] == b' ' {
+            indent += 1;
+        }
+        if let Some(parent_indent) = in_block_scalar {
+            if indent > parent_indent || bytes[indent..].iter().all(|b| *b == b' ' || *b == b'\t') {
+                lines.push(Line {
+                    indent,
+                    content: &line[indent..],
+                });
+                continue;
+            }
+            in_block_scalar = None;
+        }
+        if bytes.get(indent) == Some(&b'\t') {
+            let rest_non_ws = bytes[indent..].iter().any(|b| *b != b' ' && *b != b'\t');
+            let first_non_ws = bytes[indent..]
+                .iter()
+                .copied()
+                .find(|b| *b != b' ' && *b != b'\t');
+            if rest_non_ws && first_non_ws != Some(b'#') {
+                return Err(make_err(
+                    ErrorKind::BadDocument,
+                    Some(String::new()),
+                    "tabs are not allowed in YAML block indentation",
+                ));
+            }
+        }
+        let trimmed = line[indent..].trim_end();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if indent == 0 && is_doc_marker(trimmed, "---") {
+            if doc_count >= 1 || started {
+                return Err(make_err(
+                    ErrorKind::BadDocument,
+                    Some(String::new()),
+                    "multi-document YAML streams are not supported",
+                ));
+            }
+            doc_count += 1;
+            ended = false;
+            continue;
+        }
+        if indent == 0 && is_doc_marker(trimmed, "...") {
+            ended = true;
+            continue;
+        }
+        if ended {
+            return Err(make_err(
+                ErrorKind::BadDocument,
+                Some(String::new()),
+                "unexpected content after YAML document end marker",
+            ));
+        }
+        started = true;
+        if ends_with_block_scalar_header(strip_inline_comment(trimmed)) {
+            in_block_scalar = Some(indent);
+        }
+        lines.push(Line {
+            indent,
+            content: &line[indent..],
+        });
+    }
+    Ok(lines)
+}
+
+fn is_doc_marker(s: &str, marker: &str) -> bool {
+    s.strip_prefix(marker)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t'))
+}
+
+fn ends_with_block_scalar_header(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut after_sep = true;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if q == b'\'' && b == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            if q == b'"' && b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b':' if i + 1 < bytes.len() && bytes[i + 1] == b' ' => {
+                after_sep = true;
+                i += 2;
+                while i < bytes.len() && bytes[i] == b' ' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'-' if after_sep && (i + 1 == bytes.len() || bytes[i + 1] == b' ') => {
+                after_sep = true;
+                i += 1;
+                while i < bytes.len() && bytes[i] == b' ' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'|' | b'>' if after_sep => {
+                if is_valid_block_header_suffix(s[i + 1..].trim_end()) {
+                    return true;
+                }
+                after_sep = false;
+            }
+            _ => after_sep = false,
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_valid_block_header_suffix(rest: &str) -> bool {
+    match rest.as_bytes() {
+        [] => true,
+        [a] => matches!(a, b'-' | b'+' | b'1'..=b'9'),
+        [a, b] => {
+            (matches!(a, b'-' | b'+') && matches!(b, b'1'..=b'9'))
+                || (matches!(a, b'1'..=b'9') && matches!(b, b'-' | b'+'))
+        }
+        _ => false,
+    }
+}
+
+fn strip_inline_comment(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if q == b'\'' && b == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            if q == b'"' && b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+        } else if matches!(b, b'\'' | b'"') {
+            quote = Some(b);
+        } else if b == b'#' && (i == 0 || matches!(bytes[i - 1], b' ' | b'\t')) {
+            return s[..i].trim_end();
+        }
+        i += 1;
+    }
+    s.trim_end()
+}
+
+fn parse_anchor_or_tag(s: &str) -> DocResult<(Option<String>, &str)> {
+    let mut rest = s.trim_start();
+    let mut anchor = None;
+    loop {
+        if rest.starts_with('!') {
+            return Err(make_err(
+                ErrorKind::BadDocument,
+                Some(String::new()),
+                "YAML tags are not supported",
+            ));
+        }
+        if let Some(after) = rest.strip_prefix('&') {
+            let end = anchor_name_len(after);
+            if end == 0 {
+                return Err(make_err(
+                    ErrorKind::BadDocument,
+                    Some(String::new()),
+                    "empty YAML anchor name",
+                ));
+            }
+            anchor = Some(after[..end].to_string());
+            rest = after[end..].trim_start();
+        } else {
+            break;
+        }
+    }
+    Ok((anchor, rest))
+}
+
+fn anchor_name_len(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(
+            b,
+            b' ' | b'\t' | b'\r' | b'\n' | b',' | b'[' | b']' | b'{' | b'}'
+        ) {
+            break;
+        }
+        if b == b':'
+            && (i + 1 == bytes.len()
+                || matches!(
+                    bytes[i + 1],
+                    b' ' | b'\t' | b'\r' | b'\n' | b',' | b']' | b'}'
+                ))
+        {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+fn parse_single_quoted(input: &str, pos: &mut usize) -> DocResult<String> {
+    let bytes = input.as_bytes();
+    if bytes.get(*pos) != Some(&b'\'') {
+        return Err(make_err(
+            ErrorKind::BadDocument,
+            Some(String::new()),
+            "expected single-quoted string",
+        ));
+    }
+    *pos += 1;
+    let mut out = String::new();
+    while let Some(&b) = bytes.get(*pos) {
+        if b == b'\'' {
+            if bytes.get(*pos + 1) == Some(&b'\'') {
+                out.push('\'');
+                *pos += 2;
+            } else {
+                *pos += 1;
+                return Ok(out);
+            }
+        } else {
+            let ch = input[*pos..].chars().next().ok_or_else(|| {
+                make_err(
+                    ErrorKind::BadDocument,
+                    Some(String::new()),
+                    "invalid UTF-8 in YAML string",
+                )
+            })?;
+            out.push(ch);
+            *pos += ch.len_utf8();
+        }
+    }
+    Err(make_err(
+        ErrorKind::BadDocument,
+        Some(String::new()),
+        "unterminated single-quoted YAML string",
+    ))
+}
+
+fn parse_hex_n(input: &str, pos: &mut usize, digits: usize) -> DocResult<u32> {
+    let slice = input.get(*pos..*pos + digits).ok_or_else(|| {
+        make_err(
+            ErrorKind::BadDocument,
+            Some(String::new()),
+            "truncated hex escape in YAML string",
+        )
+    })?;
+    let val = u32::from_str_radix(slice, 16).map_err(|_| {
+        make_err(
+            ErrorKind::BadDocument,
+            Some(String::new()),
+            "invalid hex escape in YAML string",
+        )
+    })?;
+    *pos += digits;
+    Ok(val)
+}
+
+fn decode_yaml_escape(input: &str, pos: &mut usize, esc: u8) -> DocResult<char> {
+    match esc {
+        b'"' => Ok('"'),
+        b'\\' => Ok('\\'),
+        b'/' => Ok('/'),
+        b'0' => Ok('\0'),
+        b'a' => Ok('\x07'),
+        b'b' => Ok('\x08'),
+        b't' | b'\t' => Ok('\t'),
+        b'n' => Ok('\n'),
+        b'v' => Ok('\x0b'),
+        b'f' => Ok('\x0c'),
+        b'r' => Ok('\r'),
+        b'e' => Ok('\x1b'),
+        b' ' => Ok(' '),
+        b'N' => Ok('\u{0085}'),
+        b'_' => Ok('\u{00A0}'),
+        b'L' => Ok('\u{2028}'),
+        b'P' => Ok('\u{2029}'),
+        b'x' => char::from_u32(parse_hex_n(input, pos, 2)?).ok_or_else(|| {
+            make_err(
+                ErrorKind::BadDocument,
+                Some(String::new()),
+                "invalid \\x escape",
+            )
+        }),
+        b'u' => {
+            let code = u16::try_from(parse_hex_n(input, pos, 4)?).unwrap_or(0);
+            decode_utf16_unit(input, pos, code, "")
+        }
+        b'U' => char::from_u32(parse_hex_n(input, pos, 8)?).ok_or_else(|| {
+            make_err(
+                ErrorKind::BadDocument,
+                Some(String::new()),
+                "invalid \\U escape in YAML string",
+            )
+        }),
+        _ => Err(make_err(
+            ErrorKind::BadDocument,
+            Some(String::new()),
+            "invalid escape sequence in YAML string",
+        )),
+    }
+}
+
+fn parse_double_quoted(input: &str, pos: &mut usize) -> DocResult<String> {
+    let bytes = input.as_bytes();
+    if bytes.get(*pos) != Some(&b'"') {
+        return Err(make_err(
+            ErrorKind::BadDocument,
+            Some(String::new()),
+            "expected double-quoted string",
+        ));
+    }
+    *pos += 1;
+    let mut out = String::new();
+    while let Some(&b) = bytes.get(*pos) {
+        if b == b'"' {
+            *pos += 1;
+            return Ok(out);
+        }
+        if b == b'\\' {
+            *pos += 1;
+            let esc = *bytes.get(*pos).ok_or_else(|| {
+                make_err(
+                    ErrorKind::BadDocument,
+                    Some(String::new()),
+                    "truncated escape in YAML string",
+                )
+            })?;
+            *pos += 1;
+            out.push(decode_yaml_escape(input, pos, esc)?);
+        } else {
+            let ch = input[*pos..].chars().next().ok_or_else(|| {
+                make_err(
+                    ErrorKind::BadDocument,
+                    Some(String::new()),
+                    "invalid UTF-8 in YAML string",
+                )
+            })?;
+            out.push(ch);
+            *pos += ch.len_utf8();
+        }
+    }
+    Err(make_err(
+        ErrorKind::BadDocument,
+        Some(String::new()),
+        "unterminated double-quoted YAML string",
+    ))
+}
+
+fn resolve_plain_scalar(raw: &str) -> DocResult<YKind> {
+    let s = raw.trim();
+    match s {
+        "" | "null" | "Null" | "NULL" | "~" => return Ok(YKind::Null),
+        "true" | "True" | "TRUE" => return Ok(YKind::Bool(true)),
+        "false" | "False" | "FALSE" => return Ok(YKind::Bool(false)),
+        ".inf" | ".Inf" | ".INF" | "+.inf" | "+.Inf" | "+.INF" | "-.inf" | "-.Inf" | "-.INF"
+        | ".nan" | ".NaN" | ".NAN" => {
+            return Err(make_err(
+                ErrorKind::BadNumber,
+                Some(String::new()),
+                "non-finite YAML number is not allowed",
+            ));
+        }
+        _ => {}
+    }
+    if let Some(hex) = s.strip_prefix("0x")
+        && !hex.is_empty()
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        let num = i64::from_str_radix(hex, 16).map_err(|_| {
+            make_err(
+                ErrorKind::BadNumber,
+                Some(String::new()),
+                "hex integer outside signed 64-bit range",
+            )
+        })?;
+        return Ok(YKind::Int(num));
+    }
+    if let Some(oct) = s.strip_prefix("0o")
+        && !oct.is_empty()
+        && oct.bytes().all(|b| (b'0'..=b'7').contains(&b))
+    {
+        let num = i64::from_str_radix(oct, 8).map_err(|_| {
+            make_err(
+                ErrorKind::BadNumber,
+                Some(String::new()),
+                "octal integer outside signed 64-bit range",
+            )
+        })?;
+        return Ok(YKind::Int(num));
+    }
+    let unsigned = s.strip_prefix(['+', '-']).unwrap_or(s);
+    if !unsigned.is_empty() && unsigned.bytes().all(|b| b.is_ascii_digit()) {
+        let num: i64 = s.parse().map_err(|_| {
+            make_err(
+                ErrorKind::BadNumber,
+                Some(String::new()),
+                "integer outside signed 64-bit range",
+            )
+        })?;
+        return Ok(YKind::Int(num));
+    }
+    if looks_like_yaml_float(unsigned) {
+        let num: f64 = s.parse().map_err(|_| {
+            make_err(
+                ErrorKind::BadNumber,
+                Some(String::new()),
+                "floating-point number is out of range",
+            )
+        })?;
+        if !num.is_finite() {
+            return Err(make_err(
+                ErrorKind::BadNumber,
+                Some(String::new()),
+                "floating-point number is out of range",
+            ));
+        }
+        return Ok(YKind::Float(num));
+    }
+    Ok(YKind::Text(s.to_string()))
+}
+
+fn looks_like_yaml_float(unsigned: &str) -> bool {
+    let bytes = unsigned.as_bytes();
+    let mut i = 0usize;
+    let mut int_digits = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        int_digits += 1;
+        i += 1;
+    }
+    let mut has_dot = false;
+    let mut frac_digits = 0usize;
+    if bytes.get(i) == Some(&b'.') {
+        has_dot = true;
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            frac_digits += 1;
+            i += 1;
+        }
+    }
+    if int_digits == 0 && frac_digits == 0 {
+        return false;
+    }
+    let mut has_exp = false;
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        has_exp = true;
+        i += 1;
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return false;
+        }
+    }
+    i == bytes.len() && (has_dot || has_exp)
+}
+
+enum FlowFrame {
+    Seq {
+        items: Vec<usize>,
+        slot: usize,
+    },
+    Map {
+        entries: Vec<(usize, usize)>,
+        pending_key: Option<usize>,
+        slot: usize,
+    },
+}
+
+fn skip_flow_ws(bytes: &[u8], pos: &mut usize) {
+    while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t' | b'\r' | b'\n') {
+        *pos += 1;
+    }
+}
+
+fn open_flow_item(
+    input: &str,
+    pos: &mut usize,
+    arena: &mut Arena,
+    frames: &mut Vec<FlowFrame>,
+    limits: &DocLimits,
+    base_depth: usize,
+    anchor: Option<String>,
+) -> DocResult<Option<usize>> {
+    let bytes = input.as_bytes();
+    let b = *bytes.get(*pos).ok_or_else(|| {
+        make_err(
+            ErrorKind::BadDocument,
+            Some(String::new()),
+            "unexpected end of YAML flow collection",
+        )
+    })?;
+    match b {
+        b'[' => {
+            if base_depth + frames.len() >= limits.max_doc_depth {
+                return Err(make_err(
+                    ErrorKind::TooDeep,
+                    Some(String::new()),
+                    "YAML nesting depth limit exceeded",
+                ));
+            }
+            *pos += 1;
+            skip_flow_ws(bytes, pos);
+            if bytes.get(*pos) == Some(&b']') {
+                *pos += 1;
+                Ok(Some(arena.alloc(YKind::Seq(Vec::new()), anchor)?))
+            } else {
+                let slot = arena.alloc(YKind::Null, anchor)?;
+                frames.push(FlowFrame::Seq {
+                    items: Vec::new(),
+                    slot,
+                });
+                Ok(None)
+            }
+        }
+        b'{' => {
+            if base_depth + frames.len() >= limits.max_doc_depth {
+                return Err(make_err(
+                    ErrorKind::TooDeep,
+                    Some(String::new()),
+                    "YAML nesting depth limit exceeded",
+                ));
+            }
+            *pos += 1;
+            skip_flow_ws(bytes, pos);
+            if bytes.get(*pos) == Some(&b'}') {
+                *pos += 1;
+                Ok(Some(arena.alloc(YKind::Map(Vec::new()), anchor)?))
+            } else {
+                let slot = arena.alloc(YKind::Null, anchor)?;
+                frames.push(FlowFrame::Map {
+                    entries: Vec::new(),
+                    pending_key: None,
+                    slot,
+                });
+                Ok(None)
+            }
+        }
+        b'\'' => Ok(Some(
+            arena.alloc(YKind::Text(parse_single_quoted(input, pos)?), anchor)?,
+        )),
+        b'"' => Ok(Some(
+            arena.alloc(YKind::Text(parse_double_quoted(input, pos)?), anchor)?,
+        )),
+        b'*' => {
+            *pos += 1;
+            let rest = &input[*pos..];
+            let len = anchor_name_len(rest);
+            if len == 0 {
+                return Err(make_err(
+                    ErrorKind::BadDocument,
+                    Some(String::new()),
+                    "empty YAML alias name",
+                ));
+            }
+            *pos += len;
+            Ok(Some(
+                arena.alloc(YKind::Alias(rest[..len].to_string()), anchor)?,
+            ))
+        }
+        _ => Ok(Some(
+            arena.alloc(parse_flow_plain(input, pos, frames)?, anchor)?,
+        )),
+    }
+}
+
+fn parse_flow_plain(input: &str, pos: &mut usize, frames: &[FlowFrame]) -> DocResult<YKind> {
+    let bytes = input.as_bytes();
+    let start = *pos;
+    let in_map_key = matches!(
+        frames.last(),
+        Some(FlowFrame::Map {
+            pending_key: None,
+            ..
+        })
+    );
+    while *pos < bytes.len() {
+        let c = bytes[*pos];
+        if matches!(c, b',' | b']' | b'}' | b'[' | b'{') {
+            break;
+        }
+        if c == b':' {
+            let next_c = bytes.get(*pos + 1).copied();
+            if in_map_key
+                || matches!(
+                    next_c,
+                    None | Some(b' ' | b'\t' | b'\r' | b'\n' | b',' | b']' | b'}')
+                )
+            {
+                break;
+            }
+        }
+        *pos += 1;
+    }
+    resolve_plain_scalar(input[start..*pos].trim())
+}
+
+fn close_flow_frame(
+    frame: FlowFrame,
+    close: u8,
+    pos: &mut usize,
+    arena: &mut Arena,
+) -> DocResult<usize> {
+    match frame {
+        FlowFrame::Seq { items, slot } => {
+            if close != b']' {
+                return Err(make_err(
+                    ErrorKind::BadDocument,
+                    Some(String::new()),
+                    "expected ']' in YAML flow sequence",
+                ));
+            }
+            *pos += 1;
+            arena.nodes[slot] = YKind::Seq(items);
+            Ok(slot)
+        }
+        FlowFrame::Map { entries, slot, .. } => {
+            if close != b'}' {
+                return Err(make_err(
+                    ErrorKind::BadDocument,
+                    Some(String::new()),
+                    "expected '}' in YAML flow mapping",
+                ));
+            }
+            *pos += 1;
+            arena.nodes[slot] = YKind::Map(entries);
+            Ok(slot)
+        }
+    }
+}
+
+fn parse_flow(
+    input: &str,
+    pos: &mut usize,
+    arena: &mut Arena,
+    limits: &DocLimits,
+    base_depth: usize,
+    outer_anchor: Option<String>,
+) -> DocResult<usize> {
+    let bytes = input.as_bytes();
+    let mut frames: Vec<FlowFrame> = Vec::new();
+    let mut next_anchor = outer_anchor;
+    loop {
+        skip_flow_ws(bytes, pos);
+        let slice = input.get(*pos..).unwrap_or("");
+        let (inline_anchor, after) = parse_anchor_or_tag(slice)?;
+        *pos += slice.len() - after.len();
+        let anchor = inline_anchor.or_else(|| next_anchor.take());
+        let Some(mut finished) =
+            open_flow_item(input, pos, arena, &mut frames, limits, base_depth, anchor)?
+        else {
+            continue;
+        };
+        loop {
+            let Some(mut top) = frames.pop() else {
+                return Ok(finished);
+            };
+            skip_flow_ws(bytes, pos);
+            match &mut top {
+                FlowFrame::Map {
+                    pending_key: key_slot @ None,
+                    ..
+                } => {
+                    if bytes.get(*pos) != Some(&b':') {
+                        return Err(make_err(
+                            ErrorKind::BadDocument,
+                            Some(String::new()),
+                            "expected ':' in YAML flow mapping",
+                        ));
+                    }
+                    *pos += 1;
+                    *key_slot = Some(finished);
+                    frames.push(top);
+                    break;
+                }
+                FlowFrame::Map {
+                    entries,
+                    pending_key,
+                    ..
+                } => {
+                    if let Some(k) = pending_key.take() {
+                        entries.push((k, finished));
+                    }
+                }
+                FlowFrame::Seq { items, .. } => items.push(finished),
+            }
+            skip_flow_ws(bytes, pos);
+            let next = *bytes.get(*pos).ok_or_else(|| {
+                make_err(
+                    ErrorKind::BadDocument,
+                    Some(String::new()),
+                    "unexpected end of YAML flow collection",
+                )
+            })?;
+            if next == b',' {
+                *pos += 1;
+                skip_flow_ws(bytes, pos);
+                let closed = matches!(
+                    (&top, bytes.get(*pos).copied()),
+                    (FlowFrame::Seq { .. }, Some(b']')) | (FlowFrame::Map { .. }, Some(b'}'))
+                );
+                if !closed {
+                    frames.push(top);
+                    break;
+                }
+            }
+            let close = *bytes.get(*pos).ok_or_else(|| {
+                make_err(
+                    ErrorKind::BadDocument,
+                    Some(String::new()),
+                    "unexpected end of YAML flow collection",
+                )
+            })?;
+            finished = close_flow_frame(top, close, pos, arena)?;
+        }
+    }
+}
+
+fn split_block_mapping(line: &str) -> DocResult<Option<(&str, &str)>> {
+    let bytes = line.as_bytes();
+    if matches!(bytes.first(), Some(b'\'' | b'"')) {
+        let mut pos = 0usize;
+        if bytes[0] == b'\'' {
+            let _ = parse_single_quoted(line, &mut pos)?;
+        } else {
+            let _ = parse_double_quoted(line, &mut pos)?;
+        }
+        let rest = line[pos..].trim_start();
+        if let Some(after) = rest.strip_prefix(':')
+            && (after.is_empty() || after.starts_with(' ') || after.starts_with('\t'))
+        {
+            return Ok(Some((&line[..pos], after.trim_start())));
+        }
+        return Ok(None);
+    }
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut flow_depth = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if q == b'\'' && b == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            if q == b'"' && b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+        } else {
+            match b {
+                b'\'' | b'"' => quote = Some(b),
+                b'[' | b'{' => flow_depth += 1,
+                b']' | b'}' => flow_depth = flow_depth.saturating_sub(1),
+                b'#' if i > 0 && matches!(bytes[i - 1], b' ' | b'\t') => break,
+                b':' if flow_depth == 0
+                    && matches!(bytes.get(i + 1).copied(), None | Some(b' ' | b'\t')) =>
+                {
+                    return Ok(Some((line[..i].trim_end(), line[i + 1..].trim_start())));
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
+fn parse_block_scalar(
+    header: &str,
+    lines: &[Line<'_>],
+    idx: &mut usize,
+    parent_indent: usize,
+) -> DocResult<String> {
+    let mut chars = header.chars();
+    let folded = chars.next() == Some('>');
+    let rest = chars.as_str().trim_end();
+    if !is_valid_block_header_suffix(rest) {
+        return Err(make_err(
+            ErrorKind::BadDocument,
+            Some(String::new()),
+            "invalid YAML block scalar header",
+        ));
+    }
+    let mut chomp = 0i8;
+    let mut explicit_indent: Option<usize> = None;
+    for ch in rest.chars() {
+        match ch {
+            '-' => chomp = -1,
+            '+' => chomp = 1,
+            '1'..='9' => explicit_indent = Some((ch as u8 - b'0') as usize),
+            _ => {}
+        }
+    }
+    let mut detected_indent = explicit_indent.map(|d| parent_indent + d);
+    let mut raw_lines: Vec<(usize, &str)> = Vec::new();
+    while *idx < lines.len() {
+        let ln = &lines[*idx];
+        let is_blank = ln.content.bytes().all(|b| b == b' ' || b == b'\t');
+        if is_blank {
+            raw_lines.push((
+                ln.indent,
+                if detected_indent.is_some() {
+                    ln.content
+                } else {
+                    ""
+                },
+            ));
+            *idx += 1;
+            continue;
+        }
+        if detected_indent.is_none() {
+            if ln.indent <= parent_indent {
+                break;
+            }
+            detected_indent = Some(ln.indent);
+        }
+        if ln.indent < detected_indent.unwrap_or(0) {
+            break;
+        }
+        raw_lines.push((ln.indent, ln.content));
+        *idx += 1;
+    }
+    Ok(join_block_scalar(
+        raw_lines,
+        detected_indent.unwrap_or(parent_indent + 1),
+        folded,
+        chomp,
+    ))
+}
+
+fn join_block_scalar(raw_lines: Vec<(usize, &str)>, ci: usize, folded: bool, chomp: i8) -> String {
+    let mut stripped: Vec<String> = Vec::with_capacity(raw_lines.len());
+    for (ind, text) in raw_lines {
+        if text.is_empty() && ind <= ci {
+            stripped.push(String::new());
+        } else {
+            let mut line_out = String::new();
+            for _ in 0..ind.saturating_sub(ci) {
+                line_out.push(' ');
+            }
+            line_out.push_str(text);
+            stripped.push(line_out);
+        }
+    }
+    let mut trailing_blanks = 0usize;
+    while stripped.last().is_some_and(String::is_empty) {
+        stripped.pop();
+        trailing_blanks += 1;
+    }
+    let mut out = String::new();
+    for (i, line) in stripped.iter().enumerate() {
+        if i > 0 {
+            let sep = if folded && !line.is_empty() && !stripped[i - 1].is_empty() {
+                ' '
+            } else {
+                '\n'
+            };
+            out.push(sep);
+        }
+        out.push_str(line);
+    }
+    match chomp {
+        -1 => {}
+        1 => {
+            if !stripped.is_empty() || trailing_blanks > 0 {
+                out.push('\n');
+            }
+            for _ in 0..trailing_blanks {
+                out.push('\n');
+            }
+        }
+        _ if !stripped.is_empty() => out.push('\n'),
+        _ => {}
+    }
+    out
+}
+
+enum BlockFrame {
+    Map {
+        indent: usize,
+        entries: Vec<(usize, usize)>,
+        slot: usize,
+        pending_key: Option<usize>,
+        pending_anchor: Option<String>,
+    },
+    Seq {
+        indent: usize,
+        items: Vec<usize>,
+        slot: usize,
+        pending_anchor: Option<String>,
+    },
+}
+
+fn take_parent_anchor(frames: &mut [BlockFrame]) -> Option<String> {
+    match frames.last_mut() {
+        Some(BlockFrame::Map { pending_anchor, .. } | BlockFrame::Seq { pending_anchor, .. }) => {
+            pending_anchor.take()
+        }
+        None => None,
+    }
+}
+
+fn attach_block_value(frames: &mut [BlockFrame], val_id: usize) -> DocResult<Option<usize>> {
+    match frames.last_mut() {
+        None => Ok(Some(val_id)),
+        Some(BlockFrame::Map {
+            entries,
+            pending_key,
+            ..
+        }) => {
+            let k = pending_key.take().ok_or_else(|| {
+                make_err(
+                    ErrorKind::BadDocument,
+                    Some(String::new()),
+                    "unexpected YAML mapping value",
+                )
+            })?;
+            entries.push((k, val_id));
+            Ok(None)
+        }
+        Some(BlockFrame::Seq { items, .. }) => {
+            items.push(val_id);
+            Ok(None)
+        }
+    }
+}
+
+fn finalize_block_frame(
+    frame: BlockFrame,
+    arena: &mut Arena,
+    frames: &mut [BlockFrame],
+    root: &mut Option<usize>,
+) -> DocResult<()> {
+    let closed_id = match frame {
+        BlockFrame::Map {
+            mut entries,
+            slot,
+            pending_key,
+            ..
+        } => {
+            if let Some(k) = pending_key {
+                let null_id = arena.alloc(YKind::Null, None)?;
+                entries.push((k, null_id));
+            }
+            arena.nodes[slot] = YKind::Map(entries);
+            slot
+        }
+        BlockFrame::Seq { items, slot, .. } => {
+            arena.nodes[slot] = YKind::Seq(items);
+            slot
+        }
+    };
+    if let Some(parent) = frames.last_mut() {
+        match parent {
+            BlockFrame::Map {
+                entries,
+                pending_key,
+                ..
+            } => {
+                if let Some(k) = pending_key.take() {
+                    entries.push((k, closed_id));
+                }
+            }
+            BlockFrame::Seq { items, .. } => items.push(closed_id),
+        }
+    } else {
+        *root = Some(closed_id);
+    }
+    Ok(())
+}
+
+fn close_frames_above(
+    frames: &mut Vec<BlockFrame>,
+    arena: &mut Arena,
+    indent: usize,
+    is_seq_dash: bool,
+    root: &mut Option<usize>,
+) -> DocResult<()> {
+    while let Some(top) = frames.last() {
+        let should_close = match top {
+            BlockFrame::Map {
+                indent: fi,
+                pending_key,
+                ..
+            } => {
+                if pending_key.is_some() {
+                    indent <= *fi
+                } else {
+                    indent < *fi
+                }
+            }
+            BlockFrame::Seq { indent: fi, .. } => {
+                if is_seq_dash {
+                    indent < *fi
+                } else {
+                    indent <= *fi
+                }
+            }
+        };
+        if !should_close {
+            break;
+        }
+        if let Some(frame) = frames.pop() {
+            finalize_block_frame(frame, arena, frames, root)?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_inline_node(
+    raw: &str,
+    arena: &mut Arena,
+    limits: &DocLimits,
+    depth: usize,
+) -> DocResult<usize> {
+    let trimmed = strip_inline_comment(raw).trim();
+    let (anchor, after) = parse_anchor_or_tag(trimmed)?;
+    if after.starts_with('[') || after.starts_with('{') {
+        let mut pos = 0usize;
+        let id = parse_flow(after, &mut pos, arena, limits, depth, anchor)?;
+        if !after[pos..].trim().is_empty() {
+            return Err(make_err(
+                ErrorKind::BadDocument,
+                Some(String::new()),
+                "trailing content after YAML flow value",
+            ));
+        }
+        Ok(id)
+    } else if after.starts_with('\'') || after.starts_with('"') {
+        let mut pos = 0usize;
+        let s = if after.starts_with('\'') {
+            parse_single_quoted(after, &mut pos)?
+        } else {
+            parse_double_quoted(after, &mut pos)?
+        };
+        if !after[pos..].trim().is_empty() {
+            return Err(make_err(
+                ErrorKind::BadDocument,
+                Some(String::new()),
+                "trailing content after quoted YAML value",
+            ));
+        }
+        arena.alloc(YKind::Text(s), anchor)
+    } else if let Some(alias) = after.strip_prefix('*') {
+        let len = anchor_name_len(alias);
+        if len == 0 || !alias[len..].trim().is_empty() {
+            return Err(make_err(
+                ErrorKind::BadDocument,
+                Some(String::new()),
+                "invalid YAML alias",
+            ));
+        }
+        arena.alloc(YKind::Alias(alias[..len].to_string()), anchor)
+    } else {
+        arena.alloc(resolve_plain_scalar(after)?, anchor)
+    }
+}
+
+struct BlockParser<'a> {
+    lines: &'a [Line<'a>],
+    idx: usize,
+    arena: Arena,
+    frames: Vec<BlockFrame>,
+    limits: &'a DocLimits,
+    root: Option<usize>,
+}
+
+impl BlockParser<'_> {
+    fn parse_seq_dash(&mut self, clean: &str, indent: usize) -> DocResult<()> {
+        let need_seq = !matches!(self.frames.last(), Some(BlockFrame::Seq { indent: fi, .. }) if *fi == indent);
+        if need_seq {
+            if self.frames.len() >= self.limits.max_doc_depth {
+                return Err(make_err(
+                    ErrorKind::TooDeep,
+                    Some(String::new()),
+                    "YAML nesting depth limit exceeded",
+                ));
+            }
+            let anchor = take_parent_anchor(&mut self.frames);
+            let slot = self.arena.alloc(YKind::Null, anchor)?;
+            self.frames.push(BlockFrame::Seq {
+                indent,
+                items: Vec::new(),
+                slot,
+                pending_anchor: None,
+            });
+        }
+        let after_dash = if clean == "-" { "" } else { &clean[2..] };
+        let trimmed_after = after_dash.trim_start();
+        let item_indent = indent + 2 + (after_dash.len() - trimmed_after.len());
+        self.idx += 1;
+        if trimmed_after.is_empty() {
+            return Ok(());
+        }
+        if let Some((key_raw, val_raw)) = split_block_mapping(trimmed_after)? {
+            if self.frames.len() >= self.limits.max_doc_depth {
+                return Err(make_err(
+                    ErrorKind::TooDeep,
+                    Some(String::new()),
+                    "YAML nesting depth limit exceeded",
+                ));
+            }
+            let key_id =
+                parse_inline_node(key_raw, &mut self.arena, self.limits, self.frames.len())?;
+            let map_slot = self.arena.alloc(YKind::Null, None)?;
+            let mut entries = Vec::new();
+            let mut pending_key = None;
+            let mut pending_anchor = None;
+            let (val_anchor, val_after) = parse_anchor_or_tag(val_raw)?;
+            if val_after.is_empty() {
+                pending_anchor = val_anchor;
+                pending_key = Some(key_id);
+            } else if val_after.starts_with('|') || val_after.starts_with('>') {
+                let text = parse_block_scalar(val_after, self.lines, &mut self.idx, indent)?;
+                entries.push((key_id, self.arena.alloc(YKind::Text(text), val_anchor)?));
+            } else {
+                entries.push((
+                    key_id,
+                    parse_inline_node(val_raw, &mut self.arena, self.limits, self.frames.len())?,
+                ));
+            }
+            self.frames.push(BlockFrame::Map {
+                indent: item_indent,
+                entries,
+                slot: map_slot,
+                pending_key,
+                pending_anchor,
+            });
+        } else {
+            let (val_anchor, val_after) = parse_anchor_or_tag(trimmed_after)?;
+            let val_id = if val_after.starts_with('|') || val_after.starts_with('>') {
+                let text = parse_block_scalar(val_after, self.lines, &mut self.idx, indent)?;
+                self.arena.alloc(YKind::Text(text), val_anchor)?
+            } else {
+                parse_inline_node(
+                    trimmed_after,
+                    &mut self.arena,
+                    self.limits,
+                    self.frames.len(),
+                )?
+            };
+            if let Some(r) = attach_block_value(&mut self.frames, val_id)? {
+                self.root = Some(r);
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_map_entry(&mut self, key_raw: &str, val_raw: &str, indent: usize) -> DocResult<()> {
+        let need_map = !matches!(self.frames.last(), Some(BlockFrame::Map { indent: fi, .. }) if *fi == indent);
+        if need_map {
+            if self.frames.len() >= self.limits.max_doc_depth {
+                return Err(make_err(
+                    ErrorKind::TooDeep,
+                    Some(String::new()),
+                    "YAML nesting depth limit exceeded",
+                ));
+            }
+            let anchor = take_parent_anchor(&mut self.frames);
+            let slot = self.arena.alloc(YKind::Null, anchor)?;
+            self.frames.push(BlockFrame::Map {
+                indent,
+                entries: Vec::new(),
+                slot,
+                pending_key: None,
+                pending_anchor: None,
+            });
+        }
+        let key_id = parse_inline_node(key_raw, &mut self.arena, self.limits, self.frames.len())?;
+        self.idx += 1;
+        let (mut val_anchor, val_after) = parse_anchor_or_tag(val_raw)?;
+        if val_after.is_empty() {
+            let next_is_child = self.lines.get(self.idx).is_some_and(|next_ln| {
+                let nc = strip_inline_comment(next_ln.content);
+                let next_is_seq = nc == "-" || nc.starts_with("- ");
+                next_ln.indent > indent || (next_is_seq && next_ln.indent == indent)
+            });
+            if next_is_child {
+                if let Some(BlockFrame::Map {
+                    pending_key,
+                    pending_anchor,
+                    ..
+                }) = self.frames.last_mut()
+                {
+                    *pending_key = Some(key_id);
+                    *pending_anchor = val_anchor.take();
+                }
+            } else {
+                let null_id = self.arena.alloc(YKind::Null, val_anchor)?;
+                if let Some(BlockFrame::Map { entries, .. }) = self.frames.last_mut() {
+                    entries.push((key_id, null_id));
+                }
+            }
+        } else if val_after.starts_with('|') || val_after.starts_with('>') {
+            let text = parse_block_scalar(val_after, self.lines, &mut self.idx, indent)?;
+            let val_id = self.arena.alloc(YKind::Text(text), val_anchor)?;
+            if let Some(BlockFrame::Map { entries, .. }) = self.frames.last_mut() {
+                entries.push((key_id, val_id));
+            }
+        } else {
+            let val_id =
+                parse_inline_node(val_raw, &mut self.arena, self.limits, self.frames.len())?;
+            if let Some(BlockFrame::Map { entries, .. }) = self.frames.last_mut() {
+                entries.push((key_id, val_id));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn parse_blocks(lines: &[Line<'_>], limits: &DocLimits) -> DocResult<(Arena, usize)> {
+    let mut bp = BlockParser {
+        lines,
+        idx: 0,
+        arena: Arena::new(),
+        frames: Vec::new(),
+        limits,
+        root: None,
+    };
+    while bp.idx < bp.lines.len() {
+        let indent = bp.lines[bp.idx].indent;
+        let clean = strip_inline_comment(bp.lines[bp.idx].content);
+        let is_seq_dash = clean == "-" || clean.starts_with("- ");
+        close_frames_above(
+            &mut bp.frames,
+            &mut bp.arena,
+            indent,
+            is_seq_dash,
+            &mut bp.root,
+        )?;
+        if is_seq_dash {
+            bp.parse_seq_dash(clean, indent)?;
+        } else if let Some((key_raw, val_raw)) = split_block_mapping(clean)? {
+            bp.parse_map_entry(key_raw, val_raw, indent)?;
+        } else {
+            let (val_anchor, val_after) = parse_anchor_or_tag(clean)?;
+            bp.idx += 1;
+            let val_id = if val_after.starts_with('|') || val_after.starts_with('>') {
+                let text = parse_block_scalar(val_after, bp.lines, &mut bp.idx, indent)?;
+                bp.arena.alloc(YKind::Text(text), val_anchor)?
+            } else {
+                parse_inline_node(clean, &mut bp.arena, bp.limits, bp.frames.len())?
+            };
+            if let Some(r) = attach_block_value(&mut bp.frames, val_id)? {
+                bp.root = Some(r);
+            }
+        }
+    }
+    while let Some(frame) = bp.frames.pop() {
+        finalize_block_frame(frame, &mut bp.arena, &mut bp.frames, &mut bp.root)?;
+    }
+    let root_id = bp.root.ok_or_else(|| {
+        make_err(
+            ErrorKind::BadDocument,
+            Some(String::new()),
+            "YAML document is empty",
+        )
+    })?;
+    Ok((bp.arena, root_id))
+}
+
+fn resolve_key_text(
+    arena: &Arena,
+    key_id: usize,
+    ptr: &str,
+    limits: &DocLimits,
+    used_bytes: &mut usize,
+) -> DocResult<String> {
+    let mut cur = key_id;
+    let mut hops = 0usize;
+    let mut visited = BTreeSet::new();
+    while let YKind::Alias(name) = &arena.nodes[cur] {
+        if !visited.insert(cur) || hops > limits.max_doc_depth {
+            return Err(make_err(
+                ErrorKind::BadDocument,
+                Some(ptr.to_string()),
+                "cyclic YAML alias in map key",
+            ));
+        }
+        cur = *arena.anchors.get(name).ok_or_else(|| {
+            make_err(
+                ErrorKind::BadDocument,
+                Some(ptr.to_string()),
+                "undefined YAML alias",
+            )
+        })?;
+        hops += 1;
+    }
+    match &arena.nodes[cur] {
+        YKind::Text(s) => {
+            charge_bytes(used_bytes, s.len().saturating_add(2), limits, ptr)?;
+            Ok(s.clone())
+        }
+        _ => Err(make_err(
+            ErrorKind::BadDocument,
+            Some(ptr.to_string()),
+            "YAML map key must be a string",
+        )),
+    }
+}
+
+fn charge_bytes(used: &mut usize, cost: usize, limits: &DocLimits, ptr: &str) -> DocResult<()> {
+    let next = used.saturating_add(cost);
+    if next > limits.max_yaml_expanded_bytes {
+        return Err(make_err(
+            ErrorKind::SourceTooLong,
+            Some(ptr.to_string()),
+            "YAML expanded size exceeds limit",
+        ));
+    }
+    *used = next;
+    Ok(())
+}
+
+enum ExpWork {
+    Enter { id: usize, ptr: String },
+    ExitVisiting(usize),
+    FinishSeq { count: usize },
+    FinishMap { keys: Vec<String> },
+}
+
+fn resolve_alias_target(
+    arena: &Arena,
+    id: usize,
+    visiting: &BTreeSet<usize>,
+    ptr: &str,
+) -> DocResult<usize> {
+    let mut cur = id;
+    let mut alias_hops = BTreeSet::new();
+    while let YKind::Alias(name) = &arena.nodes[cur] {
+        if !alias_hops.insert(cur) {
+            return Err(make_err(
+                ErrorKind::BadDocument,
+                Some(ptr.to_string()),
+                "cyclic YAML alias",
+            ));
+        }
+        let target = *arena.anchors.get(name).ok_or_else(|| {
+            make_err(
+                ErrorKind::BadDocument,
+                Some(ptr.to_string()),
+                "undefined YAML alias",
+            )
+        })?;
+        if visiting.contains(&target) {
+            return Err(make_err(
+                ErrorKind::BadDocument,
+                Some(ptr.to_string()),
+                "cyclic YAML alias",
+            ));
+        }
+        cur = target;
+    }
+    if visiting.contains(&cur) {
+        return Err(make_err(
+            ErrorKind::BadDocument,
+            Some(ptr.to_string()),
+            "cyclic YAML alias",
+        ));
+    }
+    Ok(cur)
+}
+
+struct Expander<'a> {
+    arena: &'a Arena,
+    limits: &'a DocLimits,
+    used_bytes: usize,
+    visiting: BTreeSet<usize>,
+    depth: usize,
+    work: Vec<ExpWork>,
+    out: Vec<DocValue>,
+}
+
+impl Expander<'_> {
+    fn enter_map(&mut self, cur: usize, entries: &[(usize, usize)], ptr: String) -> DocResult<()> {
+        if self.depth >= self.limits.max_doc_depth {
+            return Err(make_err(
+                ErrorKind::TooDeep,
+                Some(ptr),
+                "YAML nesting depth limit exceeded",
+            ));
+        }
+        charge_bytes(
+            &mut self.used_bytes,
+            entries.len().saturating_mul(2).saturating_add(2),
+            self.limits,
+            &ptr,
+        )?;
+        let mut keys = Vec::with_capacity(entries.len());
+        let mut seen = BTreeSet::new();
+        for &(k_id, _) in entries {
+            let k = resolve_key_text(self.arena, k_id, &ptr, self.limits, &mut self.used_bytes)?;
+            if !seen.insert(k.clone()) {
+                return Err(make_err(
+                    ErrorKind::BadDocument,
+                    Some(join_pointer(&ptr, &k)),
+                    "duplicate key in YAML mapping",
+                ));
+            }
+            keys.push(k);
+        }
+        self.visiting.insert(cur);
+        self.depth += 1;
+        self.work.push(ExpWork::ExitVisiting(cur));
+        self.work.push(ExpWork::FinishMap { keys: keys.clone() });
+        for (k, &(_, v_id)) in keys.into_iter().zip(entries.iter()).rev() {
+            self.work.push(ExpWork::Enter {
+                id: v_id,
+                ptr: join_pointer(&ptr, &k),
+            });
+        }
+        Ok(())
+    }
+
+    fn enter(&mut self, id: usize, ptr: String) -> DocResult<()> {
+        let cur = resolve_alias_target(self.arena, id, &self.visiting, &ptr)?;
+        match &self.arena.nodes[cur] {
+            YKind::Null => {
+                charge_bytes(&mut self.used_bytes, 4, self.limits, &ptr)?;
+                self.out.push(DocValue::Null);
+            }
+            YKind::Bool(b) => {
+                charge_bytes(
+                    &mut self.used_bytes,
+                    if *b { 4 } else { 5 },
+                    self.limits,
+                    &ptr,
+                )?;
+                self.out.push(DocValue::Bool(*b));
+            }
+            YKind::Int(n) => {
+                charge_bytes(&mut self.used_bytes, 8, self.limits, &ptr)?;
+                self.out.push(DocValue::Int(*n));
+            }
+            YKind::Float(f) => {
+                charge_bytes(&mut self.used_bytes, 8, self.limits, &ptr)?;
+                self.out.push(DocValue::Float(*f));
+            }
+            YKind::Text(s) => {
+                charge_bytes(
+                    &mut self.used_bytes,
+                    s.len().saturating_add(2),
+                    self.limits,
+                    &ptr,
+                )?;
+                self.out.push(DocValue::Text(s.clone()));
+            }
+            YKind::Seq(children) => {
+                if self.depth >= self.limits.max_doc_depth {
+                    return Err(make_err(
+                        ErrorKind::TooDeep,
+                        Some(ptr),
+                        "YAML nesting depth limit exceeded",
+                    ));
+                }
+                charge_bytes(
+                    &mut self.used_bytes,
+                    children.len().saturating_add(2),
+                    self.limits,
+                    &ptr,
+                )?;
+                self.visiting.insert(cur);
+                self.depth += 1;
+                self.work.push(ExpWork::ExitVisiting(cur));
+                self.work.push(ExpWork::FinishSeq {
+                    count: children.len(),
+                });
+                for (i, &child_id) in children.iter().enumerate().rev() {
+                    self.work.push(ExpWork::Enter {
+                        id: child_id,
+                        ptr: join_index_pointer(&ptr, i),
+                    });
+                }
+            }
+            YKind::Map(entries) => self.enter_map(cur, entries, ptr)?,
+            YKind::Alias(_) => {
+                return Err(make_err(
+                    ErrorKind::BadDocument,
+                    Some(ptr),
+                    "unresolved YAML alias",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn expand_yaml(arena: &Arena, root_id: usize, limits: &DocLimits) -> DocResult<DocValue> {
+    let mut exp = Expander {
+        arena,
+        limits,
+        used_bytes: 0,
+        visiting: BTreeSet::new(),
+        depth: 0,
+        work: vec![ExpWork::Enter {
+            id: root_id,
+            ptr: String::new(),
+        }],
+        out: Vec::new(),
+    };
+    while let Some(item) = exp.work.pop() {
+        match item {
+            ExpWork::ExitVisiting(id) => {
+                exp.visiting.remove(&id);
+                exp.depth = exp.depth.saturating_sub(1);
+            }
+            ExpWork::FinishSeq { count } => {
+                let start = exp.out.len().saturating_sub(count);
+                let items = exp.out.split_off(start);
+                exp.out.push(DocValue::List(items));
+            }
+            ExpWork::FinishMap { keys } => {
+                let start = exp.out.len().saturating_sub(keys.len());
+                let vals = exp.out.split_off(start);
+                exp.out
+                    .push(DocValue::Object(keys.into_iter().zip(vals).collect()));
+            }
+            ExpWork::Enter { id, ptr } => exp.enter(id, ptr)?,
+        }
+    }
+    exp.out.pop().ok_or_else(|| {
+        make_err(
+            ErrorKind::BadDocument,
+            Some(String::new()),
+            "YAML document is empty",
+        )
+    })
+}
+
+pub(crate) fn parse_yaml(input: &str, limits: &DocLimits) -> DocResult<DocValue> {
+    if input.len() > limits.max_bytes {
+        return Err(make_err(
+            ErrorKind::SourceTooLong,
+            Some(String::new()),
+            "YAML document exceeds maximum byte limit",
+        ));
+    }
+    let lines = preprocess_lines(input)?;
+    if lines.is_empty() {
+        return Err(make_err(
+            ErrorKind::BadDocument,
+            Some(String::new()),
+            "YAML document is empty",
+        ));
+    }
+    let (arena, root_id) = parse_blocks(&lines, limits)?;
+    expand_yaml(&arena, root_id, limits)
+}
+
+fn needs_yaml_quoting(s: &str) -> bool {
+    if s.is_empty()
+        || s.starts_with([' ', '\t'])
+        || s.ends_with([' ', '\t'])
+        || matches!(s, "---" | "..." | "~")
+    {
+        return true;
+    }
+    let lower = s.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "null"
+            | "true"
+            | "false"
+            | "yes"
+            | "no"
+            | "on"
+            | "off"
+            | "y"
+            | "n"
+            | ".inf"
+            | "+.inf"
+            | "-.inf"
+            | ".nan"
+    ) {
+        return true;
+    }
+    let unsigned = s.strip_prefix(['+', '-']).unwrap_or(s);
+    if (!unsigned.is_empty() && unsigned.bytes().all(|b| b.is_ascii_digit()))
+        || s.starts_with("0x")
+        || s.starts_with("0o")
+        || looks_like_yaml_float(unsigned)
+        || s.starts_with(['$', '-', '?'])
+    {
+        return true;
+    }
+    s.bytes()
+        .any(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/')))
+}
+
+fn write_yaml_str(out: &mut String, s: &str) {
+    if needs_yaml_quoting(s) {
+        write_json_str(out, s);
+    } else {
+        out.push_str(s);
+    }
+}
+
+fn push_indent(out: &mut String, indent: usize) {
+    for _ in 0..indent {
+        out.push(' ');
+    }
+}
+
+enum YamlWrite<'a> {
+    Inline {
+        val: &'a DocValue,
+        indent: usize,
+    },
+    BlockValue {
+        val: &'a DocValue,
+        indent: usize,
+    },
+    MapEntry {
+        key: &'a str,
+        val: &'a DocValue,
+        indent: usize,
+        first_inline: bool,
+    },
+    SeqItem {
+        val: &'a DocValue,
+        indent: usize,
+    },
+}
+
+pub(crate) fn format_yaml(root: &DocValue) -> DocResult<String> {
+    let mut out = String::new();
+    let mut stack = vec![YamlWrite::Inline {
+        val: root,
+        indent: 0,
+    }];
+    while let Some(task) = stack.pop() {
+        match task {
+            YamlWrite::Inline { val, indent } => match val {
+                DocValue::List(items) if items.is_empty() => out.push_str("[]\n"),
+                DocValue::Object(fields) if fields.is_empty() => out.push_str("{}\n"),
+                DocValue::List(items) => {
+                    for child in items.iter().rev() {
+                        stack.push(YamlWrite::SeqItem { val: child, indent });
+                    }
+                }
+                DocValue::Object(fields) => {
+                    for (k, v) in fields.iter().rev() {
+                        stack.push(YamlWrite::MapEntry {
+                            key: k,
+                            val: v,
+                            indent,
+                            first_inline: false,
+                        });
+                    }
+                }
+                scalar => {
+                    write_yaml_scalar(&mut out, scalar)?;
+                    out.push('\n');
+                }
+            },
+            YamlWrite::BlockValue { val, indent } => match val {
+                DocValue::List(items) if items.is_empty() => out.push_str(" []\n"),
+                DocValue::Object(fields) if fields.is_empty() => out.push_str(" {}\n"),
+                DocValue::List(items) => {
+                    out.push('\n');
+                    for child in items.iter().rev() {
+                        stack.push(YamlWrite::SeqItem {
+                            val: child,
+                            indent: indent + 2,
+                        });
+                    }
+                }
+                DocValue::Object(fields) => {
+                    out.push('\n');
+                    for (k, v) in fields.iter().rev() {
+                        stack.push(YamlWrite::MapEntry {
+                            key: k,
+                            val: v,
+                            indent: indent + 2,
+                            first_inline: false,
+                        });
+                    }
+                }
+                scalar => {
+                    out.push(' ');
+                    write_yaml_scalar(&mut out, scalar)?;
+                    out.push('\n');
+                }
+            },
+            YamlWrite::MapEntry {
+                key,
+                val,
+                indent,
+                first_inline,
+            } => {
+                if !first_inline {
+                    push_indent(&mut out, indent);
+                }
+                write_yaml_str(&mut out, key);
+                out.push(':');
+                stack.push(YamlWrite::BlockValue { val, indent });
+            }
+            YamlWrite::SeqItem { val, indent } => {
+                push_indent(&mut out, indent);
+                out.push('-');
+                match val {
+                    DocValue::Object(fields) if !fields.is_empty() => {
+                        out.push(' ');
+                        for (i, (k, v)) in fields.iter().enumerate().rev() {
+                            stack.push(YamlWrite::MapEntry {
+                                key: k,
+                                val: v,
+                                indent: indent + 2,
+                                first_inline: i == 0,
+                            });
+                        }
+                    }
+                    other => stack.push(YamlWrite::BlockValue { val: other, indent }),
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn write_yaml_scalar(out: &mut String, val: &DocValue) -> DocResult<()> {
+    match val {
+        DocValue::Null => out.push_str("null"),
+        DocValue::Bool(true) => out.push_str("true"),
+        DocValue::Bool(false) => out.push_str("false"),
+        DocValue::Int(n) => {
+            let _ = write!(out, "{n}");
+        }
+        DocValue::Float(f) => format_float(out, *f)?,
+        DocValue::Text(s) => write_yaml_str(out, s),
+        DocValue::List(_) | DocValue::Object(_) => {}
+    }
+    Ok(())
 }
