@@ -579,14 +579,16 @@ fn yaml_deep_nesting_does_not_overflow_one_mib_stack() {
             let errs = read_yaml(&flow_map, &DocLimits::CRATE, UnknownKeyPolicy::Warn).unwrap_err();
             assert!(errs.iter().any(|e| e.kind == ErrorKind::TooDeep));
 
+            let block_depth = 1200usize;
             let mut block = String::from("mode: pipe\nfrom: asset\nparameters:\n");
-            for i in 0..depth {
+            for i in 0..block_depth {
                 for _ in 0..=i {
                     block.push(' ');
                 }
                 block.push_str("k:\n");
             }
             block.push_str("pipe: []\n");
+            assert!(block.len() < DocLimits::CRATE.max_bytes);
             let errs = read_yaml(&block, &DocLimits::CRATE, UnknownKeyPolicy::Warn).unwrap_err();
             assert!(errs.iter().any(|e| e.kind == ErrorKind::TooDeep));
         })
