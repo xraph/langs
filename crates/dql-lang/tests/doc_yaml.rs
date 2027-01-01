@@ -9,7 +9,7 @@ use dql_lang::{
 };
 
 fn cases_dir() -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../lotaki/docs/spec/cases/dql")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/cases/dql")
 }
 
 fn filter_yaml(value_yaml: &str) -> String {

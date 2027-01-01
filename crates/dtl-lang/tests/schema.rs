@@ -237,7 +237,7 @@ impl<'a> JsonParser<'a> {
 }
 
 fn schema_json_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../lotaki/docs/spec/cases/dtl/schema.json")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/cases/dtl/schema.json")
 }
 
 fn parse_schema_type(raw: &str) -> DtlType {

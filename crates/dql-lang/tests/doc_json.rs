@@ -259,7 +259,7 @@ fn parse_jval(input: &str) -> JVal<'_> {
 }
 
 fn cases_dir() -> std::path::PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../lotaki/docs/spec/cases/dql")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/cases/dql")
 }
 
 fn expect_err_kind(input: &str, kind: ErrorKind) -> Vec<DqlError> {

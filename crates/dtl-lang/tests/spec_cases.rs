@@ -323,7 +323,7 @@ fn parse_json(src: &str) -> Json {
 }
 
 fn cases_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../lotaki/docs/spec/cases/dtl")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/cases/dtl")
 }
 
 fn list_case_files(dir: &Path) -> Vec<PathBuf> {
