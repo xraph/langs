@@ -3070,3 +3070,330 @@ fn redact_query_snippet_r2_m2_keywords_extended_words_lists_between_given_and_du
         );
     }
 }
+
+#[test]
+fn mutant_kill_json_numbers_scalars_and_formatting() {
+    assert_eq!(
+        parse_json("1e+2", MAX_JSON_DEPTH),
+        Ok(JsonValue::Float(100.0))
+    );
+    assert_eq!(
+        parse_json("1e-2", MAX_JSON_DEPTH),
+        Ok(JsonValue::Float(0.01))
+    );
+
+    for bad in [
+        "tx", "fx", "nx", "tru", "fals", "nul", "txxx", "fxxxx", "nxxx",
+    ] {
+        assert!(
+            parse_json(bad, MAX_JSON_DEPTH).is_err(),
+            "expected JSON scalar rejection for {bad:?}"
+        );
+    }
+
+    assert_eq!(format_json(&JsonValue::String(" ".into())), r#"" ""#);
+    assert_eq!(format_json(&JsonValue::Float(-1.5)), "-1.5");
+    assert_eq!(format_json(&JsonValue::Float(0.0)), "0.0");
+}
+
+#[test]
+fn mutant_kill_rfc3339_leap_years_calendar_and_fractions() {
+    let opts = DiffOptions::new();
+    let dt = |s: &str| {
+        obj(vec![(
+            "t",
+            j_obj(vec![("$datetime", JsonValue::String(s.into()))]),
+        )])
+    };
+
+    for invalid in [
+        "1900-02-29T00:00:00Z",
+        "2025-02-29T00:00:00Z",
+        "2026-01-01T00:60:00Z",
+        "2026-01-01T00:00:60Z",
+        "2026-01-01T00:00:00+23:60",
+    ] {
+        let row = dt(invalid);
+        assert!(
+            !compare_rows(
+                std::slice::from_ref(&row),
+                std::slice::from_ref(&row),
+                false,
+                &opts
+            )
+            .matched,
+            "expected invalid timestamp rejected: {invalid}"
+        );
+    }
+
+    let equal_pairs = [
+        ("2000-02-29T23:00:00Z", "2000-03-01T01:00:00+02:00"),
+        ("2024-02-29T23:00:00Z", "2024-03-01T01:00:00+02:00"),
+        ("1900-02-28T23:00:00Z", "1900-03-01T01:00:00+02:00"),
+        ("1999-12-31T23:00:00Z", "2000-01-01T01:00:00+02:00"),
+        ("2026-06-15T00:00:00Z", "2026-06-14T23:00:00-01:00"),
+        ("2026-01-31T23:00:00Z", "2026-02-01T01:00:00+02:00"),
+        ("2400-01-01T00:00:00Z", "2400-01-01T01:00:00+01:00"),
+        ("2026-01-01T23:59:59Z", "2026-01-02T00:59:59+01:00"),
+        ("2026-01-01T00:00:00Z", "2025-12-31T00:01:00-23:59"),
+        ("2026-01-01T00:00:00.5Z", "2026-01-01T00:00:00.500000000Z"),
+        (
+            "2026-01-01T00:00:00.123456789Z",
+            "2026-01-01T00:00:00.123456789+00:00",
+        ),
+        ("2026-01-01T00:00:00.05Z", "2026-01-01T00:00:00.050Z"),
+        ("2026-01-01T01:02:03Z", "2026-01-01T02:02:03+01:00"),
+        ("2026-01-01T01:02:03Z", "2026-01-01T01:03:03+00:01"),
+    ];
+    for (left, right) in equal_pairs {
+        assert!(
+            compare_rows(&[dt(left)], &[dt(right)], false, &opts).matched,
+            "expected equal instants: {left} == {right}"
+        );
+    }
+
+    let unequal_pairs = [
+        ("2026-03-01T00:00:00Z", "2026-03-02T00:00:00Z"),
+        ("2400-01-01T00:00:00Z", "2000-01-01T00:00:00Z"),
+        ("2024-03-01T00:00:00Z", "2024-02-29T00:00:00Z"),
+        ("2001-01-01T00:00:00Z", "2000-01-01T00:00:00Z"),
+        (
+            "2026-01-01T00:00:00.123456789Z",
+            "2026-01-01T00:00:00.123456780Z",
+        ),
+        ("2026-01-01T00:00:00.05Z", "2026-01-01T00:00:00.5Z"),
+        ("2026-01-01T00:00:00.5Z", "2026-01-01T00:00:00.0Z"),
+        ("2026-01-01T01:02:03Z", "2026-01-01T01:02:04Z"),
+        ("2026-01-01T01:02:03Z", "2026-01-01T01:03:03Z"),
+        ("2026-01-01T01:02:03Z", "2026-01-01T02:02:03Z"),
+    ];
+    for (left, right) in unequal_pairs {
+        assert!(
+            !compare_rows(&[dt(left)], &[dt(right)], false, &opts).matched,
+            "expected distinct instants: {left} != {right}"
+        );
+    }
+}
+
+#[test]
+fn mutant_kill_objects_equal_tagged_int_and_array_lengths() {
+    let opts = DiffOptions::new();
+    let i_hi = j_obj(vec![("$int", JsonValue::String("9007199254740993".into()))]);
+    let i_lo = j_obj(vec![("$int", JsonValue::String("9007199254740992".into()))]);
+    assert!(
+        !compare_rows(
+            &[obj(vec![("n", i_hi)])],
+            &[obj(vec![("n", i_lo)])],
+            false,
+            &opts
+        )
+        .matched
+    );
+
+    let arr1 = obj(vec![("a", JsonValue::Array(vec![JsonValue::Int(1)]))]);
+    let arr2 = obj(vec![(
+        "a",
+        JsonValue::Array(vec![JsonValue::Int(1), JsonValue::Int(2)]),
+    )]);
+    assert!(
+        !compare_rows(
+            std::slice::from_ref(&arr1),
+            std::slice::from_ref(&arr2),
+            false,
+            &opts
+        )
+        .matched
+    );
+    assert!(!compare_rows(&[arr2], &[arr1], false, &opts).matched);
+}
+
+#[test]
+fn mutant_kill_q2_schema_tracking_cap_and_sheet_index_zero() {
+    let ok = matched_diff();
+    let bad = mismatched_diff();
+    let rows_a = vec![obj(vec![("id", JsonValue::Int(1))])];
+    let rows_b = vec![obj(vec![("id", JsonValue::Int(2))])];
+    let go_same = go_with_runs(Some(run_ok(rows_a.clone())), Some(run_ok(rows_a.clone())));
+    let go_split = go_with_runs(Some(run_ok(rows_a.clone())), Some(run_ok(rows_b.clone())));
+
+    for text in [
+        "source asset | select id | rename id -> price | where other == 1",
+        "source asset | select id | compute price = `id * 2` | where other == 1",
+        "source asset | select id | window row_number() over (orderBy id) as rn | where other == 1",
+    ] {
+        let plan = parse_plan(text);
+        assert_eq!(
+            classify_diff(
+                Some(&plan),
+                true,
+                Some(true),
+                &go_split,
+                &rust_with_plan(plan.clone(), Some(rust_run_ok(rows_a.clone()))),
+                Some(&ok),
+                Some(&bad)
+            ),
+            DiffKind::KnownQ2,
+            "expected KnownQ2 for: {text}"
+        );
+    }
+
+    let no_limit = parse_plan("source asset | where price > 0");
+    let rows_100 = id_rows(100);
+    let go_100 = go_with_runs(
+        Some(run_ok(rows_100.clone())),
+        Some(run_ok(rows_100.clone())),
+    );
+    assert_eq!(
+        classify_diff(
+            Some(&no_limit),
+            true,
+            Some(true),
+            &go_100,
+            &rust_with_plan(no_limit.clone(), Some(rust_run_ok(rows_100))),
+            Some(&ok),
+            Some(&bad)
+        ),
+        DiffKind::Unexpected
+    );
+
+    let mut sheet_at_zero = parse_plan("source asset");
+    sheet_at_zero.pipe.push(Stage {
+        id: None,
+        from: None,
+        step: Step::Sheet {
+            formulas: vec![SheetFormula {
+                target: "total".into(),
+                reduce: true,
+                expr: Expr {
+                    source: "sum(price)".into(),
+                    at: None,
+                },
+            }],
+            on_error: SheetErrorMode::Null,
+            column_budget_bytes: None,
+        },
+        at: None,
+    });
+    assert_eq!(
+        classify_diff(
+            Some(&sheet_at_zero),
+            true,
+            Some(true),
+            &go_same,
+            &rust_with_plan(sheet_at_zero.clone(), Some(rust_run_ok(rows_b))),
+            Some(&bad),
+            Some(&bad)
+        ),
+        DiffKind::Unexpected
+    );
+}
+
+#[test]
+fn mutant_kill_redaction_numeric_tokens_join_on_and_parens() {
+    let cases = [
+        ("0ms", "0ms"),
+        ("0x1F", "<redacted>"),
+        ("-0x1F", "<redacted>"),
+        (
+            "source asset | where x == -0x1F and y == 1",
+            "source asset | where x == <redacted> and y == <redacted>",
+        ),
+        ("1x", "<redacted>"),
+        ("2026-01-01", "<redacted>"),
+        ("2026-01-01-02", "<redacted>"),
+        ("2026-01-01-extra", "<redacted>extra"),
+        ("2026-01-01T12:00:00+02:00", "<redacted>"),
+        (
+            "source asset | where d == 2026-01-01 and y == 1",
+            "source asset | where d == <redacted> and y == <redacted>",
+        ),
+        ("2026a01-01", "<redacted>-<redacted>"),
+        ("2026-aa-01", "<redacted>-aa-<redacted>"),
+        ("2026-01a01", "<redacted>-<redacted>"),
+        ("2026-01-aa", "<redacted>-<redacted>-aa"),
+        ("12.a", "<redacted>.a"),
+        ("12.", "<redacted>."),
+        ("1.2_3ms", "<redacted>"),
+        ("1.2ms", "1.2ms"),
+        ("1e2_3ms", "<redacted>"),
+        ("1e2ms", "1e2ms"),
+        (
+            "source asset | where on == SECRET",
+            "source asset | where on == <redacted>",
+        ),
+        (
+            "source asset | join inner other where name == SECRET",
+            "source asset | join inner other where name == <redacted>",
+        ),
+        (
+            "source asset | join inner other == SECRET",
+            "source asset | join inner other == <redacted>",
+        ),
+        (
+            r#"source asset | where `a == 1` | {"k": "SECRET"}"#,
+            r#"source asset | where `a == <redacted>` | {"k": "<redacted>"}"#,
+        ),
+        (
+            "source asset | where (owner == SECRET_A) and b == SECRET_B",
+            "source asset | where (owner == <redacted>) and b == <redacted>",
+        ),
+        (
+            "source asset | where (owner in (A, B)) and c == SECRET_C",
+            "source asset | where (owner in (<redacted>, <redacted>)) and c == <redacted>",
+        ),
+        (
+            "source asset | where (x between A and B) and y == SECRET_Y",
+            "source asset | where (x between <redacted> and <redacted>) and y == <redacted>",
+        ),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(
+            redact_query_snippet(input),
+            expected,
+            "unexpected redaction for {input:?}"
+        );
+    }
+}
+
+#[test]
+fn mutant_kill_compare_query_sets_meaning_match() {
+    let opts = DiffOptions::new();
+    let plan = parse_plan("source asset | limit 5");
+    let matching_doc = parse_obj(r#"{"mode":"pipe","from":"asset","pipe":[{"op":"limit","n":5}]}"#);
+    let differing_doc =
+        parse_obj(r#"{"mode":"pipe","from":"asset","pipe":[{"op":"limit","n":10}]}"#);
+
+    let q_match = compare_query(
+        &sample_query_input("meaning_match", "source asset | limit 5"),
+        &GoResponse {
+            parse_ok: true,
+            doc: Some(matching_doc),
+            standard_text: None,
+            parse_error: None,
+            warnings: Vec::new(),
+            in_memory: None,
+            through_sql: None,
+        },
+        &rust_with_plan(plan.clone(), None),
+        &opts,
+    );
+    assert_eq!(q_match.meaning_match, Some(true));
+    assert_eq!(q_match.classification, DiffKind::Match);
+
+    let q_mismatch = compare_query(
+        &sample_query_input("meaning_mismatch", "source asset | limit 5"),
+        &GoResponse {
+            parse_ok: true,
+            doc: Some(differing_doc),
+            standard_text: None,
+            parse_error: None,
+            warnings: Vec::new(),
+            in_memory: None,
+            through_sql: None,
+        },
+        &rust_with_plan(plan, None),
+        &opts,
+    );
+    assert_eq!(q_mismatch.meaning_match, Some(false));
+    assert_eq!(q_mismatch.classification, DiffKind::Unexpected);
+}
