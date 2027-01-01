@@ -2310,3 +2310,78 @@ fn doc_read_call_near_walk_and_write_err_paths() {
         ),
     ]);
 }
+
+#[test]
+fn classic_join_alias_does_not_clobber_expr_or_flattened_base_column() {
+    let expr_case = read_j(
+        r#"{
+            "from": "orders",
+            "join": [{"dataset": "sources", "alias": "s", "type": "left", "on": {"left": "source_id", "right": "id"}}],
+            "select": ["s.label", {"expr": "upper(label)", "as": "base_upper"}]
+        }"#,
+    )
+    .expect("classic select with expr referencing base label should parse");
+    assert!(
+        !expr_case
+            .plan
+            .pipe
+            .iter()
+            .any(|s| matches!(&s.step, Step::Rename { .. })),
+        "must not emit Step::Rename when expr references bare label: {:?}",
+        expr_case.plan.pipe
+    );
+    assert!(
+        matches!(
+            &expr_case.plan.pipe[2].step,
+            Step::Project {
+                spec: ProjectSpec::Select(items),
+            } if items.len() == 2
+                && matches!(&items[0], SelectItem::Field { field, alias: Some(a) } if field == "s_label" && a == "label")
+                && matches!(&items[1], SelectItem::Expr { expr, alias } if expr.source == "upper(label)" && alias == "base_upper")
+        ),
+        "unexpected pipe for expr case: {:?}",
+        expr_case.plan.pipe
+    );
+
+    let flat_case = read_j(
+        r#"{
+            "from": "orders",
+            "join": [{"dataset": "sources", "alias": "s", "type": "left", "on": {"left": "source_id", "right": "id"}}],
+            "select": ["s.label", "s_label"]
+        }"#,
+    )
+    .expect("classic select with aliased and flattened column should parse");
+    assert!(
+        !flat_case
+            .plan
+            .pipe
+            .iter()
+            .any(|s| matches!(&s.step, Step::Rename { .. })),
+        "must not emit Step::Rename when flattened s_label is also selected: {:?}",
+        flat_case.plan.pipe
+    );
+    assert!(
+        matches!(
+            &flat_case.plan.pipe[2].step,
+            Step::Project {
+                spec: ProjectSpec::Select(items),
+            } if items.len() == 2
+                && matches!(&items[0], SelectItem::Field { field, alias: Some(a) } if field == "s_label" && a == "label")
+                && matches!(&items[1], SelectItem::Field { field, alias: None } if field == "s_label")
+        ),
+        "unexpected pipe for flattened case: {:?}",
+        flat_case.plan.pipe
+    );
+}
+
+#[test]
+fn yaml_mapping_under_scalar_sequence_item_rejected() {
+    let input = "mode: pipe\nfrom: asset\nparameters:\n  items:\n    - 1\n      b: 2\npipe: []\n";
+    assert_has_err(read_y(input), ErrorKind::BadDocument);
+}
+
+#[test]
+fn yaml_space_then_tab_after_seq_dash_rejected() {
+    let input = "mode: pipe\nfrom: asset\npipe:\n  - \top: tap\n";
+    assert_has_err(read_y(input), ErrorKind::BadDocument);
+}
