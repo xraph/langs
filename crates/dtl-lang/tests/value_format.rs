@@ -1591,3 +1591,85 @@ fn deep_nesting_and_shared_dags_on_1mib_stack() {
         drop(shared_obj);
     });
 }
+
+#[test]
+fn value_coverage_negative_decimal_budget_and_sort_nan() {
+    assert_eq!(dtl_cmp(&dval(-2, 0), &dval(-1, 0)), Some(Ordering::Less));
+    assert_eq!(dtl_cmp(&dval(-1, 0), &dval(-2, 0)), Some(Ordering::Greater));
+    assert_eq!(dtl_cmp(&dval(-2, 0), &dval(-20, 1)), Some(Ordering::Equal));
+
+    for (a, b, expected) in [
+        (
+            arr(vec![u("a"), Value::Int(1)]),
+            arr(vec![Value::Int(1)]),
+            EqAccess::Unknown(vec![ur("a")]),
+        ),
+        (
+            arr(vec![Value::Int(1)]),
+            arr(vec![u("b"), Value::Int(1)]),
+            EqAccess::Unknown(vec![ur("b")]),
+        ),
+    ] {
+        let mut total = 0_u32;
+        let full = dtl_eq_access_with_budget(&a, &b, &mut |_| {
+            total += 1;
+            Ok(())
+        });
+        assert_eq!(full, Ok(expected));
+        assert!(total >= 2);
+        for fail_at in 1..=total {
+            let mut seen = 0_u32;
+            let res = dtl_eq_access_with_budget(&a, &b, &mut |_| {
+                seen += 1;
+                if seen == fail_at {
+                    Err(limit_steps_err())
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(res, Err(limit_steps_err()));
+        }
+    }
+
+    let cmp_a = arr(vec![Value::Int(1)]);
+    let cmp_b = arr(vec![Value::Int(2)]);
+    let mut cmp_total = 0_u32;
+    let cmp_full = dtl_cmp_access_with_budget(&cmp_a, &cmp_b, &mut |_| {
+        cmp_total += 1;
+        Ok(())
+    });
+    assert_eq!(cmp_full, Ok(Ok(None)));
+    assert!(cmp_total >= 2);
+    for fail_at in 1..=cmp_total {
+        let mut seen = 0_u32;
+        let res = dtl_cmp_access_with_budget(&cmp_a, &cmp_b, &mut |_| {
+            seen += 1;
+            if seen == fail_at {
+                Err(limit_steps_err())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(res, Err(limit_steps_err()));
+    }
+
+    assert_eq!(
+        dtl_cmp_access_with_budget(&Value::Int(1), &Value::Int(2), &mut |_| {
+            Err(limit_steps_err())
+        }),
+        Err(limit_steps_err())
+    );
+
+    assert_eq!(
+        dtl_sort_cmp(&Value::Float(f64::NAN), &Value::Float(f64::NAN)),
+        Ordering::Equal
+    );
+    assert_eq!(
+        dtl_sort_cmp(&Value::Int(0), &Value::Float(f64::NAN)),
+        Ordering::Greater
+    );
+    assert_eq!(
+        dtl_sort_cmp(&Value::Float(f64::NAN), &Value::Int(0)),
+        Ordering::Less
+    );
+}
