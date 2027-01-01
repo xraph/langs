@@ -3041,3 +3041,278 @@ fn server_exit_latches_exit_code() {
     assert_empty(&pre.handle_message(r#"{"jsonrpc":"2.0","method":"exit"}"#));
     assert_eq!(pre.exit_code(), Some(1));
 }
+
+// ---------------------------------------------------------------------------
+// 5. Targeted edge-case tests for framing, codec, format detection, and schema
+// ---------------------------------------------------------------------------
+
+struct TwoChunkReader {
+    data: Vec<u8>,
+    split: usize,
+    pos: usize,
+}
+
+impl Read for TwoChunkReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let end = if self.pos < self.split {
+            self.split
+        } else {
+            self.data.len()
+        };
+        let n = out.len().min(end.saturating_sub(self.pos));
+        out[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+impl BufRead for TwoChunkReader {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        let end = if self.pos < self.split {
+            self.split
+        } else {
+            self.data.len()
+        };
+        Ok(&self.data[self.pos..end])
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.pos = (self.pos + amt).min(self.data.len());
+    }
+}
+
+#[test]
+fn read_frame_rejects_stray_cr_in_header_before_value_and_utf8_checks() {
+    let stray_cr = b"X-Bad: a\rb\r\nContent-Length: 2\r\n\r\n{}";
+    let mut cursor = io::Cursor::new(stray_cr.as_slice());
+    let err = read_frame(&mut cursor, 0).expect_err("stray CR in header must fail");
+    assert_eq!(err.kind, RpcErrorKind::InvalidHeader);
+    assert!(
+        err.message.contains("CRLF"),
+        "expected CRLF rejection from header line check, got: {}",
+        err.message
+    );
+
+    let stray_cr_non_utf8 = b"X-Bad: \xff\r\r\nContent-Length: 2\r\n\r\n{}";
+    let mut cursor2 = io::Cursor::new(stray_cr_non_utf8.as_slice());
+    let err2 = read_frame(&mut cursor2, 0).expect_err("stray CR with non-UTF-8 must fail");
+    assert_eq!(err2.kind, RpcErrorKind::InvalidHeader);
+}
+
+#[test]
+fn read_frame_accepts_isize_max_header_then_enforces_max_bytes() {
+    let raw = format!("Content-Length: {}\r\n\r\n", isize::MAX);
+    let mut cursor = io::Cursor::new(raw.as_bytes());
+    let err = read_frame(&mut cursor, 1).expect_err("isize::MAX must exceed max_bytes=1");
+    assert_eq!(err.kind, RpcErrorKind::PayloadTooLarge);
+}
+
+#[test]
+fn read_frame_pipelined_frames_split_mid_body() {
+    let first = r#"{"a":1234}"#;
+    let second = r#"{"b":5678}"#;
+    assert_eq!(first.len(), 10);
+    assert_eq!(second.len(), 10);
+
+    let mut raw = frame_bytes(first);
+    let first_frame_len = raw.len();
+    raw.extend_from_slice(&frame_bytes(second));
+
+    // Split 5 bytes into the first body so chunk 2 carries both the rest of frame 1 and frame 2.
+    let split = first_frame_len - 5;
+    let mut reader = TwoChunkReader {
+        data: raw,
+        split,
+        pos: 0,
+    };
+    assert_eq!(read_frame(&mut reader, 0), Ok(Some(first.to_string())));
+    assert_eq!(read_frame(&mut reader, 0), Ok(Some(second.to_string())));
+    assert_eq!(read_frame(&mut reader, 0), Ok(None));
+}
+
+#[test]
+fn server_deep_object_stack_safety_on_one_mib_stack() {
+    let handle = std::thread::Builder::new()
+        .name("lsp-deep-obj-1mib".to_string())
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            let depth = 12_000usize;
+            let mut nested_obj = String::with_capacity(depth * 6 + 1);
+            for _ in 0..depth {
+                nested_obj.push_str(r#"{"a":"#);
+            }
+            nested_obj.push('1');
+            for _ in 0..depth {
+                nested_obj.push('}');
+            }
+            let mut s = Server::new(LanguageMode::Dql, WorkspaceContext::default());
+            let init_msg = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"initializationOptions":{nested_obj}}}}}"#
+            );
+            let out = s.handle_message(&init_msg);
+            assert_eq!(out.len(), 1);
+        })
+        .expect("spawn 1 MiB stack thread");
+    handle.join().expect("1 MiB stack thread must not overflow");
+}
+
+#[test]
+fn server_json_decodes_lowercase_hex_escapes() {
+    let mut s = init_server(LanguageMode::Dtl);
+    let msg = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///\u0061\u006a\u006f.dtl","languageId":"dtl","version":1,"text":"1 + 2"}}}"#;
+    let out = s.handle_message(msg);
+    let val = parse_single_json(&out);
+    assert_eq!(
+        val.get("params")
+            .and_then(|p| p.get("uri"))
+            .and_then(JVal::as_str),
+        Some("file:///ajo.dtl")
+    );
+}
+
+#[test]
+fn server_json_does_not_escape_ascii_space() {
+    let mut s = init_server(LanguageMode::Dtl);
+    let out = s.handle_message(&did_open_msg("file:///a b.dtl", "dtl", 1, "1 + 2"));
+    assert_eq!(out.len(), 1);
+    assert!(
+        out[0].contains(r#""uri":"file:///a b.dtl""#),
+        "expected literal space in outbound JSON, got: {}",
+        out[0]
+    );
+    assert!(
+        !out[0].contains(r"\u0020"),
+        "ASCII space must not be escaped, got: {}",
+        out[0]
+    );
+}
+
+#[test]
+fn detect_doc_format_dtl_comment_and_ident_offsets() {
+    // 5 leading spaces before "--\nfn": i *= 2 jumps from 5 to 10, past "\nfn".
+    assert_eq!(
+        detect_doc_format(
+            LanguageMode::Dtl,
+            "file:///a.dtl",
+            "dtl",
+            "     --\nfn f() -> int: 1"
+        ),
+        DocFormat::DtlFile
+    );
+    // Line comment with no trailing newline stops cleanly at EOF.
+    assert_eq!(
+        detect_doc_format(
+            LanguageMode::Dtl,
+            "file:///a.dtl",
+            "dtl",
+            "-- comment with no newline"
+        ),
+        DocFormat::DtlExpr
+    );
+    // 4 leading spaces before outer "{-": inner "{-" at index 7 jumps to 14 with i *= 2, skipping "-}".
+    assert_eq!(
+        detect_doc_format(
+            LanguageMode::Dtl,
+            "file:///a.dtl",
+            "dtl",
+            "    {- {- -} -} fn f() -> int: 1"
+        ),
+        DocFormat::DtlFile
+    );
+    // 3 leading spaces before 2-byte UTF-8 letter: i *= 2 jumps from 3 to 6, past len 5.
+    assert_eq!(
+        detect_doc_format(LanguageMode::Dtl, "file:///a.dtl", "dtl", "   \u{00e9}"),
+        DocFormat::DtlExpr
+    );
+}
+
+#[test]
+fn detect_doc_format_dql_language_id_overrides_extension() {
+    assert_eq!(
+        detect_doc_format(LanguageMode::Dql, "file:///query.json", "dql", ""),
+        DocFormat::DqlText
+    );
+    assert_eq!(
+        detect_doc_format(LanguageMode::Dql, "file:///query.yaml", "dql-text", ""),
+        DocFormat::DqlText
+    );
+}
+
+#[test]
+fn initialization_options_parses_all_primitive_dtl_column_types() {
+    let opts = r#"{
+        "dtlUseSite": "computedColumn",
+        "dtlColumns": [
+            { "name": "col_any", "type": "any" },
+            { "name": "col_null", "type": "null" },
+            { "name": "col_bool", "type": "bool" },
+            { "name": "col_float", "type": "float" },
+            { "name": "col_decimal", "type": "decimal" },
+            { "name": "col_date", "type": "date" },
+            { "name": "col_timestamp", "type": "timestamp" },
+            { "name": "col_object", "type": "object" },
+            { "name": "col_json", "type": "json" },
+            { "name": "col_function", "type": "function" }
+        ]
+    }"#;
+    let (mut s, _) = init_server_with_opts(LanguageMode::Dtl, opts);
+    for col in [
+        "col_any",
+        "col_null",
+        "col_bool",
+        "col_float",
+        "col_decimal",
+        "col_date",
+        "col_timestamp",
+        "col_object",
+        "col_json",
+        "col_function",
+    ] {
+        let uri = format!("file:///{col}.dtl");
+        let diags = s.open_document(&uri, "dtl", 1, col);
+        assert_empty(&diags);
+    }
+}
+
+#[test]
+fn initialization_options_use_sites_and_stable_host_function() {
+    let cases = [
+        ("bound", "now()", "not_stable"),
+        ("accessRule", "1", "not_a_condition"),
+        ("backgroundJob", "unknown_var", "undefined_var"),
+    ];
+    for (site, expr, expected_code) in cases {
+        let opts = format!(r#"{{"dtlUseSite":"{site}"}}"#);
+        let (mut s, _) = init_server_with_opts(LanguageMode::Dtl, &opts);
+        let diags = s.open_document("file:///site.dtl", "dtl", 1, expr);
+        assert_eq!(
+            first_diag(&diags).code.as_deref(),
+            Some(expected_code),
+            "site={site}, expr={expr}, diags={diags:?}"
+        );
+    }
+
+    let stable_opts = r#"{
+        "dtlUseSite": "index",
+        "hostFunctions": [
+            { "name": "my_stable", "minArgs": 0, "maxArgs": 0, "takes": [], "returns": "int", "stability": "stable", "outsideService": false }
+        ]
+    }"#;
+    let (mut s, _) = init_server_with_opts(LanguageMode::Dtl, stable_opts);
+    assert_empty(&s.open_document("file:///stable.dtl", "dtl", 1, "my_stable()"));
+}
+
+#[test]
+fn initialization_options_plan_limits_enforced_with_default_text_limits() {
+    let opts = r#"{
+        "planLimits": { "maxSteps": 2, "maxPipeDepth": 8, "maxConditionDepth": 64 }
+    }"#;
+    let (mut s, _) = init_server_with_opts(LanguageMode::Dql, opts);
+    let diags = s.open_document(
+        "file:///plan.dql",
+        "dql",
+        1,
+        "source orders | limit 10 | limit 5 | limit 1",
+    );
+    assert_eq!(first_diag(&diags).code.as_deref(), Some("LK161"));
+}
