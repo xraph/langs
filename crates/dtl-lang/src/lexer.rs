@@ -261,8 +261,7 @@ impl<'a> Lexer<'a> {
         self.col = 1;
     }
 
-    fn bump_char(&mut self) -> Option<char> {
-        let ch = self.peek_char()?;
+    fn bump_char_len(&mut self, ch: char) {
         let len = ch.len_utf8();
         self.pos += len;
         #[allow(
@@ -272,7 +271,6 @@ impl<'a> Lexer<'a> {
         {
             self.col += len as u32;
         }
-        Some(ch)
     }
 
     fn skip_line_comment(&mut self) {
@@ -302,35 +300,38 @@ impl<'a> Lexer<'a> {
                     self.col += 2;
                 }
                 (Some(b'\n' | b'\r'), _) => self.bump_newline(),
-                _ => {
-                    self.bump_char();
-                }
+                _ => self.bump_ascii(),
             }
         }
         Ok(())
     }
 
-    fn pop_dedents(&mut self, target: usize, pos: Pos) -> Result<Option<Token>, ParseError> {
+    fn pop_above(&mut self, target: usize, pos: Pos) -> Option<Token> {
         let mut count = 0usize;
         while self.indent_stack[self.indent_stack.len() - 1] > target {
             self.indent_stack.pop();
             count += 1;
         }
-        if self.indent_stack[self.indent_stack.len() - 1] != target {
-            return Err(syntax_err(pos, "inconsistent indentation"));
-        }
         if count == 0 {
-            return Ok(None);
+            return None;
         }
         self.pending_dedents = count - 1;
         self.dedent_pos = pos;
-        Ok(Some(Token {
+        Some(Token {
             kind: Tok::Dedent,
             span: Span {
                 start: pos,
                 end: pos,
             },
-        }))
+        })
+    }
+
+    fn pop_dedents(&mut self, target: usize, pos: Pos) -> Result<Option<Token>, ParseError> {
+        let tok = self.pop_above(target, pos);
+        if self.indent_stack[self.indent_stack.len() - 1] != target {
+            return Err(syntax_err(pos, "inconsistent indentation"));
+        }
+        Ok(tok)
     }
 
     fn consume_line_start(&mut self) -> Result<Option<Token>, ParseError> {
@@ -357,7 +358,7 @@ impl<'a> Lexer<'a> {
             match (self.peek_byte(0), self.peek_byte(1)) {
                 (None, _) => {
                     self.at_line_start = false;
-                    return self.pop_dedents(0, self.cur_pos());
+                    return Ok(self.pop_above(0, self.cur_pos()));
                 }
                 (Some(b'\n' | b'\r'), _) => {
                     self.bump_newline();
@@ -450,32 +451,37 @@ impl<'a> Lexer<'a> {
             _ => {}
         }
         let mut buf = String::new();
-        while let Some(b) = self.peek_byte(0) {
-            match b {
-                b'"' | b'\n' | b'\r' => break,
-                b'{' if !self.is_regex_brace() => break,
-                b'\\' => {
-                    self.bump_ascii();
-                    if matches!(self.peek_byte(0), None | Some(b'\n' | b'\r')) {
-                        break;
-                    }
-                    if let Some(ch) = self.bump_char() {
-                        match ch {
-                            'n' => buf.push('\n'),
-                            't' => buf.push('\t'),
-                            'r' => buf.push('\r'),
-                            '\\' | '"' | '{' => buf.push(ch),
-                            other => {
-                                buf.push('\\');
-                                buf.push(other);
-                            }
-                        }
+        let mut escaped = false;
+        let rest = &self.src[self.pos..];
+        for ch in rest.chars() {
+            if escaped {
+                escaped = false;
+                if ch == '\n' || ch == '\r' {
+                    break;
+                }
+                self.bump_char_len(ch);
+                match ch {
+                    'n' => buf.push('\n'),
+                    't' => buf.push('\t'),
+                    'r' => buf.push('\r'),
+                    '\\' | '"' | '{' => buf.push(ch),
+                    other => {
+                        buf.push('\\');
+                        buf.push(other);
                     }
                 }
+                continue;
+            }
+            match ch {
+                '"' | '\n' | '\r' => break,
+                '{' if !self.is_regex_brace() => break,
+                '\\' => {
+                    escaped = true;
+                    self.bump_ascii();
+                }
                 _ => {
-                    if let Some(ch) = self.bump_char() {
-                        buf.push(ch);
-                    }
+                    self.bump_char_len(ch);
+                    buf.push(ch);
                 }
             }
         }
@@ -544,7 +550,7 @@ impl<'a> Lexer<'a> {
     fn lex_name(&mut self, start: Pos) -> Token {
         while let Some(ch) = self.peek_char() {
             if ch.is_alphanumeric() || ch == '_' {
-                self.bump_char();
+                self.bump_char_len(ch);
             } else {
                 break;
             }
@@ -693,7 +699,7 @@ impl<'a> Lexer<'a> {
             if !self.interp_braces.is_empty() {
                 return Err(syntax_err(start, "unterminated string interpolation"));
             }
-            if let Some(tok) = self.pop_dedents(0, start)? {
+            if let Some(tok) = self.pop_above(0, start) {
                 return Ok(tok);
             }
             return Ok(Token {
@@ -706,7 +712,7 @@ impl<'a> Lexer<'a> {
             return self.lex_number(start);
         }
         if ch.is_alphabetic() || ch == '_' {
-            self.bump_char();
+            self.bump_char_len(ch);
             return Ok(self.lex_name(start));
         }
         if ch == '$' {
@@ -722,7 +728,7 @@ impl<'a> Lexer<'a> {
         if ch.is_ascii() {
             return self.lex_symbol(start, ch as u8);
         }
-        self.bump_char();
+        self.bump_char_len(ch);
         Err(syntax_err(
             self.cur_pos(),
             format!("unexpected character {ch:?}"),
