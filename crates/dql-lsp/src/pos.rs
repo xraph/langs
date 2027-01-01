@@ -29,10 +29,35 @@ impl LineIndex {
     /// Builds a line index treating `\n`, `\r\n`, and lone `\r` each as one line break.
     #[must_use]
     pub fn new(text: &str) -> Self {
-        let _ = text;
+        let bytes = text.as_bytes();
+        let mut line_starts = vec![0];
+        let mut line_ends = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\r' => {
+                    line_ends.push(i);
+                    if bytes.get(i + 1) == Some(&b'\n') {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    line_starts.push(i);
+                }
+                b'\n' => {
+                    line_ends.push(i);
+                    i += 1;
+                    line_starts.push(i);
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+        line_ends.push(bytes.len());
         Self {
-            line_starts: vec![0],
-            line_ends: vec![0],
+            line_starts,
+            line_ends,
         }
     }
 
@@ -44,11 +69,23 @@ impl LineIndex {
 
     /// Converts a byte offset into a zero-based UTF-16 [`LspPosition`].
     #[must_use]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "document sizes are bounded far below u32::MAX"
+    )]
     pub fn offset_to_position(&self, text: &str, byte_offset: usize) -> LspPosition {
-        let _ = (self.line_ends.len(), text, byte_offset);
+        let off = text.floor_char_boundary(byte_offset);
+        let line = match self.line_starts.binary_search(&off) {
+            Ok(idx) => idx,
+            Err(idx) => idx.saturating_sub(1),
+        };
+        let start = self.line_starts[line];
+        let end = self.line_ends[line];
+        let clamped = off.min(end);
+        let utf16: usize = text[start..clamped].chars().map(char::len_utf16).sum();
         LspPosition {
-            line: 0,
-            character: 0,
+            line: line as u32,
+            character: utf16 as u32,
         }
     }
 
@@ -58,49 +95,58 @@ impl LineIndex {
     /// terminator, and positions inside a surrogate pair snap back to the scalar start.
     #[must_use]
     pub fn position_to_offset(&self, text: &str, pos: LspPosition) -> usize {
-        let _ = (self, text, pos);
-        0
+        let last = self.line_starts.len() - 1;
+        let line = (pos.line as usize).min(last);
+        let start = self.line_starts[line];
+        let end = self.line_ends[line];
+        let target = pos.character as usize;
+        let mut col = 0usize;
+        for (rel, ch) in text[start..end].char_indices() {
+            let next = col + ch.len_utf16();
+            if target < next {
+                return start + rel;
+            }
+            col = next;
+        }
+        end
     }
 
     /// Maps a [`dtl_lang::Pos`] (byte offset or 1-based UTF-8 byte column) to UTF-16.
     #[must_use]
     pub fn dtl_pos_to_lsp(&self, text: &str, pos: dtl_lang::Pos) -> LspPosition {
-        let _ = (self, text, pos);
-        LspPosition {
-            line: 0,
-            character: 0,
+        if pos.offset <= text.len() {
+            return self.offset_to_position(text, pos.offset);
         }
+        let last = self.line_starts.len() - 1;
+        let line = (pos.line as usize).saturating_sub(1).min(last);
+        let start = self.line_starts[line];
+        let end = self.line_ends[line];
+        let raw_off = start
+            .saturating_add((pos.column as usize).saturating_sub(1))
+            .min(end);
+        let off = text.floor_char_boundary(raw_off);
+        self.offset_to_position(text, off)
     }
 
     /// Maps a [`dtl_lang::Span`] to a half-open UTF-16 [`LspRange`].
     #[must_use]
     pub fn dtl_span_to_lsp(&self, text: &str, span: dtl_lang::Span) -> LspRange {
-        let _ = (self, text, span);
-        LspRange {
-            start: LspPosition {
-                line: 0,
-                character: 0,
-            },
-            end: LspPosition {
-                line: 0,
-                character: 0,
-            },
-        }
+        let start = self.dtl_pos_to_lsp(text, span.start);
+        let end = self.dtl_pos_to_lsp(text, span.end).max(start);
+        LspRange { start, end }
     }
 
     /// Maps a [`dql_lang::Span`] (byte offset plus Unicode scalar length) to UTF-16.
     #[must_use]
     pub fn dql_span_to_lsp(&self, text: &str, span: dql_lang::Span) -> LspRange {
-        let _ = (self, text, span);
+        let start_off = text.floor_char_boundary(span.offset);
+        let end_off = text[start_off..]
+            .chars()
+            .take(span.length as usize)
+            .fold(start_off, |acc, ch| acc + ch.len_utf8());
         LspRange {
-            start: LspPosition {
-                line: 0,
-                character: 0,
-            },
-            end: LspPosition {
-                line: 0,
-                character: 0,
-            },
+            start: self.offset_to_position(text, start_off),
+            end: self.offset_to_position(text, end_off),
         }
     }
 }

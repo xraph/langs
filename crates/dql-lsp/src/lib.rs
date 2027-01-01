@@ -41,13 +41,13 @@ pub enum DocFormat {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DiagnosticSeverity {
     /// Error severity (1).
-    Error,
+    Error = 1,
     /// Warning severity (2).
-    Warning,
+    Warning = 2,
     /// Information severity (3).
-    Information,
+    Information = 3,
     /// Hint severity (4).
-    Hint,
+    Hint = 4,
 }
 
 /// LSP diagnostic published for one open URI.
