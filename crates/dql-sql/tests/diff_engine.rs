@@ -31,8 +31,9 @@ fn parse_plan(text: &str) -> Plan {
 }
 
 fn parse_obj(text: &str) -> BTreeMap<String, JsonValue> {
-    match parse_json(text, MAX_JSON_DEPTH).expect("valid json object") {
-        JsonValue::Object(map) => map,
+    let parsed = parse_json(text, MAX_JSON_DEPTH).expect("valid json object");
+    match &parsed {
+        JsonValue::Object(map) => map.clone(),
         other => panic!("expected object, got {other:?}"),
     }
 }
@@ -1282,7 +1283,7 @@ fn build_report_and_formatters_emit_exact_counts_and_valid_json() {
 
     let json = format_report_json(&report);
     let parsed = parse_json(&json, MAX_JSON_DEPTH).expect("report json must parse cleanly");
-    match parsed {
+    match &parsed {
         JsonValue::Object(map) => {
             assert_eq!(map.get("total"), Some(&JsonValue::Int(3)));
             assert_eq!(map.get("matched"), Some(&JsonValue::Int(1)));
@@ -1769,9 +1770,9 @@ fn redact_query_snippet_handles_escapes_utf8_numbers_and_suffixes() {
     assert_eq!(redact_query_snippet("3.14"), "<redacted>");
     assert_eq!(redact_query_snippet("1.5e-3"), "<redacted>");
     assert_eq!(redact_query_snippet("2E+4"), "<redacted>");
-    assert_eq!(redact_query_snippet("1e"), "1e");
+    assert_eq!(redact_query_snippet("1e"), "<redacted>");
     assert_eq!(redact_query_snippet("10ms"), "10ms");
-    assert_eq!(redact_query_snippet("12abc"), "12abc");
+    assert_eq!(redact_query_snippet("12abc"), "<redacted>");
     assert_eq!(redact_query_snippet("café"), "café");
 }
 
@@ -1872,4 +1873,1046 @@ fn compare_query_redacts_nested_values_and_falls_back_to_through_sql_error() {
         raw_cmp.go_run_error_message.as_deref(),
         Some("SECRET_SQL_ERR_MSG")
     );
+}
+
+fn with_single_filter(filter: dql_lang::Condition) -> Plan {
+    let mut plan = parse_plan("source asset");
+    plan.pipe.push(Stage {
+        id: None,
+        from: None,
+        step: Step::Filter { filter },
+        at: None,
+    });
+    plan
+}
+
+#[test]
+fn q1_round2_regressions() {
+    let ok = matched_diff();
+    let bad = mismatched_diff();
+    let rows_a = vec![obj(vec![("id", JsonValue::Int(1))])];
+    let rows_b = vec![obj(vec![("id", JsonValue::Int(2))])];
+    let go_split = go_with_runs(Some(run_ok(rows_a.clone())), Some(run_ok(rows_b.clone())));
+
+    // S1: non-3VL predicate `id == 1` with split Go rows is Unexpected.
+    let non_3vl = parse_plan("source asset | where id == 1");
+    assert_eq!(
+        classify_diff(
+            Some(&non_3vl),
+            true,
+            Some(true),
+            &go_split,
+            &rust_with_plan(non_3vl.clone(), Some(rust_run_ok(rows_b))),
+            Some(&bad),
+            Some(&ok)
+        ),
+        DiffKind::Unexpected
+    );
+
+    // S1: identical rows with differing `columns` (None vs Some(["a"])) is Unexpected.
+    let q1_plan = parse_plan("source asset | where a == null");
+    let go_cols_diff = go_with_runs(
+        Some(GoRunResult {
+            ok: true,
+            rows: Some(rows_a.clone()),
+            columns: None,
+            error: None,
+        }),
+        Some(GoRunResult {
+            ok: true,
+            rows: Some(rows_a.clone()),
+            columns: Some(vec!["a".into()]),
+            error: None,
+        }),
+    );
+    assert_eq!(
+        classify_diff(
+            Some(&q1_plan),
+            true,
+            Some(true),
+            &go_cols_diff,
+            &rust_with_plan(q1_plan.clone(), Some(rust_run_ok(rows_a))),
+            Some(&bad),
+            Some(&ok)
+        ),
+        DiffKind::Unexpected
+    );
+
+    // S1: `limit 0` takes priority over Q1 when Rust rows are empty and Go rows differ.
+    let q1_limit0 = parse_plan("source asset | where a == null | limit 0");
+    assert_eq!(
+        classify_diff(
+            Some(&q1_limit0),
+            true,
+            Some(true),
+            &go_split,
+            &rust_with_plan(q1_limit0.clone(), Some(rust_run_ok(Vec::new()))),
+            Some(&bad),
+            Some(&ok)
+        ),
+        DiffKind::KnownQ2
+    );
+}
+
+#[test]
+fn q1_round2_positive_3vl_operators_and_not_wrapping() {
+    let ok = matched_diff();
+    let bad = mismatched_diff();
+    let rows_a = vec![obj(vec![("id", JsonValue::Int(1))])];
+    let rows_b = vec![obj(vec![("id", JsonValue::Int(2))])];
+    let go_split = go_with_runs(Some(run_ok(rows_a)), Some(run_ok(rows_b.clone())));
+
+    let positive_ops = [
+        dql_lang::TestOp::Compare(
+            dql_lang::CompareOp::Ne,
+            dql_lang::Operand::Literal(dql_lang::Literal::Int(1)),
+        ),
+        dql_lang::TestOp::In {
+            negated: true,
+            list: dql_lang::InList::Items(vec![dql_lang::Operand::Literal(
+                dql_lang::Literal::Int(1),
+            )]),
+        },
+        dql_lang::TestOp::In {
+            negated: false,
+            list: dql_lang::InList::Items(vec![
+                dql_lang::Operand::Literal(dql_lang::Literal::Int(1)),
+                dql_lang::Operand::Literal(dql_lang::Literal::Null),
+            ]),
+        },
+        dql_lang::TestOp::Text(
+            dql_lang::TextOp::NotLike,
+            dql_lang::Operand::Literal(dql_lang::Literal::Text("a%".into())),
+        ),
+        dql_lang::TestOp::Text(
+            dql_lang::TextOp::NotILike,
+            dql_lang::Operand::Literal(dql_lang::Literal::Text("a%".into())),
+        ),
+        dql_lang::TestOp::Text(
+            dql_lang::TextOp::Contains,
+            dql_lang::Operand::Literal(dql_lang::Literal::Null),
+        ),
+        dql_lang::TestOp::Between(
+            dql_lang::Operand::Literal(dql_lang::Literal::Null),
+            dql_lang::Operand::Literal(dql_lang::Literal::Int(5)),
+        ),
+        dql_lang::TestOp::Between(
+            dql_lang::Operand::Literal(dql_lang::Literal::Int(1)),
+            dql_lang::Operand::Literal(dql_lang::Literal::Null),
+        ),
+    ];
+    for op in positive_ops {
+        let plan = with_single_filter(dql_lang::Condition::Test {
+            field: "a".into(),
+            op: op.clone(),
+            at: None,
+        });
+        assert_eq!(
+            classify_diff(
+                Some(&plan),
+                true,
+                Some(true),
+                &go_split,
+                &rust_with_plan(plan.clone(), Some(rust_run_ok(rows_b.clone()))),
+                Some(&bad),
+                Some(&ok)
+            ),
+            DiffKind::KnownQ1,
+            "expected KnownQ1 for {op:?}"
+        );
+    }
+}
+
+// Condition::Not wrapping non-IsNull -> KnownQ1; wrapping IsNull -> Unexpected.
+#[test]
+fn q1_round2_not_wrapping_non_isnull_and_isnull() {
+    let ok = matched_diff();
+    let bad = mismatched_diff();
+    let rows_a = vec![obj(vec![("id", JsonValue::Int(1))])];
+    let rows_b = vec![obj(vec![("id", JsonValue::Int(2))])];
+    let go_split = go_with_runs(Some(run_ok(rows_a)), Some(run_ok(rows_b.clone())));
+
+    let not_eq = with_single_filter(dql_lang::Condition::Not(Box::new(
+        dql_lang::Condition::Test {
+            field: "a".into(),
+            op: dql_lang::TestOp::Compare(
+                dql_lang::CompareOp::Eq,
+                dql_lang::Operand::Literal(dql_lang::Literal::Int(1)),
+            ),
+            at: None,
+        },
+    )));
+    assert_eq!(
+        classify_diff(
+            Some(&not_eq),
+            true,
+            Some(true),
+            &go_split,
+            &rust_with_plan(not_eq.clone(), Some(rust_run_ok(rows_b.clone()))),
+            Some(&bad),
+            Some(&ok)
+        ),
+        DiffKind::KnownQ1
+    );
+    let not_is_null = with_single_filter(dql_lang::Condition::Not(Box::new(
+        dql_lang::Condition::Test {
+            field: "a".into(),
+            op: dql_lang::TestOp::IsNull { negated: false },
+            at: None,
+        },
+    )));
+    assert_eq!(
+        classify_diff(
+            Some(&not_is_null),
+            true,
+            Some(true),
+            &go_split,
+            &rust_with_plan(not_is_null.clone(), Some(rust_run_ok(rows_b))),
+            Some(&bad),
+            Some(&ok)
+        ),
+        DiffKind::Unexpected
+    );
+}
+
+#[test]
+fn q2_round2_false_positives_and_drop_variants() {
+    let ok = matched_diff();
+    let bad = mismatched_diff();
+    let rows_a = vec![obj(vec![("id", JsonValue::Int(1))])];
+    let rows_b = vec![obj(vec![("id", JsonValue::Int(2))])];
+    let go_split = go_with_runs(Some(run_ok(rows_a.clone())), Some(run_ok(rows_b)));
+
+    // S2: all 6 false-positive reproducers return Unexpected.
+    for text in [
+        "source asset | select id | compute price = `id * 2` | where price == 10",
+        "source asset | select id | rename id -> price | sort price",
+        "source asset | select id | aggregate count(*) as c | sort c",
+        "source asset | select id | window row_number() over (orderBy id) as rn | sort rn",
+        "source asset | select id | join inner other on id == id | sort other_col",
+        "source asset | select id as price | compute price = `10` | where price == 10",
+    ] {
+        let plan = parse_plan(text);
+        assert_eq!(
+            classify_diff(
+                Some(&plan),
+                true,
+                Some(true),
+                &go_split,
+                &rust_with_plan(plan.clone(), Some(rust_run_ok(rows_a.clone()))),
+                Some(&ok),
+                Some(&bad)
+            ),
+            DiffKind::Unexpected,
+            "expected Unexpected for: {text}"
+        );
+    }
+
+    // S2: ProjectSpec::Drop and Step::Drop removing a column before where/sort -> KnownQ2.
+    let mut proj_drop_where = parse_plan("source asset | select id, price | where price == 10");
+    proj_drop_where.pipe.insert(
+        1,
+        Stage {
+            id: None,
+            from: None,
+            step: Step::Project {
+                spec: dql_lang::ProjectSpec::Drop(vec!["price".into()]),
+            },
+            at: None,
+        },
+    );
+    assert_eq!(
+        classify_diff(
+            Some(&proj_drop_where),
+            true,
+            Some(true),
+            &go_split,
+            &rust_with_plan(proj_drop_where.clone(), Some(rust_run_ok(rows_a.clone()))),
+            Some(&ok),
+            Some(&bad)
+        ),
+        DiffKind::KnownQ2
+    );
+
+    let mut step_drop_sort = parse_plan("source asset | select id as price | sort price");
+    step_drop_sort.pipe.insert(
+        1,
+        Stage {
+            id: None,
+            from: None,
+            step: Step::Drop {
+                columns: vec!["price".into()],
+            },
+            at: None,
+        },
+    );
+    assert_eq!(
+        classify_diff(
+            Some(&step_drop_sort),
+            true,
+            Some(true),
+            &go_split,
+            &rust_with_plan(step_drop_sort.clone(), Some(rust_run_ok(rows_a))),
+            Some(&ok),
+            Some(&bad)
+        ),
+        DiffKind::KnownQ2
+    );
+}
+
+#[test]
+fn q2_round2_select_empty_rename_swap_limit0_and_sheet() {
+    let ok = matched_diff();
+    let bad = mismatched_diff();
+    let rows_a = vec![obj(vec![("id", JsonValue::Int(1))])];
+    let rows_b = vec![obj(vec![("id", JsonValue::Int(2))])];
+    let go_split = go_with_runs(Some(run_ok(rows_a.clone())), Some(run_ok(rows_b)));
+
+    // S2: ProjectSpec::Select(vec![]) clears tracked columns -> Unexpected.
+    let mut select_empty = parse_plan("source asset | select id | where price == 10");
+    select_empty.pipe.insert(
+        1,
+        Stage {
+            id: None,
+            from: None,
+            step: Step::Project {
+                spec: dql_lang::ProjectSpec::Select(Vec::new()),
+            },
+            at: None,
+        },
+    );
+    assert_eq!(
+        classify_diff(
+            Some(&select_empty),
+            true,
+            Some(true),
+            &go_split,
+            &rust_with_plan(select_empty.clone(), Some(rust_run_ok(rows_a.clone()))),
+            Some(&ok),
+            Some(&bad)
+        ),
+        DiffKind::Unexpected
+    );
+
+    // S2: simultaneous Rename swap (a -> b, b -> a) keeps both a and b -> Unexpected.
+    let rename_swap =
+        parse_plan("source asset | select a, b | rename a -> b, b -> a | where a == 1 and b == 2");
+    assert_eq!(
+        classify_diff(
+            Some(&rename_swap),
+            true,
+            Some(true),
+            &go_split,
+            &rust_with_plan(rename_swap.clone(), Some(rust_run_ok(rows_a.clone()))),
+            Some(&ok),
+            Some(&bad)
+        ),
+        DiffKind::Unexpected
+    );
+
+    // S2: `limit 0` with non-empty Rust rows -> Unexpected.
+    let limit_zero = parse_plan("source asset | limit 0");
+    assert_eq!(
+        classify_diff(
+            Some(&limit_zero),
+            true,
+            Some(true),
+            &go_split,
+            &rust_with_plan(limit_zero.clone(), Some(rust_run_ok(rows_a.clone()))),
+            Some(&bad),
+            Some(&ok)
+        ),
+        DiffKind::Unexpected
+    );
+
+    // S2: `sheet` with `reduce: true` after index 0 when Go in_memory != through_sql -> Unexpected.
+    let mut sheet_plan = parse_plan("source asset | where price > 0");
+    sheet_plan.pipe.push(Stage {
+        id: None,
+        from: None,
+        step: Step::Sheet {
+            formulas: vec![SheetFormula {
+                target: "total".into(),
+                reduce: true,
+                expr: Expr {
+                    source: "sum(price)".into(),
+                    at: None,
+                },
+            }],
+            on_error: SheetErrorMode::Null,
+            column_budget_bytes: None,
+        },
+        at: None,
+    });
+    assert_eq!(
+        classify_diff(
+            Some(&sheet_plan),
+            true,
+            Some(true),
+            &go_split,
+            &rust_with_plan(sheet_plan.clone(), Some(rust_run_ok(rows_a))),
+            Some(&bad),
+            Some(&bad)
+        ),
+        DiffKind::Unexpected
+    );
+}
+
+#[test]
+fn q2_covers_preserving_step_and_same_alias_projection() {
+    let ok = matched_diff();
+    let bad = mismatched_diff();
+    let rows_a = vec![obj(vec![("id", JsonValue::Int(1))])];
+    let rows_b = vec![obj(vec![("id", JsonValue::Int(2))])];
+    let go_split = go_with_runs(Some(run_ok(rows_a.clone())), Some(run_ok(rows_b)));
+
+    // Same-name alias (`select id as id`) is not recorded as renamed.
+    let same_alias = parse_plan("source asset | select id as id | where id == 1");
+    assert_eq!(
+        classify_diff(
+            Some(&same_alias),
+            true,
+            Some(true),
+            &go_split,
+            &rust_with_plan(same_alias.clone(), Some(rust_run_ok(rows_a.clone()))),
+            Some(&ok),
+            Some(&bad)
+        ),
+        DiffKind::Unexpected
+    );
+
+    // Schema-preserving step (`distinct`) preserves tracked output_cols while clearing prev_groupby.
+    let distinct_drops = parse_plan("source asset | select id | distinct | where missing == 1");
+    assert_eq!(
+        classify_diff(
+            Some(&distinct_drops),
+            true,
+            Some(true),
+            &go_split,
+            &rust_with_plan(distinct_drops.clone(), Some(rust_run_ok(rows_a.clone()))),
+            Some(&ok),
+            Some(&bad)
+        ),
+        DiffKind::KnownQ2
+    );
+
+    // Rename without prior `output_cols` leaves `output_cols` as None -> Unexpected.
+    let rename_only = parse_plan("source asset | rename id -> price | where id == 1");
+    assert_eq!(
+        classify_diff(
+            Some(&rename_only),
+            true,
+            Some(true),
+            &go_split,
+            &rust_with_plan(rename_only.clone(), Some(rust_run_ok(rows_a.clone()))),
+            Some(&ok),
+            Some(&bad)
+        ),
+        DiffKind::Unexpected
+    );
+
+    // Drop without prior `output_cols` leaves `output_cols` as None -> Unexpected.
+    let drop_only = parse_plan("source asset | drop id | where id == 1");
+    assert_eq!(
+        classify_diff(
+            Some(&drop_only),
+            true,
+            Some(true),
+            &go_split,
+            &rust_with_plan(drop_only.clone(), Some(rust_run_ok(rows_a.clone()))),
+            Some(&ok),
+            Some(&bad)
+        ),
+        DiffKind::Unexpected
+    );
+
+    // Compute without prior `output_cols` leaves `output_cols` as None -> Unexpected.
+    let compute_only = parse_plan("source asset | compute price = `id * 2` | sort price");
+    assert_eq!(
+        classify_diff(
+            Some(&compute_only),
+            true,
+            Some(true),
+            &go_split,
+            &rust_with_plan(compute_only.clone(), Some(rust_run_ok(rows_a))),
+            Some(&ok),
+            Some(&bad)
+        ),
+        DiffKind::Unexpected
+    );
+}
+
+#[test]
+fn compare_query_checks_run_outcome_mismatches() {
+    let opts = DiffOptions::new();
+    let plan = parse_plan("source asset | limit 1");
+    let rows = vec![obj(vec![("id", JsonValue::Int(1))])];
+    let input = sample_query_input("outcome_mismatch", "source asset | limit 1");
+
+    // M1: Go ok:false, rows:None vs Rust ok:true, rows:Some(...) -> Unexpected.
+    let go_fail = |kind: &str, msg: &str| {
+        go_with_runs(
+            Some(GoRunResult {
+                ok: false,
+                rows: None,
+                columns: None,
+                error: Some(GoError {
+                    kind: kind.into(),
+                    at: None,
+                    message: Some(msg.into()),
+                }),
+            }),
+            None,
+        )
+    };
+    let cmp = compare_query(
+        &input,
+        &go_fail("host_failed", "boom"),
+        &rust_with_plan(plan.clone(), Some(rust_run_ok(rows.clone()))),
+        &opts,
+    );
+    assert_eq!(cmp.classification, DiffKind::Unexpected);
+    assert_eq!(
+        cmp.in_memory_diff
+            .expect("in_memory_diff")
+            .reason
+            .as_deref(),
+        Some("execution outcome mismatch")
+    );
+
+    // M1: Both ok:false with different error kinds -> Unexpected; same error kind -> Match.
+    let rust_fail = |kind: &str| {
+        rust_with_plan(
+            plan.clone(),
+            Some(RustRunResult {
+                ok: false,
+                rows: None,
+                columns: None,
+                error_kind: Some(kind.into()),
+            }),
+        )
+    };
+    let diff_kind_cmp = compare_query(
+        &input,
+        &go_fail("timeout", "t"),
+        &rust_fail("host_failed"),
+        &opts,
+    );
+    assert_eq!(diff_kind_cmp.classification, DiffKind::Unexpected);
+    assert_eq!(
+        diff_kind_cmp
+            .in_memory_diff
+            .expect("in_memory_diff")
+            .reason
+            .as_deref(),
+        Some("execution error kind mismatch")
+    );
+    let same_kind_cmp = compare_query(
+        &input,
+        &go_fail("timeout", "t"),
+        &rust_fail("timeout"),
+        &opts,
+    );
+    assert_eq!(same_kind_cmp.classification, DiffKind::Match);
+}
+
+// M1: Both ok:true with rows:None vs rows:Some(...) -> Unexpected; both None -> Match.
+#[test]
+fn compare_query_checks_rows_presence_mismatches() {
+    let opts = DiffOptions::new();
+    let plan = parse_plan("source asset | limit 1");
+    let rows = vec![obj(vec![("id", JsonValue::Int(1))])];
+    let input = sample_query_input("rows_presence", "source asset | limit 1");
+
+    let go_ok_none = go_with_runs(
+        Some(GoRunResult {
+            ok: true,
+            rows: None,
+            columns: None,
+            error: None,
+        }),
+        None,
+    );
+    let rust_ok_none = rust_with_plan(
+        plan.clone(),
+        Some(RustRunResult {
+            ok: true,
+            rows: None,
+            columns: None,
+            error_kind: None,
+        }),
+    );
+    let presence_mismatch = compare_query(
+        &input,
+        &go_ok_none,
+        &rust_with_plan(plan, Some(rust_run_ok(rows))),
+        &opts,
+    );
+    assert_eq!(presence_mismatch.classification, DiffKind::Unexpected);
+    assert_eq!(
+        presence_mismatch
+            .in_memory_diff
+            .expect("in_memory_diff")
+            .reason
+            .as_deref(),
+        Some("execution rows presence mismatch")
+    );
+    assert_eq!(
+        compare_query(&input, &go_ok_none, &rust_ok_none, &opts).classification,
+        DiffKind::Match
+    );
+}
+
+#[test]
+fn compare_query_checks_parse_errors_and_dual_run_messages() {
+    let opts = DiffOptions::new();
+    let raw_opts = DiffOptions {
+        redact_values: false,
+        float_tolerance: 1e-9,
+        strict: false,
+    };
+    let plan = parse_plan("source asset | limit 1");
+    let input = sample_query_input("parse_and_dual_err", "source asset | limit 1");
+
+    // L2: both Go and Rust fail to parse with mismatched vs matching error kinds.
+    let go_parse_fail = GoResponse {
+        parse_ok: false,
+        doc: None,
+        standard_text: None,
+        parse_error: Some(GoError {
+            kind: "syntax".into(),
+            at: None,
+            message: None,
+        }),
+        warnings: Vec::new(),
+        in_memory: None,
+        through_sql: None,
+    };
+    let rust_parse_mismatch = RustOutcome {
+        parse_ok: false,
+        plan: None,
+        parse_error_kind: Some("limit".into()),
+        warnings: Vec::new(),
+        run: None,
+    };
+    let cmp_parse_diff = compare_query(&input, &go_parse_fail, &rust_parse_mismatch, &opts);
+    assert!(!cmp_parse_diff.parse_match);
+    assert_eq!(cmp_parse_diff.classification, DiffKind::Unexpected);
+
+    let rust_parse_match = RustOutcome {
+        parse_ok: false,
+        plan: None,
+        parse_error_kind: Some("syntax".into()),
+        warnings: Vec::new(),
+        run: None,
+    };
+    let cmp_parse_same = compare_query(&input, &go_parse_fail, &rust_parse_match, &opts);
+    assert!(cmp_parse_same.parse_match);
+    assert_eq!(cmp_parse_same.classification, DiffKind::Match);
+
+    // L3: both in_memory and through_sql fail with distinct messages.
+    let go_dual_fail = GoResponse {
+        parse_ok: true,
+        doc: None,
+        standard_text: None,
+        parse_error: None,
+        warnings: Vec::new(),
+        in_memory: Some(GoRunResult {
+            ok: false,
+            rows: None,
+            columns: None,
+            error: Some(GoError {
+                kind: "host_failed".into(),
+                at: None,
+                message: Some("mem boom".into()),
+            }),
+        }),
+        through_sql: Some(GoRunResult {
+            ok: false,
+            rows: None,
+            columns: None,
+            error: Some(GoError {
+                kind: "host_failed".into(),
+                at: None,
+                message: Some("sql boom".into()),
+            }),
+        }),
+    };
+    let rust_no_run = rust_with_plan(plan, None);
+    assert_eq!(
+        compare_query(&input, &go_dual_fail, &rust_no_run, &opts)
+            .go_run_error_message
+            .as_deref(),
+        Some("<redacted>")
+    );
+    assert_eq!(
+        compare_query(&input, &go_dual_fail, &rust_no_run, &raw_opts)
+            .go_run_error_message
+            .as_deref(),
+        Some("in_memory=mem boom; through_sql=sql boom")
+    );
+}
+
+#[test]
+fn redact_query_snippet_round2_ternaries_bare_words_and_numbers() {
+    // M2: DTL ternary expressions scrub both branches, with or without space before ':'.
+    let ternary_tight =
+        redact_query_snippet(r#"source asset | where `ok ? "SECRET_TERNARY": "OTHER"`"#);
+    assert!(!ternary_tight.contains("SECRET_TERNARY"));
+    assert!(!ternary_tight.contains("OTHER"));
+    assert_eq!(
+        ternary_tight,
+        r#"source asset | where `ok ? "<redacted>": "<redacted>"`"#
+    );
+
+    let ternary_spaced = redact_query_snippet(
+        r#"source asset | select x = `flag ? "SECRET_TERNARY_SPACED" : "OTHER"`"#,
+    );
+    assert!(!ternary_spaced.contains("SECRET_TERNARY_SPACED"));
+    assert!(!ternary_spaced.contains("OTHER"));
+    assert_eq!(
+        ternary_spaced,
+        r#"source asset | select x = `flag ? "<redacted>" : "<redacted>"`"#
+    );
+
+    // M2: bare-word RHS scrubbed; booleans, null, $param, and join on fields preserved.
+    assert_eq!(
+        redact_query_snippet("source asset | where owner == SECRET_BARE_VALUE"),
+        "source asset | where owner == <redacted>"
+    );
+    assert_eq!(
+        redact_query_snippet(
+            "source asset | where a == true and b == false and c == null and d == $param"
+        ),
+        "source asset | where a == true and b == false and c == null and d == $param"
+    );
+    assert_eq!(
+        redact_query_snippet("source asset | join inner other on id == id | where owner < ZZZ"),
+        "source asset | join inner other on id == id | where owner < <redacted>"
+    );
+    assert_eq!(
+        redact_query_snippet("source asset | where name like SECRET_PAT"),
+        "source asset | where name like <redacted>"
+    );
+    assert_eq!(
+        redact_query_snippet("source asset | join inner other where name like SECRET"),
+        "source asset | join inner other where name like <redacted>"
+    );
+
+    // M2: ISO timestamp, hex, underscores, and invalid trailing letters scrub to <redacted>; 10ms preserved.
+    for raw in [
+        "2026-01-01T12:00:00Z",
+        "0xDEADBEEF",
+        "123_456",
+        "12_3.4_5",
+        "1e2_3",
+        "1e2x",
+        "9999X",
+        "10_ms",
+    ] {
+        assert_eq!(
+            redact_query_snippet(raw),
+            "<redacted>",
+            "expected redacted for {raw}"
+        );
+    }
+    assert_eq!(redact_query_snippet("10ms"), "10ms");
+}
+
+#[test]
+fn json_value_iterative_drop_handles_25000_nested_arrays_on_1mib_stack() {
+    let handle = std::thread::Builder::new()
+        .stack_size(1_048_576)
+        .spawn(|| {
+            let depth = 25_000usize;
+            let deep = format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
+            let val = parse_json(&deep, depth).expect("25k nested arrays must parse");
+            drop(val);
+        })
+        .expect("spawn 1 MiB thread");
+    handle
+        .join()
+        .expect("25k nested array drop finished without stack overflow");
+}
+
+#[test]
+fn json_skip_ws_handles_spaces_tabs_cr_and_lf() {
+    let raw = " \t\r\n{ \"a\" : [ 1 , 2 ] }\n";
+    let parsed = parse_json(raw, MAX_JSON_DEPTH).expect("whitespace-padded json");
+    assert_eq!(format_json(&parsed), r#"{"a":[1,2]}"#);
+}
+
+#[test]
+fn compare_rows_round2_bipartite_skeleton_tags_and_1000_rows() {
+    let opts = DiffOptions::new();
+
+    // M4: overlapping float tolerance intervals requiring augmenting-path matching.
+    let exp_overlap = vec![
+        obj(vec![("v", JsonValue::Float(1.0))]),
+        obj(vec![("v", JsonValue::Float(1.0 + 1.6e-9))]),
+    ];
+    let act_overlap = vec![
+        obj(vec![("v", JsonValue::Float(1.0 + 0.8e-9))]),
+        obj(vec![("v", JsonValue::Float(1.0 - 0.8e-9))]),
+    ];
+    assert!(compare_rows(&exp_overlap, &act_overlap, true, &opts).matched);
+
+    // M4: 3-hop augmenting path inside one skeleton bucket.
+    let exp_chain = vec![
+        obj(vec![("v", JsonValue::Float(1.0 + 0.9e-9))]),
+        obj(vec![("v", JsonValue::Float(1.0 + 2.7e-9))]),
+        obj(vec![("v", JsonValue::Float(1.0))]),
+    ];
+    let act_chain = vec![
+        obj(vec![("v", JsonValue::Float(1.0 + 3.6e-9))]),
+        obj(vec![("v", JsonValue::Float(1.0 + 1.8e-9))]),
+        obj(vec![("v", JsonValue::Float(1.0))]),
+    ];
+    assert!(compare_rows(&exp_chain, &act_chain, true, &opts).matched);
+
+    // M4: unordered mismatch when no bijection exists (same bucket, and mismatched bucket counts).
+    let exp_no_bij = vec![
+        obj(vec![("v", JsonValue::Float(1.0))]),
+        obj(vec![("v", JsonValue::Float(1.0))]),
+        obj(vec![("v", JsonValue::Float(1.0 + 2.5e-9))]),
+    ];
+    let act_no_bij = vec![
+        obj(vec![("v", JsonValue::Float(1.0 + 0.8e-9))]),
+        obj(vec![("v", JsonValue::Float(1.0 + 1.6e-9))]),
+        obj(vec![("v", JsonValue::Float(1.0 + 1.6e-9))]),
+    ];
+    assert!(!compare_rows(&exp_no_bij, &act_no_bij, true, &opts).matched);
+
+    let exp_buckets = vec![
+        obj(vec![("k", JsonValue::Int(1))]),
+        obj(vec![("k", JsonValue::Int(1))]),
+        obj(vec![("k", JsonValue::Int(2))]),
+    ];
+    let act_buckets = vec![
+        obj(vec![("k", JsonValue::Int(1))]),
+        obj(vec![("k", JsonValue::Int(2))]),
+        obj(vec![("k", JsonValue::Int(2))]),
+    ];
+    assert!(!compare_rows(&exp_buckets, &act_buckets, true, &opts).matched);
+
+    // Single-item skeleton bucket with differing float values.
+    assert!(
+        !compare_rows(
+            &[obj(vec![("v", JsonValue::Float(1.0))])],
+            &[obj(vec![("v", JsonValue::Float(2.0))])],
+            true,
+            &opts
+        )
+        .matched
+    );
+
+    // M4: 1,000 distinct-key rows matched unordered.
+    let exp_1000 = id_rows(1_000);
+    let mut act_1000 = exp_1000.clone();
+    act_1000.reverse();
+    assert!(compare_rows(&exp_1000, &act_1000, true, &opts).matched);
+}
+
+#[test]
+fn compare_rows_round2_unordered_missing_null_and_tags() {
+    let opts = DiffOptions::new();
+
+    // M4: unordered matching with missing key == null, $int vs Int, $float, $datetime across offsets,
+    // arrays containing null/bool, and invalid tag mismatch.
+    let exp_rich = vec![
+        obj(vec![
+            ("a", JsonValue::Null),
+            (
+                "arr",
+                JsonValue::Array(vec![
+                    JsonValue::Null,
+                    JsonValue::Bool(true),
+                    JsonValue::Bool(false),
+                ]),
+            ),
+            (
+                "n",
+                j_obj(vec![("$int", JsonValue::String("9007199254740993".into()))]),
+            ),
+            (
+                "nan",
+                j_obj(vec![("$float", JsonValue::String("NaN".into()))]),
+            ),
+            (
+                "pinf",
+                j_obj(vec![("$float", JsonValue::String("Infinity".into()))]),
+            ),
+            (
+                "ninf",
+                j_obj(vec![("$float", JsonValue::String("-Infinity".into()))]),
+            ),
+            (
+                "t",
+                j_obj(vec![(
+                    "$datetime",
+                    JsonValue::String("2026-01-01T12:00:00Z".into()),
+                )]),
+            ),
+            ("nested", j_obj(vec![("x", JsonValue::String("ok".into()))])),
+        ]),
+        obj(vec![("only", JsonValue::Int(7))]),
+    ];
+    let act_rich = vec![
+        obj(vec![("only", JsonValue::Int(7))]),
+        obj(vec![
+            (
+                "arr",
+                JsonValue::Array(vec![
+                    JsonValue::Null,
+                    JsonValue::Bool(true),
+                    JsonValue::Bool(false),
+                ]),
+            ),
+            ("n", JsonValue::Int(9_007_199_254_740_993)),
+            (
+                "nan",
+                j_obj(vec![("$float", JsonValue::String("NaN".into()))]),
+            ),
+            (
+                "pinf",
+                j_obj(vec![("$float", JsonValue::String("Infinity".into()))]),
+            ),
+            (
+                "ninf",
+                j_obj(vec![("$float", JsonValue::String("-Infinity".into()))]),
+            ),
+            (
+                "t",
+                j_obj(vec![(
+                    "$datetime",
+                    JsonValue::String("2026-01-01T14:00:00+02:00".into()),
+                )]),
+            ),
+            ("nested", j_obj(vec![("x", JsonValue::String("ok".into()))])),
+        ]),
+    ];
+    assert!(compare_rows(&exp_rich, &act_rich, true, &opts).matched);
+
+    let bad_tag = j_obj(vec![("$float", JsonValue::String("bogus".into()))]);
+    assert!(
+        !compare_rows(
+            &[obj(vec![("f", bad_tag.clone())])],
+            &[obj(vec![("f", bad_tag)])],
+            true,
+            &opts
+        )
+        .matched
+    );
+
+    // Skeleton bucket present only in `actual` triggers fallback first_mismatch index.
+    let act_only = compare_rows(
+        &[obj(vec![("k", JsonValue::Int(2))])],
+        &[obj(vec![("k", JsonValue::Int(1))])],
+        true,
+        &opts,
+    );
+    assert!(!act_only.matched);
+    assert_eq!(act_only.first_mismatch, Some(0));
+}
+
+#[test]
+fn parse_go_response_line_rejects_nested_unknown_fields() {
+    let invalid_lines = [
+        r#"{"schema_version":1,"parse_ok":false,"doc":null,"standard_text":null,"parse_error":{"kind":"syntax","extra":"SECRET"},"warnings":[],"in_memory":null,"through_sql":null}"#,
+        r#"{"schema_version":1,"parse_ok":true,"doc":null,"standard_text":null,"parse_error":null,"warnings":[],"in_memory":{"ok":true,"rows":null,"columns":null,"error":null,"extra":"SECRET"},"through_sql":null}"#,
+        r#"{"schema_version":1,"parse_ok":true,"doc":null,"standard_text":null,"parse_error":null,"warnings":[],"in_memory":{"ok":true,"rows":null,"columns":null,"error":{"kind":"host_failed","extra":"SECRET"}},"through_sql":null}"#,
+        r#"{"schema_version":1,"parse_ok":true,"doc":null,"standard_text":null,"parse_error":null,"warnings":[{"kind":"unused_parameter","extra":"SECRET"}],"in_memory":null,"through_sql":null}"#,
+    ];
+    for line in invalid_lines {
+        let err = parse_go_response_line(line).expect_err("expected unknown nested field error");
+        assert!(!err.message.contains("SECRET"));
+    }
+}
+
+#[test]
+fn q44_matches_bare_word_backslash_pattern() {
+    let ok = matched_diff();
+    let bad = mismatched_diff();
+    let rows_a = vec![obj(vec![("id", JsonValue::Int(1))])];
+    let rows_b = vec![obj(vec![("id", JsonValue::Int(2))])];
+    let go_split = go_with_runs(Some(run_ok(rows_a.clone())), Some(run_ok(rows_b)));
+
+    let plan = with_single_filter(dql_lang::Condition::Test {
+        field: "name".into(),
+        op: dql_lang::TestOp::Text(
+            dql_lang::TextOp::Like,
+            dql_lang::Operand::BareWord(r"a\b".into()),
+        ),
+        at: None,
+    });
+    assert_eq!(
+        classify_diff(
+            Some(&plan),
+            true,
+            Some(true),
+            &go_split,
+            &rust_with_plan(plan.clone(), Some(rust_run_ok(rows_a.clone()))),
+            Some(&ok),
+            Some(&bad)
+        ),
+        DiffKind::KnownQ44
+    );
+
+    // Compound And + Not + Expr traversal inside any_test_in still finds Q44 pattern.
+    let compound = with_single_filter(dql_lang::Condition::And(vec![
+        dql_lang::Condition::Test {
+            field: "name".into(),
+            op: dql_lang::TestOp::Text(
+                dql_lang::TextOp::Like,
+                dql_lang::Operand::Literal(dql_lang::Literal::Text(r"a\%b".into())),
+            ),
+            at: None,
+        },
+        dql_lang::Condition::Not(Box::new(dql_lang::Condition::Expr(Expr {
+            source: "x == 1".into(),
+            at: None,
+        }))),
+    ]));
+    assert_eq!(
+        classify_diff(
+            Some(&compound),
+            true,
+            Some(true),
+            &go_split,
+            &rust_with_plan(compound.clone(), Some(rust_run_ok(rows_a))),
+            Some(&ok),
+            Some(&bad)
+        ),
+        DiffKind::KnownQ44
+    );
+}
+
+#[test]
+fn format_json_special_floats_and_invalid_float_tolerances() {
+    assert_eq!(
+        format_json(&JsonValue::Float(f64::NAN)),
+        r#"{"$float":"NaN"}"#
+    );
+    assert_eq!(
+        format_json(&JsonValue::Float(f64::INFINITY)),
+        r#"{"$float":"Infinity"}"#
+    );
+    assert_eq!(
+        format_json(&JsonValue::Float(f64::NEG_INFINITY)),
+        r#"{"$float":"-Infinity"}"#
+    );
+    assert_eq!(format_json(&JsonValue::Float(1.0)), "1.0");
+
+    let r = vec![obj(vec![("f", JsonValue::Float(1.0))])];
+    for tol in [f64::NAN, -1.0, f64::INFINITY] {
+        let opts = DiffOptions {
+            redact_values: true,
+            float_tolerance: tol,
+            strict: false,
+        };
+        assert!(
+            !compare_rows(&r, &r, false, &opts).matched,
+            "invalid tolerance {tol} must never match finite floats"
+        );
+    }
 }
