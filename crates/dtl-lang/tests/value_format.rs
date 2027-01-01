@@ -379,6 +379,29 @@ fn decimal_arithmetic_neg_add_sub() {
 }
 
 #[test]
+fn decimal_add_sub_opposite_signs_and_multi_limb_borrow() {
+    assert_eq!(
+        dec(1, 0).checked_add(dec(-2, 0)).expect("1 + -2"),
+        dec(-1, 0)
+    );
+    assert_eq!(
+        dec(-1, 0).checked_add(dec(2, 0)).expect("-1 + 2"),
+        dec(1, 0)
+    );
+    assert_eq!(dec(1, 0).checked_sub(dec(2, 0)).expect("1 - 2"), dec(-1, 0));
+    assert_eq!(
+        dec(-1, 0).checked_sub(dec(-2, 0)).expect("-1 - -2"),
+        dec(1, 0)
+    );
+    assert_eq!(
+        dec(TEN_POW_20, 0)
+            .checked_sub(dec(1, 0))
+            .expect("10^20 - 1"),
+        dec(TEN_POW_20 - 1, 0)
+    );
+}
+
+#[test]
 fn decimal_arithmetic_mul() {
     assert_eq!(
         dec(15, 1).checked_mul(dec(20, 1)).expect("1.5 * 2.0"),
@@ -487,32 +510,59 @@ fn decimal_arithmetic_div() {
             .expect("max / 1"),
         dec(MAX_UNSCALED, 0)
     );
+}
 
-    let round_half_ovf = dec(2 * TEN_POW_37 - 1, 37);
-    let round_exact_max = dec(2 * TEN_POW_37 - 2, 37);
-    assert_err_kind(
-        round_half_ovf.checked_div(dec(2, 38), 0),
-        RuntimeErrorKind::Overflow,
-    );
-    assert_err_kind(
-        dec(-(2 * TEN_POW_37 - 1), 37).checked_div(dec(2, 38), 0),
-        RuntimeErrorKind::Overflow,
-    );
-    assert_err_kind(
-        round_half_ovf.checked_div(dec(-2, 38), 0),
-        RuntimeErrorKind::Overflow,
+#[test]
+fn decimal_arithmetic_div_boundaries() {
+    let exact_high = dec(2 * TEN_POW_37 - 1, 37);
+    let exact_prev = dec(2 * TEN_POW_37 - 2, 37);
+    assert_eq!(
+        exact_high.checked_div(dec(2, 38), 0).expect("10^38 - 5"),
+        dec(TEN_POW_38 - 5, 0)
     );
     assert_eq!(
-        round_exact_max
+        dec(-(2 * TEN_POW_37 - 1), 37)
             .checked_div(dec(2, 38), 0)
-            .expect("exact max"),
-        dec(MAX_UNSCALED, 0)
+            .expect("-(10^38 - 5)"),
+        dec(-(TEN_POW_38 - 5), 0)
+    );
+    assert_eq!(
+        exact_high.checked_div(dec(-2, 38), 0).expect("neg rhs"),
+        dec(-(TEN_POW_38 - 5), 0)
+    );
+    assert_eq!(
+        exact_prev.checked_div(dec(2, 38), 0).expect("10^38 - 10"),
+        dec(TEN_POW_38 - 10, 0)
     );
     assert_eq!(
         dec(-(2 * TEN_POW_37 - 2), 37)
             .checked_div(dec(2, 38), 0)
-            .expect("exact neg max"),
+            .expect("-(10^38 - 10)"),
+        dec(-(TEN_POW_38 - 10), 0)
+    );
+    assert_err_kind(
+        dec(5 * TEN_POW_37, 0).checked_div(dec(5, 1), 0),
+        RuntimeErrorKind::Overflow,
+    );
+    assert_err_kind(
+        dec(MAX_UNSCALED, 0).checked_div(dec(1, 1), 0),
+        RuntimeErrorKind::Overflow,
+    );
+    assert_err_kind(
+        dec(-MAX_UNSCALED, 0).checked_div(dec(1, 1), 0),
+        RuntimeErrorKind::Overflow,
+    );
+    assert_eq!(
+        dec(MAX_UNSCALED, 0)
+            .checked_div(dec(2, 0), 0)
+            .expect("max / 2 rounds up"),
+        dec(5 * TEN_POW_37, 0)
+    );
+    assert_eq!(
         dec(-MAX_UNSCALED, 0)
+            .checked_div(dec(2, 0), 0)
+            .expect("-max / 2 rounds away"),
+        dec(-5 * TEN_POW_37, 0)
     );
 }
 
@@ -612,9 +662,18 @@ fn dtl_eq_null_spec_case_and_scalars() {
     assert!(!dtl_eq(&obj(vec![("a", Value::Null)]), &obj(vec![])));
 
     assert!(!dtl_eq(&Value::Float(f64::NAN), &Value::Float(f64::NAN)));
+    assert!(dtl_eq(&Value::Bool(true), &Value::Bool(true)));
+    assert!(!dtl_eq(&Value::Bool(true), &Value::Bool(false)));
     let f = FunctionRef::allocate(1, 0);
     assert!(!dtl_eq(&Value::Function(f), &Value::Function(f)));
     assert!(!dtl_eq(&u("x"), &u("x")));
+}
+
+#[test]
+fn decimal_int_and_frac_branch_comparisons() {
+    assert_eq!(dtl_cmp(&dval(21, 1), &dval(25, 1)), Some(Ordering::Less));
+    assert_eq!(dtl_cmp(&dval(31, 1), &dval(29, 1)), Some(Ordering::Greater));
+    assert_eq!(dtl_cmp(&dval(35, 1), &dval(25, 1)), Some(Ordering::Greater));
 }
 
 #[test]
@@ -1376,6 +1435,74 @@ fn go_exact_formatting_errors_and_limits() {
     assert_err_kind(
         format_container_value(&Value::Null, 4),
         RuntimeErrorKind::LimitSize,
+    );
+}
+
+#[test]
+fn go_exact_formatting_extra_coverage_cases() {
+    assert_eq!(
+        format_value(&Value::Float(0.0), 100).expect("+0.0 top"),
+        "0.0"
+    );
+    assert_eq!(
+        format_container_value(&Value::Float(0.0), 100).expect("+0.0 cont"),
+        "0"
+    );
+
+    assert_eq!(
+        format_value(&dval(12_345, 2), 6).expect("dec top exact"),
+        "123.45"
+    );
+    assert_err_kind(
+        format_value(&dval(12_345, 2), 5),
+        RuntimeErrorKind::LimitSize,
+    );
+    assert_eq!(
+        format_container_value(&dval(0, 2), 4).expect("dec cont exact"),
+        "0.00"
+    );
+    assert_err_kind(
+        format_container_value(&dval(0, 2), 3),
+        RuntimeErrorKind::LimitSize,
+    );
+
+    assert_err_kind(
+        format_value(&Value::Bool(true), 3),
+        RuntimeErrorKind::LimitSize,
+    );
+    assert_eq!(
+        format_value(&Value::Bool(true), 4).expect("true exact"),
+        "true"
+    );
+    assert_err_kind(
+        format_value(&Value::Bool(false), 3),
+        RuntimeErrorKind::LimitSize,
+    );
+    assert_err_kind(
+        format_value(&Value::Bool(false), 4),
+        RuntimeErrorKind::LimitSize,
+    );
+    assert_eq!(
+        format_value(&Value::Bool(false), 5).expect("false exact"),
+        "false"
+    );
+
+    assert_eq!(
+        format_container_value(&Value::Float(1000.0_f64), 100).expect("1000.0 cont"),
+        "1000"
+    );
+    assert_eq!(
+        format_container_value(&Value::Float(1.5_f64 * 2.0_f64.powi(116)), 100)
+            .expect("exp2 == 64 cont"),
+        "1.2461512460483586e+35"
+    );
+    assert_eq!(
+        format_container_value(
+            &Value::Float(f64::from_bits(0x43f0_0000_0000_0000 - 1)),
+            100
+        )
+        .expect("u64 carry boundary cont"),
+        "1.844674407370955e+19"
     );
 }
 
