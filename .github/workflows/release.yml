@@ -4,10 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       target:
-        description: 'Folder to release in isolation'
+        description: 'Folder or Go group (go/base, go/lsp) to release in isolation'
         required: true
         type: choice
         options:
+          - go/base
+          - go/lsp
           - go/dtl
           - go/dtl/cmd/dtl-lsp
           - go/dql
@@ -19,11 +21,11 @@ on:
           - crates/dql-sql
           - crates/dql-lsp
       version:
-        description: 'Semantic version with leading v (e.g. v1.7.0 or v0.1.0-alpha.1)'
+        description: 'Semantic version with leading v (e.g. v1.0.0 or v0.1.0-alpha.1)'
         required: true
         type: string
       dry_run:
-        description: 'Validate and print release notes without creating a tag or release'
+        description: 'Validate and print release notes without creating tags, releases, or PRs'
         type: boolean
         default: false
       publish_crates_io:
@@ -59,6 +61,7 @@ jobs:
       version: ${{ steps.resolve.outputs.version }}
       tag: ${{ steps.resolve.outputs.tag }}
       kind: ${{ steps.resolve.outputs.kind }}
+      go_targets: ${{ steps.resolve.outputs.go_targets }}
       prerelease: ${{ steps.resolve.outputs.prerelease }}
       dry_run: ${{ steps.resolve.outputs.dry_run }}
       publish_crates_io: ${{ steps.resolve.outputs.publish_crates_io }}
@@ -91,13 +94,38 @@ jobs:
             publish_crates_io=false
           fi
 
+          go_targets='[]'
+          check_tags=()
           case "$target" in
+            go/base)
+              if [ "$mode" != "dispatch" ]; then
+                echo "::error::go/base is valid only for workflow_dispatch"
+                exit 1
+              fi
+              kind=go
+              publish_crates_io=false
+              go_targets='["go/langserver","go/dtl","go/dql"]'
+              check_tags=("go/langserver" "go/dtl" "go/dql")
+              ;;
+            go/lsp)
+              if [ "$mode" != "dispatch" ]; then
+                echo "::error::go/lsp is valid only for workflow_dispatch"
+                exit 1
+              fi
+              kind=go
+              publish_crates_io=false
+              go_targets='["go/dtl/cmd/dtl-lsp","go/dql/cmd/dql-lsp"]'
+              check_tags=("go/dtl/cmd/dtl-lsp" "go/dql/cmd/dql-lsp")
+              ;;
             go/dtl | go/dtl/cmd/dtl-lsp | go/dql | go/dql/cmd/dql-lsp | go/langserver)
               kind=go
               publish_crates_io=false
+              go_targets="[\"$target\"]"
+              check_tags=("$target")
               ;;
             crates/dtl-lang | crates/dql-lang | crates/dql-run | crates/dql-sql | crates/dql-lsp)
               kind=rust
+              check_tags=("$target")
               ;;
             *)
               echo "::error::unsupported release target: $target"
@@ -131,9 +159,13 @@ jobs:
           esac
 
           tag="${target}/${version}"
-          if [ "$mode" = "dispatch" ] && git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
-            echo "::error::tag $tag already exists"
-            exit 1
+          if [ "$mode" = "dispatch" ]; then
+            for one in "${check_tags[@]}"; do
+              if git rev-parse -q --verify "refs/tags/${one}/${version}" >/dev/null; then
+                echo "::error::tag ${one}/${version} already exists"
+                exit 1
+              fi
+            done
           fi
 
           case "$version" in
@@ -147,6 +179,7 @@ jobs:
             echo "version=$version"
             echo "tag=$tag"
             echo "kind=$kind"
+            echo "go_targets=$go_targets"
             echo "prerelease=$prerelease"
             echo "dry_run=$dry_run"
             echo "publish_crates_io=$publish_crates_io"
@@ -156,7 +189,8 @@ jobs:
             echo "### Release plan"
             echo "- Mode: \`$mode\`"
             echo "- Target: \`$target\` ($kind)"
-            echo "- Tag: \`$tag\`"
+            echo "- Version: \`$version\`"
+            echo "- Go targets: \`$go_targets\`"
             echo "- Dry run: \`$dry_run\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -166,6 +200,10 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJson(needs.plan.outputs.go_targets) }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -178,7 +216,7 @@ jobs:
           cache-dependency-path: 'go/**/go.sum'
       - name: validate Go module
         env:
-          TARGET: ${{ needs.plan.outputs.target }}
+          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
           test -f "$TARGET/go.mod"
@@ -192,8 +230,9 @@ jobs:
           esac
       - name: vet and test target module
         env:
-          TARGET: ${{ needs.plan.outputs.target }}
+          TARGET: ${{ matrix.target }}
           GOWORK: 'off'
+          GOPRIVATE: 'github.com/xraph/langs/*'
         run: |
           set -euo pipefail
           go vet -C "$TARGET" ./...
@@ -203,12 +242,12 @@ jobs:
           fi
       - name: build release notes
         env:
-          TARGET: ${{ needs.plan.outputs.target }}
+          TARGET: ${{ matrix.target }}
           VERSION: ${{ needs.plan.outputs.version }}
-          TAG: ${{ needs.plan.outputs.tag }}
         run: |
           set -euo pipefail
-          prev=$(git tag --list "${TARGET}/v*" --sort=-v:refname | grep -Fxv "$TAG" | head -n 1 || true)
+          tag="${TARGET}/${VERSION}"
+          prev=$(git tag --list "${TARGET}/v*" --sort=-v:refname | grep -Fxv "$tag" | head -n 1 || true)
           range="${prev:+$prev..}HEAD"
           {
             echo "## $TARGET $VERSION"
@@ -238,37 +277,147 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MODE: ${{ needs.plan.outputs.mode }}
-          TARGET: ${{ needs.plan.outputs.target }}
+          TARGET: ${{ matrix.target }}
           VERSION: ${{ needs.plan.outputs.version }}
-          TAG: ${{ needs.plan.outputs.tag }}
           PRERELEASE: ${{ needs.plan.outputs.prerelease }}
         run: |
           set -euo pipefail
+          tag="${TARGET}/${VERSION}"
           if [ "$MODE" = "dispatch" ]; then
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git tag -a "$TAG" -m "Release $TAG"
-            git push origin "refs/tags/$TAG"
+            git tag -a "$tag" -m "Release $tag"
+            git push origin "refs/tags/$tag"
           fi
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "release $TAG already exists; skipping creation"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "release $tag already exists; skipping creation"
           else
-            args=(--title "$TAG" --notes-file /tmp/release-notes.md)
+            args=(--title "$tag" --notes-file /tmp/release-notes.md)
             if [ "$PRERELEASE" = "true" ]; then
               args+=(--prerelease)
             fi
-            gh release create "$TAG" "${args[@]}"
+            gh release create "$tag" "${args[@]}"
           fi
       - name: warm Go module proxy
         if: needs.plan.outputs.dry_run != 'true'
         env:
-          TARGET: ${{ needs.plan.outputs.target }}
+          TARGET: ${{ matrix.target }}
           VERSION: ${{ needs.plan.outputs.version }}
+          GOPROXY: 'https://proxy.golang.org'
+          GOPRIVATE: ''
         run: |
           set -euo pipefail
           mod="github.com/xraph/langs/${TARGET}@${VERSION}"
-          if ! GOPROXY=https://proxy.golang.org go list -m "$mod" >/dev/null 2>&1; then
-            echo "::warning::could not warm proxy.golang.org for $mod (expected for private repositories)"
+          if ! go list -m "$mod" >/dev/null 2>&1; then
+            echo "::warning::could not warm proxy.golang.org for $mod (expected for private repositories or CDN delay)"
+          fi
+
+  bump-go-deps:
+    needs: [plan, release-go]
+    if: needs.plan.outputs.kind == 'go' && needs.plan.outputs.dry_run != 'true'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: bump-go-deps-${{ github.repository }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+          fetch-tags: true
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.3'
+          cache-dependency-path: 'go/**/go.sum'
+      - name: update internal Go module dependencies
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GOPRIVATE: 'github.com/xraph/langs/*'
+        run: |
+          set -euo pipefail
+          git fetch origin --tags --force
+          git checkout -B chore/update-go-deps origin/main
+
+          base_modules=("go/langserver" "go/dtl" "go/dql")
+          dep_modules=("go/dtl/cmd/dtl-lsp" "go/dql/cmd/dql-lsp")
+
+          summary=""
+          for base in "${base_modules[@]}"; do
+            latest_tag=$(git tag --list "${base}/v*" --sort=-v:refname | head -n 1 || true)
+            if [ -z "$latest_tag" ]; then
+              echo "no tag found yet for $base; skipping"
+              continue
+            fi
+            ver="${latest_tag##*/}"
+            mod="github.com/xraph/langs/${base}"
+            for dep in "${dep_modules[@]}"; do
+              if grep -Eq "[[:space:]]${mod}[[:space:]]" "$dep/go.mod"; then
+                cur=$(awk -v m="$mod" '$1 == m { print $2; exit }' "$dep/go.mod")
+                if [ "$cur" != "$ver" ]; then
+                  echo "updating $dep: $mod $cur -> $ver"
+                  go mod edit -C "$dep" -require="${mod}@${ver}"
+                  summary="${summary}- \`${dep}/go.mod\`: \`${mod}\` \`${cur}\` -> \`${ver}\`"$'\n'
+                fi
+              fi
+            done
+          done
+
+          for dep in "${dep_modules[@]}"; do
+            if grep -Eq 'github\.com/xraph/langs/go/[^[:space:]]+[[:space:]]+v0\.0\.0' "$dep/go.mod"; then
+              echo "$dep still has v0.0.0 placeholder requirements; deferring tidy/test until all dependencies are tagged"
+            else
+              echo "tidying and testing $dep with GOWORK=off"
+              GOWORK=off go mod tidy -C "$dep"
+              GOWORK=off go vet -C "$dep" ./...
+              GOWORK=off go test -C "$dep" -race ./...
+            fi
+          done
+
+          for base in "${base_modules[@]}"; do
+            mod="github.com/xraph/langs/${base}"
+            if ! find go -name go.mod -not -path 'go/dtl/benchmarks/go.mod' -exec grep -Eq "[[:space:]]${mod}[[:space:]]+v0\\.0\\.0" {} +; then
+              if grep -Eq "${mod}[[:space:]]+v0\\.0\\.0[[:space:]]+=>" go/go.work; then
+                echo "dropping obsolete replace for $mod@v0.0.0 from go/go.work"
+                go work edit -dropreplace="${mod}@v0.0.0" go/go.work
+                summary="${summary}- \`go/go.work\`: drop \`replace ${mod} v0.0.0\`"$'\n'
+              fi
+            fi
+          done
+
+          echo "testing LSP modules in workspace mode"
+          go test -C go/dtl/cmd/dtl-lsp -race ./...
+          go test -C go/dql/cmd/dql-lsp -race ./...
+
+          if [ -z "$(git status --porcelain -- go)" ]; then
+            echo "no Go dependency updates needed"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A go
+          git commit -m "go: update internal Go module dependencies"
+          git push --force-with-lease origin chore/update-go-deps
+
+          {
+            echo "Updates internal Go module dependencies after release:"
+            echo
+            if [ -n "$summary" ]; then
+              printf '%s\n' "$summary"
+            else
+              echo "- Updated Go module checksums/workspace metadata."
+            fi
+          } > /tmp/deps-pr-body.md
+
+          existing_pr=$(gh pr list --head chore/update-go-deps --base main --state open --json number --jq '.[0].number // empty')
+          if [ -n "$existing_pr" ]; then
+            gh pr edit "$existing_pr" --title "go: update internal Go module dependencies" --body-file /tmp/deps-pr-body.md
+            echo "updated PR #$existing_pr"
+          else
+            gh pr create --base main --head chore/update-go-deps --title "go: update internal Go module dependencies" --body-file /tmp/deps-pr-body.md
           fi
 
   release-rust:
@@ -344,13 +493,7 @@ jobs:
               echo "Changes in \`$TARGET\`:"
             fi
             echo
-            pathspecs=("$TARGET")
-            case "$TARGET" in
-              go/dtl | go/dql)
-                pathspecs+=(":!$TARGET/cmd/*")
-                ;;
-            esac
-            notes=$(git log --no-merges --pretty=format:'- %s (%h)' "$range" -- "${pathspecs[@]}")
+            notes=$(git log --no-merges --pretty=format:'- %s (%h)' "$range" -- "$TARGET")
             if [ -n "$notes" ]; then
               printf '%s\n' "$notes"
             else
