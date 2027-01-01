@@ -665,70 +665,72 @@ impl TextWriter {
                         }
                     }
                 }
-                PipeWork::Stage(st) => match &st.step {
-                    Step::Intersect { sources, by } => {
-                        if !by.is_empty() {
-                            work.push(PipeWork::NamesClause(" by ", by));
-                        }
-                        for (i, src) in sources.iter().enumerate().rev() {
-                            work.push(PipeWork::EnterPipe(src));
-                            if i > 0 {
-                                work.push(PipeWork::Raw(", "));
-                            }
-                        }
-                        work.push(PipeWork::Raw("intersect "));
-                        work.push(PipeWork::StagePrefix(st));
-                    }
-                    Step::Except { left, right, by } => {
-                        if !by.is_empty() {
-                            work.push(PipeWork::NamesClause(" by ", by));
-                        }
-                        work.push(PipeWork::EnterPipe(right));
-                        work.push(PipeWork::Raw(", "));
-                        work.push(PipeWork::EnterPipe(left));
-                        work.push(PipeWork::Raw("except "));
-                        work.push(PipeWork::StagePrefix(st));
-                    }
-                    Step::Merge { sources } => {
-                        for (i, src) in sources.iter().enumerate().rev() {
-                            work.push(PipeWork::EnterPipe(src));
-                            if i > 0 {
-                                work.push(PipeWork::Raw(", "));
-                            }
-                        }
-                        work.push(PipeWork::Raw("merge "));
-                        work.push(PipeWork::StagePrefix(st));
-                    }
-                    Step::Branch {
-                        when,
-                        then_pipe,
-                        else_pipe,
-                    } => {
-                        if !else_pipe.is_empty() {
-                            work.push(PipeWork::EnterPipe(else_pipe));
-                            work.push(PipeWork::Raw(" else "));
-                        }
-                        work.push(PipeWork::EnterPipe(then_pipe));
-                        self.write_stage_prefix(st);
-                        self.out.push_str("branch ");
-                        self.write_raw(&when.source);
-                        self.out.push_str(" then ");
-                    }
-                    _ => {
-                        self.write_stage_prefix(st);
-                        self.write_leaf_step(&st.step);
-                    }
-                },
+                PipeWork::Stage(st) => {
+                    self.write_stage_step(st, &mut work);
+                }
             }
         }
     }
 
     #[allow(
         clippy::too_many_lines,
-        reason = "single exhaustive dispatch over all 45 leaf Step variants avoids dead fallback arms"
+        reason = "single exhaustive dispatch over all 49 Step variants avoids dead fallback arms"
     )]
-    fn write_leaf_step(&mut self, step: &Step) {
-        match step {
+    fn write_stage_step<'a>(&mut self, st: &'a Stage, work: &mut Vec<PipeWork<'a>>) {
+        if !matches!(
+            &st.step,
+            Step::Intersect { .. } | Step::Except { .. } | Step::Merge { .. }
+        ) {
+            self.write_stage_prefix(st);
+        }
+        match &st.step {
+            Step::Intersect { sources, by } => {
+                if !by.is_empty() {
+                    work.push(PipeWork::NamesClause(" by ", by));
+                }
+                for (i, src) in sources.iter().enumerate().rev() {
+                    work.push(PipeWork::EnterPipe(src));
+                    if i > 0 {
+                        work.push(PipeWork::Raw(", "));
+                    }
+                }
+                work.push(PipeWork::Raw("intersect "));
+                work.push(PipeWork::StagePrefix(st));
+            }
+            Step::Except { left, right, by } => {
+                if !by.is_empty() {
+                    work.push(PipeWork::NamesClause(" by ", by));
+                }
+                work.push(PipeWork::EnterPipe(right));
+                work.push(PipeWork::Raw(", "));
+                work.push(PipeWork::EnterPipe(left));
+                work.push(PipeWork::Raw("except "));
+                work.push(PipeWork::StagePrefix(st));
+            }
+            Step::Merge { sources } => {
+                for (i, src) in sources.iter().enumerate().rev() {
+                    work.push(PipeWork::EnterPipe(src));
+                    if i > 0 {
+                        work.push(PipeWork::Raw(", "));
+                    }
+                }
+                work.push(PipeWork::Raw("merge "));
+                work.push(PipeWork::StagePrefix(st));
+            }
+            Step::Branch {
+                when,
+                then_pipe,
+                else_pipe,
+            } => {
+                if !else_pipe.is_empty() {
+                    work.push(PipeWork::EnterPipe(else_pipe));
+                    work.push(PipeWork::Raw(" else "));
+                }
+                work.push(PipeWork::EnterPipe(then_pipe));
+                self.out.push_str("branch ");
+                self.write_raw(&when.source);
+                self.out.push_str(" then ");
+            }
             Step::Filter { filter } => {
                 self.out.push_str("where ");
                 self.write_condition(filter);
@@ -1562,10 +1564,6 @@ impl TextWriter {
                     self.write_names(columns);
                 }
             }
-            Step::Intersect { .. }
-            | Step::Except { .. }
-            | Step::Merge { .. }
-            | Step::Branch { .. } => {}
         }
     }
 

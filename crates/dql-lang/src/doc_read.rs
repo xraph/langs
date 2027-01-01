@@ -3594,17 +3594,14 @@ impl Reader {
 
 pub(crate) fn decode_with_doc_reader<T>(
     f: impl FnOnce(&mut Reader) -> Result<T, ()>,
-) -> Result<T, (ErrorKind, String)> {
+) -> Result<T, Vec<DqlError>> {
     let mut reader = Reader::new(&DocLimits::CRATE, UnknownKeyPolicy::Error);
-    match f(&mut reader) {
-        Ok(val) if reader.errors.is_empty() => Ok(val),
-        _ => {
-            let err = reader.errors.into_iter().next().unwrap_or_else(|| {
-                *make_err(ErrorKind::BadDocument, None, "invalid embedded value")
-            });
-            Err((err.kind, err.message))
-        }
+    if let Ok(val) = f(&mut reader)
+        && reader.errors.is_empty()
+    {
+        return Ok(val);
     }
+    Err(reader.errors)
 }
 
 pub(crate) fn parse_param_type_str(s: &str) -> Option<ParamType> {

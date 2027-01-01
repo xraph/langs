@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::doc_read::{
-    decode_with_doc_reader, doc_to_literal, is_valid_ident, parse_param_name, parse_param_type_str,
+    Reader, decode_with_doc_reader, doc_to_literal, is_valid_ident, parse_param_name,
+    parse_param_type_str,
 };
 use crate::doc_write::DocBuilder;
 use crate::error::{DqlError, ErrorKind, Place, Span, Warning};
@@ -120,19 +121,27 @@ fn is_boundary_kind(kind: &TokKind<'_>) -> bool {
     matches!(kind, TokKind::Eof | TokKind::Op("|" | ")"))
 }
 
-fn missing_or_unexpected(kind: &TokKind<'_>, span: Span, msg: &'static str) -> DqlError {
+fn missing_or_unexpected(
+    kind: &TokKind<'_>,
+    span: Span,
+    msg: &'static str,
+) -> Option<Box<DqlError>> {
     let ek = if is_boundary_kind(kind) {
         ErrorKind::Missing
     } else {
         ErrorKind::Unexpected
     };
-    make_err(ek, span, msg)
+    err_box(ek, span, msg)
 }
 
-type ParseRes<T> = Result<T, Box<DqlError>>;
+type ParseRes<T> = Result<T, Option<Box<DqlError>>>;
 
-fn err_box(kind: ErrorKind, span: Span, message: &str) -> Box<DqlError> {
-    Box::new(make_err(kind, span, message))
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "matches ParseRes error channel where None means errors were already pushed"
+)]
+fn err_box(kind: ErrorKind, span: Span, message: &str) -> Option<Box<DqlError>> {
+    Some(Box::new(make_err(kind, span, message)))
 }
 
 struct Parser<'a> {
@@ -223,12 +232,32 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn bad_cur(&mut self, msg: &'static str) -> Box<DqlError> {
+    fn push_opt_err(&mut self, err: Option<Box<DqlError>>) {
+        if let Some(e) = err {
+            self.push_err(*e);
+        }
+    }
+
+    fn decode_doc<T>(
+        &mut self,
+        span: Span,
+        f: impl FnOnce(&mut Reader) -> Result<T, ()>,
+    ) -> ParseRes<T> {
+        decode_with_doc_reader(f).map_err(|errs| {
+            for mut err in errs {
+                err.at = Some(Place::Text(span));
+                self.push_err(err);
+            }
+            None
+        })
+    }
+
+    fn bad_cur(&mut self, msg: &'static str) -> Option<Box<DqlError>> {
         let tok = self.peek(0);
         if let TokKind::Err(kind, lmsg) = tok.kind {
             return err_box(kind, tok.span, lmsg);
         }
-        Box::new(missing_or_unexpected(&tok.kind, tok.span, msg))
+        missing_or_unexpected(&tok.kind, tok.span, msg)
     }
 
     fn is_op(&mut self, op: &str) -> bool {
@@ -305,14 +334,14 @@ impl<'a> Parser<'a> {
         let mut options = PlanOptions::default();
 
         if let Err(err) = self.parse_headers(&mut params, &mut given, &mut options) {
-            self.push_err(*err);
+            self.push_opt_err(err);
             return Err(self.errors.clone());
         }
 
         let head = match self.parse_head() {
             Ok(h) => h,
             Err(err) => {
-                self.push_err(*err);
+                self.push_opt_err(err);
                 return Err(self.errors.clone());
             }
         };
@@ -320,7 +349,7 @@ impl<'a> Parser<'a> {
         let mut pipe = Vec::new();
         if !matches!(self.peek(0).kind, TokKind::Eof) && !self.is_op("|") {
             let err = self.bad_cur("unexpected text after query head");
-            self.push_err(*err);
+            self.push_opt_err(err);
             self.recover_to_pipe();
         }
         while self.eat_op("|") {
@@ -328,7 +357,7 @@ impl<'a> Parser<'a> {
                 Ok(stage) => {
                     if !matches!(self.peek(0).kind, TokKind::Eof) && !self.is_op("|") {
                         let err = self.bad_cur("unexpected trailing text in step");
-                        self.push_err(*err);
+                        self.push_opt_err(err);
                         if self.errors.len() >= MAX_ERRORS {
                             return Err(self.errors.clone());
                         }
@@ -338,7 +367,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 Err(err) => {
-                    self.push_err(*err);
+                    self.push_opt_err(err);
                     if self.errors.len() >= MAX_ERRORS {
                         return Err(self.errors.clone());
                     }
@@ -348,7 +377,7 @@ impl<'a> Parser<'a> {
         }
         if !matches!(self.peek(0).kind, TokKind::Eof) {
             let err = self.bad_cur("unexpected trailing text");
-            self.push_err(*err);
+            self.push_opt_err(err);
         }
 
         if !self.errors.is_empty() {
@@ -396,11 +425,11 @@ impl<'a> Parser<'a> {
     fn parse_param_header(&mut self) -> ParseRes<ParamDecl> {
         let tok = self.next_checked()?;
         let TokKind::Word(raw_word) = tok.kind else {
-            return Err(Box::new(missing_or_unexpected(
+            return Err(missing_or_unexpected(
                 &tok.kind,
                 tok.span,
                 "expected parameter name",
-            )));
+            ));
         };
         let name = if let Some(colon_idx) = raw_word.find(':') {
             let head = &raw_word[..colon_idx];
@@ -459,25 +488,24 @@ impl<'a> Parser<'a> {
                 }
             },
             "viz" => {
-                let viz = decode_with_doc_reader(|r| r.parse_viz(&val, "/viz"))
-                    .map_err(|(k, m)| err_box(k, opt_span, &m))?;
+                let viz = self.decode_doc(opt_span, |r| r.parse_viz(&val, "/viz"))?;
                 options.viz = Some(viz);
             }
             "expand" => {
-                let exp = decode_with_doc_reader(|r| r.parse_expand_opt(Some(&val), "/expand"))
-                    .map_err(|(k, m)| err_box(k, opt_span, &m))?;
+                let exp =
+                    self.decode_doc(opt_span, |r| r.parse_expand_opt(Some(&val), "/expand"))?;
                 options.expand = exp;
             }
             "withformulas" => {
-                let wf =
-                    decode_with_doc_reader(|r| r.opt_flag_or_list(Some(&val), "/withFormulas"))
-                        .map_err(|(k, m)| err_box(k, opt_span, &m))?;
+                let wf = self.decode_doc(opt_span, |r| {
+                    r.opt_flag_or_list(Some(&val), "/withFormulas")
+                })?;
                 options.with_formulas = wf;
             }
             "withfunctions" => {
-                let wf =
-                    decode_with_doc_reader(|r| r.opt_flag_or_list(Some(&val), "/withFunctions"))
-                        .map_err(|(k, m)| err_box(k, opt_span, &m))?;
+                let wf = self.decode_doc(opt_span, |r| {
+                    r.opt_flag_or_list(Some(&val), "/withFunctions")
+                })?;
                 options.with_functions = wf;
             }
             "omitpipestats" => match val {
@@ -634,7 +662,7 @@ impl<'a> Parser<'a> {
         match tok.kind {
             TokKind::Word(s) | TokKind::Str(s) => Ok(s.to_string()),
             TokKind::Lit(s) => Ok(s),
-            _ => Err(Box::new(missing_or_unexpected(&tok.kind, tok.span, msg))),
+            _ => Err(missing_or_unexpected(&tok.kind, tok.span, msg)),
         }
     }
 
@@ -643,7 +671,7 @@ impl<'a> Parser<'a> {
         match tok.kind {
             TokKind::Word(s) | TokKind::Str(s) | TokKind::Raw(s) => Ok((s.to_string(), tok.span)),
             TokKind::Lit(s) => Ok((s, tok.span)),
-            _ => Err(Box::new(missing_or_unexpected(&tok.kind, tok.span, msg))),
+            _ => Err(missing_or_unexpected(&tok.kind, tok.span, msg)),
         }
     }
 
@@ -671,21 +699,21 @@ impl<'a> Parser<'a> {
                 "invalid stage identifier",
             ));
         }
-        Err(Box::new(missing_or_unexpected(
+        Err(missing_or_unexpected(
             &tok.kind,
             tok.span,
             "expected stage identifier",
-        )))
+        ))
     }
 
     fn parse_raw(&mut self) -> ParseRes<Expr> {
         let tok = self.next_checked()?;
         let TokKind::Raw(src) = tok.kind else {
-            return Err(Box::new(missing_or_unexpected(
+            return Err(missing_or_unexpected(
                 &tok.kind,
                 tok.span,
                 "expected backtick expression",
-            )));
+            ));
         };
         if src.trim().is_empty() {
             return Err(err_box(
@@ -705,11 +733,11 @@ impl<'a> Parser<'a> {
         match tok.kind {
             TokKind::Param(p) => Ok(ParamOr::Param(p.to_string())),
             TokKind::Int(n) => Ok(ParamOr::Value(n)),
-            _ => Err(Box::new(missing_or_unexpected(
+            _ => Err(missing_or_unexpected(
                 &tok.kind,
                 tok.span,
                 "expected integer or parameter",
-            ))),
+            )),
         }
     }
 
@@ -726,11 +754,11 @@ impl<'a> Parser<'a> {
                 let val = n as f64;
                 Ok(ParamOr::Value(val))
             }
-            _ => Err(Box::new(missing_or_unexpected(
+            _ => Err(missing_or_unexpected(
                 &tok.kind,
                 tok.span,
                 "expected number or parameter",
-            ))),
+            )),
         }
     }
 
@@ -746,11 +774,11 @@ impl<'a> Parser<'a> {
                 }
             }
             TokKind::Lit(s) => Ok(ParamOr::Value(s)),
-            _ => Err(Box::new(missing_or_unexpected(
+            _ => Err(missing_or_unexpected(
                 &tok.kind,
                 tok.span,
                 "expected text or parameter",
-            ))),
+            )),
         }
     }
 
@@ -1136,11 +1164,11 @@ impl<'a> Parser<'a> {
         };
         let tok = self.next_checked()?;
         let TokKind::Word(step_word) = tok.kind else {
-            return Err(Box::new(missing_or_unexpected(
+            return Err(missing_or_unexpected(
                 &tok.kind,
                 tok.span,
                 "expected step name",
-            )));
+            ));
         };
         let lower = step_word.to_ascii_lowercase();
         let hdr = PipeHdr {
@@ -1767,11 +1795,11 @@ impl<'a> Parser<'a> {
             self.need_word("method", "expected 'with' or 'method' in fillNulls")?;
             let tok = self.next_checked()?;
             let TokKind::Word(m) = tok.kind else {
-                return Err(Box::new(missing_or_unexpected(
+                return Err(missing_or_unexpected(
                     &tok.kind,
                     tok.span,
                     "expected fillNulls method name",
-                )));
+                ));
             };
             method = match m.to_ascii_lowercase().as_str() {
                 "value" => FillMethod::Value,
@@ -1787,12 +1815,7 @@ impl<'a> Parser<'a> {
                     ));
                 }
             };
-            if self.eat_word("value")
-                || (method == FillMethod::Value
-                    && !is_boundary_kind(&self.peek(0).kind)
-                    && !self.is_word("partitionby")
-                    && !self.is_word("orderby"))
-            {
+            if self.eat_word("value") {
                 value = Some(self.parse_value_operand(true)?);
             }
         }
@@ -2504,8 +2527,9 @@ impl<'a> Parser<'a> {
             }
         }
         let args = if let Some((doc, args_span)) = raw_args {
-            decode_with_doc_reader(|r| r.parse_call_args(&doc, literal_args, "/args"))
-                .map_err(|(k, m)| err_box(k, args_span, &m))?
+            self.decode_doc(args_span, |r| {
+                r.parse_call_args(&doc, literal_args, "/args")
+            })?
         } else {
             Vec::new()
         };
@@ -2803,8 +2827,7 @@ impl<'a> Parser<'a> {
         if self.is_op("[") {
             let span = self.next().span;
             let doc = self.parse_json_at(span, false)?;
-            let input = decode_with_doc_reader(|r| r.parse_rows_input(&doc, "/rows"))
-                .map_err(|(k, m)| err_box(k, span, &m))?;
+            let input = self.decode_doc(span, |r| r.parse_rows_input(&doc, "/rows"))?;
             return Ok(Step::Rows { input });
         }
         Err(self.bad_cur("expected row list or parameter in rows"))
