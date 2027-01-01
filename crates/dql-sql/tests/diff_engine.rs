@@ -3397,3 +3397,11 @@ fn mutant_kill_compare_query_sets_meaning_match() {
     assert_eq!(q_mismatch.meaning_match, Some(false));
     assert_eq!(q_mismatch.classification, DiffKind::Unexpected);
 }
+
+#[test]
+fn mutant_kill_backtick_disables_json_key_exemption() {
+    assert_eq!(
+        redact_query_snippet(r#"source asset | where `{"k": "SECRET"}`"#),
+        r#"source asset | where `{"<redacted>": "<redacted>"}`"#
+    );
+}
