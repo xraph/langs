@@ -131,9 +131,7 @@ fn detect_dtl_format(language_id: &str, text: &str) -> DocFormat {
 fn first_dtl_ident(text: &str) -> Option<&str> {
     let mut i = 0usize;
     let bytes = text.as_bytes();
-    while i < bytes.len() {
-        let rest = &text[i..];
-        let ch = rest.chars().next()?;
+    while let Some(ch) = text[i..].chars().next() {
         if ch.is_whitespace() {
             i += ch.len_utf8();
         } else if bytes.get(i..i + 2) == Some(b"--") {
@@ -674,22 +672,11 @@ fn dql_error_diagnostic(
     err: &dql_lang::DqlError,
     redact: bool,
 ) -> Diagnostic {
-    let mut message = if redact {
+    let message = if redact {
         err.kind.name().to_string()
     } else {
-        let mut msg = err.message.clone();
-        if let Some(sugg) = &err.suggestion {
-            msg.push_str(" (");
-            msg.push_str(sugg);
-            msg.push(')');
-        }
-        msg
+        err.message.clone()
     };
-    if let Some(dtl) = &err.dtl {
-        message.push_str(" [dtl: ");
-        message.push_str(dtl);
-        message.push(']');
-    }
     Diagnostic {
         range: dql_place_range(idx, text, err.at.as_ref()),
         severity: DiagnosticSeverity::Error,

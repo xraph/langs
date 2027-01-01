@@ -60,8 +60,8 @@ fn io_err(err: &io::Error) -> RpcError {
     rpc_err(RpcErrorKind::Io, err.to_string())
 }
 
-fn read_from_buf<R: BufRead, T>(
-    reader: &mut R,
+fn read_from_buf<T>(
+    reader: &mut dyn BufRead,
     f: impl FnOnce(&[u8]) -> (usize, T),
 ) -> Result<T, RpcError> {
     loop {
@@ -83,7 +83,7 @@ enum LineStep {
     TooLong,
 }
 
-fn read_header_line<R: BufRead>(reader: &mut R) -> Result<Option<Vec<u8>>, RpcError> {
+fn read_header_line(reader: &mut dyn BufRead) -> Result<Option<Vec<u8>>, RpcError> {
     let mut line = Vec::new();
     loop {
         let step = read_from_buf(reader, |buf| {
@@ -166,6 +166,10 @@ pub fn read_frame<R: BufRead>(
     reader: &mut R,
     max_bytes: usize,
 ) -> Result<Option<String>, RpcError> {
+    read_frame_dyn(reader, max_bytes)
+}
+
+fn read_frame_dyn(reader: &mut dyn BufRead, max_bytes: usize) -> Result<Option<String>, RpcError> {
     let mut content_length: Option<usize> = None;
     let mut seen_content_type = false;
     let mut header_count = 0usize;
@@ -230,7 +234,7 @@ pub fn read_frame<R: BufRead>(
         ));
     }
 
-    let mut body = Vec::with_capacity(len);
+    let mut body = Vec::with_capacity(len.min(64 * 1024));
     while body.len() < len {
         let got_bytes = read_from_buf(reader, |buf| {
             if buf.is_empty() {
@@ -255,6 +259,10 @@ pub fn read_frame<R: BufRead>(
 
 /// Writes one `Content-Length`-framed LSP message.
 pub fn write_frame<W: Write>(writer: &mut W, payload: &str) -> Result<(), RpcError> {
+    write_frame_dyn(writer, payload)
+}
+
+fn write_frame_dyn(writer: &mut dyn Write, payload: &str) -> Result<(), RpcError> {
     let frame = format!("Content-Length: {}\r\n\r\n{payload}", payload.len());
     writer.write_all(frame.as_bytes()).map_err(|e| io_err(&e))?;
     writer.flush().map_err(|e| io_err(&e))
@@ -267,9 +275,9 @@ pub fn run_stdio(mode: LanguageMode) -> Result<u8, RpcError> {
     let mut reader = stdin.lock();
     let mut writer = stdout.lock();
     let mut server = Server::new(mode, WorkspaceContext::default());
-    while let Some(payload) = read_frame(&mut reader, server.frame_limit())? {
+    while let Some(payload) = read_frame_dyn(&mut reader, server.frame_limit())? {
         for out in server.handle_message(&payload) {
-            write_frame(&mut writer, &out)?;
+            write_frame_dyn(&mut writer, &out)?;
         }
         if let Some(code) = server.exit_code() {
             return Ok(code);
@@ -415,13 +423,13 @@ impl<'a> JsonParser<'a> {
     fn parse_string(&mut self) -> Result<String, ()> {
         self.expect_byte(b'"')?;
         let mut out = String::new();
-        while let Some(b) = self.peek() {
-            match b {
-                b'"' => {
+        while let Some(ch) = self.input[self.pos..].chars().next() {
+            match ch {
+                '"' => {
                     self.pos += 1;
                     return Ok(out);
                 }
-                b'\\' => {
+                '\\' => {
                     self.pos += 1;
                     let esc = self.peek().ok_or(())?;
                     self.pos += 1;
@@ -449,7 +457,7 @@ impl<'a> JsonParser<'a> {
                                 let scalar = 0x1_0000
                                     + ((u32::from(code) - 0xD800) << 10)
                                     + (u32::from(low) - 0xDC00);
-                                out.push(char::from_u32(scalar).ok_or(())?);
+                                out.extend(char::from_u32(scalar));
                             } else {
                                 out.push(char::from_u32(u32::from(code)).ok_or(())?);
                             }
@@ -457,9 +465,8 @@ impl<'a> JsonParser<'a> {
                         _ => return Err(()),
                     }
                 }
-                0..0x20 => return Err(()),
+                '\0'..'\u{0020}' => return Err(()),
                 _ => {
-                    let ch = self.input[self.pos..].chars().next().ok_or(())?;
                     self.pos += ch.len_utf8();
                     out.push(ch);
                 }

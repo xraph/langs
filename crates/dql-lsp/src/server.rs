@@ -333,16 +333,22 @@ fn is_known_notification(method: &str) -> bool {
     )
 }
 
-fn extract_uri(params: Option<&JsonValue>) -> Option<&str> {
-    params?
+fn extract_params_and_uri(params: Option<&JsonValue>) -> Option<(&JsonValue, &str)> {
+    let p = params?;
+    let uri = p
         .get("textDocument")?
         .get("uri")
-        .and_then(JsonValue::as_str)
+        .and_then(JsonValue::as_str)?;
+    Some((p, uri))
+}
+
+fn extract_uri(params: Option<&JsonValue>) -> Option<&str> {
+    extract_params_and_uri(params).map(|(_, uri)| uri)
 }
 
 fn extract_uri_and_pos(params: Option<&JsonValue>) -> Option<(&str, LspPosition)> {
-    let uri = extract_uri(params)?;
-    let pos = params?.get("position")?;
+    let (p, uri) = extract_params_and_uri(params)?;
+    let pos = p.get("position")?;
     let line = u32::try_from(pos.get("line")?.as_i64()?).ok()?;
     let character = u32::try_from(pos.get("character")?.as_i64()?).ok()?;
     Some((uri, LspPosition { line, character }))
