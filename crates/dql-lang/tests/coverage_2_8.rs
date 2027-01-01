@@ -171,13 +171,12 @@ fn classic_select_aliases_and_errors() {
         r#"{
             "from": "orders",
             "join": [{"dataset": "users", "alias": "u", "type": "left", "on": {"left": "user_id", "right": "id"}}],
-            "select": ["u.name", "u.email", "u_name", {"expr": "u.name + u_name", "as": "both"}]
+            "select": ["u.name", {"field": "u.email", "as": "em"}, "u.email", "u_name", {"expr": "u.name + u_name", "as": "both"}]
         }"#,
     )
     .expect("classic select with rename collision");
     assert!(
         matches!(&rename_hit.plan.pipe[2].step, Step::Rename { map } if map == &[
-            ("u_name".to_string(), "name".to_string()),
             ("u_email".to_string(), "email".to_string()),
         ])
     );
@@ -185,10 +184,11 @@ fn classic_select_aliases_and_errors() {
         &rename_hit.plan.pipe[3].step,
         Step::Project {
             spec: ProjectSpec::Select(items),
-        } if matches!(&items[0], SelectItem::Field { field, alias: None } if field == "name")
-            && matches!(&items[1], SelectItem::Field { field, alias: None } if field == "email")
-            && matches!(&items[2], SelectItem::Field { field, alias: None } if field == "name")
-            && matches!(&items[3], SelectItem::Expr { expr, .. } if expr.source == "name + name")
+        } if matches!(&items[0], SelectItem::Field { field, alias: Some(a) } if field == "u_name" && a == "name")
+            && matches!(&items[1], SelectItem::Field { field, alias: Some(a) } if field == "email" && a == "em")
+            && matches!(&items[2], SelectItem::Field { field, alias: None } if field == "email")
+            && matches!(&items[3], SelectItem::Field { field, alias: None } if field == "u_name")
+            && matches!(&items[4], SelectItem::Expr { expr, .. } if expr.source == "u_name + u_name")
     ));
 
     // Classic validation errors.
