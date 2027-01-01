@@ -1958,7 +1958,13 @@ fn mutation_kills_format() {
         "[ab [ ]]"
     );
     assert_err_kind(
-        format_value(&arr(vec![s("ab"), obj(vec![("a", Value::Function(f))])]), 9),
+        format_value(
+            &arr(vec![
+                s("ab"),
+                obj(vec![("", Value::Function(f)), ("b", Value::Int(1))]),
+            ]),
+            10,
+        ),
         RuntimeErrorKind::LimitSize,
     );
 }
