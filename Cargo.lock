@@ -25,6 +25,9 @@ dependencies = [
 [[package]]
 name = "dql-sql"
 version = "0.0.0"
+dependencies = [
+ "dql-lang",
+]
 
 [[package]]
 name = "dtl-lang"
