@@ -684,7 +684,7 @@ fn all_other_53_spec_files_and_all_39_stops_at_reading_cases() {
 
 #[test]
 fn utf8_multibyte_span_accuracy() {
-    let err_input = "source asset\r\n| where é中😀 == 1\n| where a = 2";
+    let err_input = "source asset\r\n| where é中α == 1\n| where a = 2";
     let errs = expect_err_kind(err_input, ErrorKind::UnknownOperator);
     let eq_off = err_input.find("= 2").unwrap();
     let (line, column) = line_col_at(err_input, eq_off);
@@ -698,7 +698,7 @@ fn utf8_multibyte_span_accuracy() {
         }))
     );
 
-    let name_err = "source asset | where é中😀 foo 1";
+    let name_err = "source asset | where é中α foo 1";
     let errs2 = expect_err_kind(name_err, ErrorKind::UnknownOperator);
     let foo_off = name_err.find("foo").unwrap();
     let (l2, c2) = line_col_at(name_err, foo_off);
@@ -711,6 +711,8 @@ fn utf8_multibyte_span_accuracy() {
             offset: foo_off,
         }))
     );
+
+    expect_err_kind("source asset | where é中😀 == 1", ErrorKind::Unexpected);
 
     let warn_input = "source asset\n| where name == \"é中😀\" -- 注释 | limit 1\n| select id";
     let got = expect_ok(warn_input);
@@ -1035,11 +1037,15 @@ fn bare_words_allowed_and_refused() {
         &fill.plan.pipe[0].step,
         Step::FillNulls { value: Some(Operand::BareWord(w)), .. } if w == "fallback"
     ));
-    let fill_m = expect_ok("source a | fillNulls x method value fallback");
+    let fill_m = expect_ok("source a | fillNulls x method value value fallback");
     assert!(matches!(
         &fill_m.plan.pipe[0].step,
         Step::FillNulls { value: Some(Operand::BareWord(w)), .. } if w == "fallback"
     ));
+    expect_err_kind(
+        "source a | fillNulls x method value fallback",
+        ErrorKind::Unexpected,
+    );
     let pivot = expect_ok("source a | pivot k, v for r fill zero");
     assert!(matches!(
         &pivot.plan.pipe[0].step,
@@ -1316,14 +1322,20 @@ fn error_privacy_q43() {
             ErrorKind::BareWord,
         ),
         (
-            format!(r#"source a | where x == "{secret}" -- {secret} | limit 1"#),
+            format!(r#"source a | where x == "{secret}" foo -- {secret} | limit 1"#),
             ErrorKind::Unexpected,
         ),
         (
-            format!(r#"given p = "{secret}"\nsource a | badword_{secret}"#),
+            format!("given p = \"{secret}\"\nsource a | badword_{secret}"),
             ErrorKind::UnknownStep,
         ),
     ];
+    let warned = expect_ok(&format!(
+        r#"source a | where x == "{secret}" -- {secret} | limit 1"#
+    ));
+    assert_eq!(warned.warnings.len(), 1);
+    assert_eq!(warned.warnings[0].kind, WarningKind::CommentHidesSteps);
+    assert!(!warned.warnings[0].message.contains(secret));
     for (input, kind) in cases {
         let errs = expect_err_kind(&input, kind);
         for err in &errs {
@@ -1647,4 +1659,723 @@ fn deep_invalid_nesting_on_one_mib_stack() {
         })
         .unwrap();
     handle.join().unwrap();
+}
+
+#[test]
+fn lexer_and_header_error_branches() {
+    // Bare '\r' increments line number without '\n'.
+    let cr_err = expect_err_kind("source a\r| where a = 1", ErrorKind::UnknownOperator);
+    assert_eq!(
+        cr_err[0].at,
+        Some(Place::Text(dql_lang::Span {
+            line: 2,
+            column: 11,
+            length: 1,
+            offset: 19,
+        }))
+    );
+
+    // Overflowing float literal returns BadNumber.
+    let overflow_float = format!("source a | where x == 1{}.0", "0".repeat(310));
+    expect_err_kind(&overflow_float, ErrorKind::BadNumber);
+
+    // '\r\n' inside single-quoted text stays intact and advances line count.
+    let sq_crlf = expect_err_kind(
+        "source a | where x == 'a\r\nb'\n| where y = 1",
+        ErrorKind::UnknownOperator,
+    );
+    assert_eq!(
+        sq_crlf[0].at.as_ref().map(|p| match p {
+            Place::Text(s) => s.line,
+            Place::Pointer(_) => 0,
+        }),
+        Some(3)
+    );
+    let sq_crlf_ok = expect_ok("source a | where x == 'a\r\nb'");
+    assert_eq!(
+        first_filter_value(&sq_crlf_ok.plan),
+        &Operand::Literal(Literal::Text("a\r\nb".to_string()))
+    );
+
+    // Invalid '\u' without '{' and escape inside skip_rest_of_sq.
+    expect_err_kind(r"source a | where x == '\u1234'", ErrorKind::BadEscape);
+    let skip_esc = expect_err_kind(
+        r"source a | where x == '\x\n' | where y = 1",
+        ErrorKind::BadEscape,
+    );
+    assert_eq!(skip_esc.len(), 2);
+    assert_eq!(skip_esc[1].kind, ErrorKind::UnknownOperator);
+
+    // Header and name edge cases and doc_read error forwarding.
+    expect_err_kind("param $1\nsource a", ErrorKind::Unexpected);
+    expect_err_kind("param 123\nsource a", ErrorKind::Unexpected);
+    let spaced_param = expect_ok("param x : string\nsource kg.rel(depth : 2)");
+    assert_eq!(spaced_param.plan.params[0].name, "x");
+    assert_eq!(spaced_param.plan.params[0].ty, ParamType::String);
+    expect_err_kind("source kg.rel(depth : 2, 1)", ErrorKind::Unexpected);
+
+    expect_err_kind("option projectId = 123\nsource a", ErrorKind::BadShape);
+    expect_err_kind(
+        "option omitPipeStats = \"yes\"\nsource a",
+        ErrorKind::BadShape,
+    );
+    expect_err_kind(
+        r#"option viz = {"type": 123}
+source a"#,
+        ErrorKind::BadShape,
+    );
+    expect_err_kind("option expand = 123\nsource a", ErrorKind::BadShape);
+    expect_err_kind("option withFormulas = 123\nsource a", ErrorKind::BadShape);
+    expect_err_kind("option withFunctions = 123\nsource a", ErrorKind::BadShape);
+    expect_err_kind(
+        r#"source a | callFunction f args {"a": {"$param": 1}}"#,
+        ErrorKind::BadShape,
+    );
+    expect_err_kind("source a | drop $1", ErrorKind::Unexpected);
+    expect_err_kind("source a | limit $1", ErrorKind::Unexpected);
+    expect_err_kind("source a | @a.b tap", ErrorKind::Unexpected);
+
+    // Error cap hit on trailing text and on multi-error decode_doc in step 20.
+    let mut trailing_20 = String::from("source a");
+    for _ in 0..21 {
+        trailing_20.push_str(" | limit 1 extra");
+    }
+    let errs_trail = read_text(&trailing_20, &TextLimits::CRATE).unwrap_err();
+    assert_eq!(errs_trail.len(), 20);
+    assert!(errs_trail.iter().all(|e| e.kind == ErrorKind::Unexpected));
+
+    let mut cap_decode = String::from("insert a");
+    for i in 0..19 {
+        cap_decode.push_str(&format!(" | bad_{i}"));
+    }
+    cap_decode.push_str(" | rows [1, 2]");
+    let errs_dec = read_text(&cap_decode, &TextLimits::CRATE).unwrap_err();
+    assert_eq!(errs_dec.len(), 20);
+    assert_eq!(errs_dec[19].kind, ErrorKind::BadShape);
+}
+
+#[test]
+fn step_clause_and_operand_error_branches() {
+    expect_err_kind(r#"source a | sample ratio "bad""#, ErrorKind::Unexpected);
+    let tb_param = expect_ok(r#"source a | timeBucket t by "$iv" as b"#);
+    assert!(matches!(
+        &tb_param.plan.pipe[0].step,
+        Step::TimeBucket {
+            interval: ParamOr::Param(p),
+            ..
+        } if p == "iv"
+    ));
+    expect_err_kind("source a | timeBucket t by 123 as b", ErrorKind::Unexpected);
+    expect_err_kind("source a | callFunction f args [1]", ErrorKind::Unexpected);
+
+    let asc = expect_ok("source a | sort x asc nulls first");
+    assert!(matches!(
+        &asc.plan.pipe[0].step,
+        Step::Sort { by }
+            if by[0].dir == dql_lang::SortDir::Asc
+                && by[0].nulls == Some(dql_lang::NullsOrder::First)
+    ));
+    expect_err_kind("source a | sort x nulls middle", ErrorKind::Unexpected);
+
+    expect_err_kind("source a | where x", ErrorKind::Missing);
+    expect_err_kind("source a | where x 1", ErrorKind::UnknownOperator);
+    expect_ok("source a | where x >= 1 and y <= 2 and z is_not_null");
+    expect_err_kind("source a | where x | limit 1", ErrorKind::Missing);
+    expect_err_kind("source a | where (x)", ErrorKind::Missing);
+    expect_err_kind("source a | where x in (1, 2", ErrorKind::Missing);
+
+    expect_err_kind("source a | merge (limit 1 foo)", ErrorKind::Unexpected);
+    expect_err_kind("source a | select except 1", ErrorKind::Unexpected);
+    let comp_sq = expect_ok("source a | compute x = 'abc'");
+    assert!(matches!(
+        &comp_sq.plan.pipe[0].step,
+        Step::Compute {
+            source: ComputeSource::Expr(e),
+            ..
+        } if e.source == "abc"
+    ));
+    expect_err_kind(
+        "source a | sheet x = `1` onError bogus",
+        ErrorKind::Unexpected,
+    );
+    expect_err_kind("source a | cast x to bogus", ErrorKind::Unexpected);
+    expect_err_kind("source a | cast x to int or bogus", ErrorKind::Unexpected);
+
+    let dn_star = expect_ok("source a | dropNulls *");
+    assert!(matches!(
+        &dn_star.plan.pipe[0].step,
+        Step::DropNulls { columns, any: true } if columns.is_empty()
+    ));
+    expect_err_kind("source a | fillNulls x method 123", ErrorKind::Unexpected);
+
+    for fn_name in ["min", "max", "first"] {
+        expect_ok(&format!("source a | pivot k, {fn_name}(v) for r"));
+    }
+    expect_ok("source a | sample 5 method random");
+    expect_err_kind("source a | sample 5 method bogus", ErrorKind::Unexpected);
+    expect_ok(r#"source a | gapfill t by "1h" method null"#);
+    expect_err_kind(
+        r#"source a | gapfill t by "1h" method bogus"#,
+        ErrorKind::Unexpected,
+    );
+    expect_ok("source a | histogram x, 5");
+    expect_err_kind(
+        "source a | window lag(x, bogus 1) as w",
+        ErrorKind::Unexpected,
+    );
+    expect_ok("source a | window row_number() over (partitionBy a) as w");
+    expect_err_kind(
+        "source a | callFunction f mode bogus",
+        ErrorKind::Unexpected,
+    );
+    let empty_vec = expect_ok("source a | near v to []");
+    assert!(matches!(
+        &empty_vec.plan.pipe[0].step,
+        Step::Near { target: NearTarget::Vector(v), .. } if v.is_empty()
+    ));
+    expect_err_kind("source a | walk l budget bogus", ErrorKind::Unexpected);
+    expect_err_kind("insert a | rows 123", ErrorKind::Unexpected);
+
+    // Additional reachable branches: bad_cur on lex error, lex error at head, word arg after named arg,
+    // window without over clause, and 2-error decode_doc at step 20.
+    expect_err_kind("source a | limit 1.2.3", ErrorKind::BadNumber);
+    expect_err_kind("$1", ErrorKind::Unexpected);
+    expect_err_kind("source kg.rel(depth: 2, foo)", ErrorKind::Unexpected);
+    expect_ok("source a | window row_number() as w");
+
+    let mut cap_two = String::from("source a");
+    for i in 0..19 {
+        cap_two.push_str(&format!(" | bad_{i}"));
+    }
+    cap_two.push_str(r#" | callFunction f args {"a": {"$param": 1}, "b": {"$param": 2}}"#);
+    let errs_two = read_text(&cap_two, &TextLimits::CRATE).unwrap_err();
+    assert_eq!(errs_two.len(), 20);
+    assert_eq!(errs_two[19].kind, ErrorKind::BadShape);
+}
+
+const ERR_HEADERS_AND_FLOW: [(&str, ErrorKind); 44] = [
+    ("given 1 = 1\nsource a", ErrorKind::Unexpected),
+    ("given x 1\nsource a", ErrorKind::Unexpected),
+    ("given x = [bad\nsource a", ErrorKind::BadDocument),
+    ("param x 1\nsource a", ErrorKind::Unexpected),
+    ("param x: $1\nsource a", ErrorKind::Unexpected),
+    (
+        "param x: string description 1\nsource a",
+        ErrorKind::Unexpected,
+    ),
+    ("option 1 = 1\nsource a", ErrorKind::Unexpected),
+    ("option projectId 1\nsource a", ErrorKind::Unexpected),
+    ("option viz = {bad\nsource a", ErrorKind::BadDocument),
+    ("insert 1", ErrorKind::Unexpected),
+    ("upsert a on 1", ErrorKind::Unexpected),
+    ("source walk 1(1) via l", ErrorKind::Unexpected),
+    ("source walk a 1) via l", ErrorKind::Unexpected),
+    ("source walk a(1, 2", ErrorKind::Missing),
+    ("source walk a(1, ) via l", ErrorKind::Missing),
+    ("source walk a(1) l", ErrorKind::Unexpected),
+    ("source walk a(1) via l badopt", ErrorKind::Unexpected),
+    ("source walk a(1) via l out in", ErrorKind::BadShape),
+    ("source kg.rel($1)", ErrorKind::Unexpected),
+    ("source kg.rel(depth: $1)", ErrorKind::Unexpected),
+    ("source kg.rel(1, 2", ErrorKind::Missing),
+    ("source kg.rel(1", ErrorKind::Missing),
+    ("source kg.rel(1, bare)", ErrorKind::BareWord),
+    ("source a | @", ErrorKind::Missing),
+    ("source a | @a from", ErrorKind::Missing),
+    ("source a | @a from @1", ErrorKind::Unexpected),
+    ("source a | @a from 1", ErrorKind::Unexpected),
+    ("source a | limit $1", ErrorKind::Unexpected),
+    ("source a | limit 1 #", ErrorKind::Unexpected),
+    ("source a | where x == json {bad", ErrorKind::BadDocument),
+    (
+        "source a | callFunction f args {bad",
+        ErrorKind::BadDocument,
+    ),
+    ("source a | algo x {bad", ErrorKind::BadDocument),
+    ("source a | sort expr 1", ErrorKind::Unexpected),
+    ("source a | sort 1", ErrorKind::Unexpected),
+    ("source a | where `unclosed", ErrorKind::OpenText),
+    ("source a | where (a == 1", ErrorKind::Missing),
+    ("source a | where a between 1 and", ErrorKind::Missing),
+    ("source a | where a contains", ErrorKind::Missing),
+    ("source a | where a in (1, ", ErrorKind::Missing),
+    ("source a | branch 1 then (tap)", ErrorKind::Unexpected),
+    ("source a | branch `1` (tap)", ErrorKind::Unexpected),
+    ("source a | intersect tap", ErrorKind::Unexpected),
+    (
+        "source a | intersect (tap), (tap) by 1",
+        ErrorKind::Unexpected,
+    ),
+    ("source a | except (tap) (tap)", ErrorKind::Unexpected),
+];
+
+const ERR_STEPS_PART_A: [(&str, ErrorKind); 50] = [
+    ("source a | except (tap), (tap) by 1", ErrorKind::Unexpected),
+    ("source a | transform", ErrorKind::Missing),
+    ("source a | dropNulls 1", ErrorKind::Unexpected),
+    ("source a | limit", ErrorKind::Missing),
+    ("source a | skip", ErrorKind::Missing),
+    (
+        "source a | topPerGroup 1 by 1 orderBy a",
+        ErrorKind::Unexpected,
+    ),
+    ("source a | topPerGroup 1 orderBy 1", ErrorKind::Unexpected),
+    ("source a | groupBy", ErrorKind::Missing),
+    ("source a | tap `bad`", ErrorKind::Unexpected),
+    ("source a | algo", ErrorKind::Missing),
+    ("source a | algo x {1}", ErrorKind::BadDocument),
+    ("source a | asOf 1", ErrorKind::Unexpected),
+    ("source a | walk", ErrorKind::Missing),
+    ("source a | returning", ErrorKind::Missing),
+    ("source a | select except a, 1", ErrorKind::Unexpected),
+    ("source a | select a = 1", ErrorKind::Unexpected),
+    ("source a | rename 1 -> b", ErrorKind::Unexpected),
+    ("source a | rename a -> 1", ErrorKind::Unexpected),
+    ("source a | compute 1 = `1`", ErrorKind::Unexpected),
+    ("source a | compute x = formula 1", ErrorKind::Unexpected),
+    ("source a | sheet 1 = `1`", ErrorKind::Unexpected),
+    ("source a | sheet x `1`", ErrorKind::Unexpected),
+    ("source a | sheet x = 1", ErrorKind::Unexpected),
+    (
+        "source a | sheet x = `1` budget 1 budget 2",
+        ErrorKind::BadShape,
+    ),
+    ("source a | sheet x = `1` budget", ErrorKind::Missing),
+    ("source a | transform 1 = `1`", ErrorKind::Unexpected),
+    ("source a | transform x from 1", ErrorKind::Unexpected),
+    ("source a | transform x 1", ErrorKind::Unexpected),
+    ("source a | transform x = 1", ErrorKind::Unexpected),
+    ("source a | transform x = `1` drop 1", ErrorKind::Unexpected),
+    (
+        "source a | transform x = `1` drop a drop b",
+        ErrorKind::BadShape,
+    ),
+    ("source a | transform x = `1` drop", ErrorKind::Missing),
+    (
+        "source a | transform x = `1` replace replace",
+        ErrorKind::BadShape,
+    ),
+    ("source a | cast 1 to int", ErrorKind::Unexpected),
+    ("source a | cast x int", ErrorKind::Unexpected),
+    ("source a | fillNulls 1 with 0", ErrorKind::Unexpected),
+    ("source a | fillNulls x with", ErrorKind::Missing),
+    ("source a | fillNulls x", ErrorKind::Missing),
+    ("source a | fillNulls x method", ErrorKind::Missing),
+    (
+        "source a | fillNulls x method value value",
+        ErrorKind::Missing,
+    ),
+    (
+        "source a | fillNulls x with 0 partitionBy a partitionBy b",
+        ErrorKind::BadShape,
+    ),
+    (
+        "source a | fillNulls x with 0 partitionBy",
+        ErrorKind::Missing,
+    ),
+    (
+        "source a | fillNulls x with 0 orderBy a orderBy b",
+        ErrorKind::BadShape,
+    ),
+    ("source a | fillNulls x with 0 orderBy", ErrorKind::Missing),
+    ("source a | flatten a as", ErrorKind::Missing),
+    ("source a | flatten a index b index c", ErrorKind::BadShape),
+    ("source a | flatten a index", ErrorKind::Missing),
+    (
+        "source a | flatten a keepEmpty keepEmpty",
+        ErrorKind::BadShape,
+    ),
+    ("source a | unnestObject 1", ErrorKind::Unexpected),
+    (
+        "source a | unnestObject o prefix a prefix b",
+        ErrorKind::BadShape,
+    ),
+];
+
+const ERR_STEPS_PART_B: [(&str, ErrorKind); 52] = [
+    ("source a | nest a into b", ErrorKind::Unexpected),
+    ("source a | nest by 1 into b", ErrorKind::Unexpected),
+    ("source a | nest by a into 1", ErrorKind::Unexpected),
+    ("source a | nest by a into b include", ErrorKind::Missing),
+    ("source a | pivot 1, v for r", ErrorKind::Unexpected),
+    ("source a | pivot k v for r", ErrorKind::Unexpected),
+    ("source a | pivot k, 1 for r", ErrorKind::Unexpected),
+    ("source a | pivot k, sum(1) for r", ErrorKind::Unexpected),
+    ("source a | pivot k, v for", ErrorKind::Missing),
+    ("source a | pivot k, v for r fill", ErrorKind::Missing),
+    (
+        "source a | pivot k, v for r prefix a prefix b",
+        ErrorKind::BadShape,
+    ),
+    ("source a | pivot k, v for r prefix", ErrorKind::Missing),
+    ("source a | unpivot 1 to (k, v)", ErrorKind::Unexpected),
+    ("source a | unpivot a (k, v)", ErrorKind::Unexpected),
+    ("source a | unpivot a to k, v)", ErrorKind::Unexpected),
+    ("source a | unpivot a to (1, v)", ErrorKind::Unexpected),
+    ("source a | unpivot a to (k, 1)", ErrorKind::Unexpected),
+    ("source a | unpivot a to (k, v", ErrorKind::Missing),
+    ("source a | unpivot a to (k, v) keep", ErrorKind::Missing),
+    ("source a | dedupe by 1", ErrorKind::Unexpected),
+    (
+        "source a | dedupe by a orderBy b orderBy c",
+        ErrorKind::BadShape,
+    ),
+    ("source a | dedupe by a orderBy", ErrorKind::Missing),
+    ("source a | sample 1 seed", ErrorKind::Missing),
+    (
+        "source a | sample 1 method random method systematic",
+        ErrorKind::BadShape,
+    ),
+    ("source a | assert 1", ErrorKind::Unexpected),
+    (
+        "source a | assert `1` message \"a\" message \"b\"",
+        ErrorKind::BadShape,
+    ),
+    ("source a | assert `1` message 1", ErrorKind::Unexpected),
+    (
+        "source a | timeBucket 1 by \"1h\" as b",
+        ErrorKind::Unexpected,
+    ),
+    ("source a | timeBucket t \"1h\" as b", ErrorKind::Unexpected),
+    ("source a | timeBucket t by \"1h\" b", ErrorKind::Unexpected),
+    (
+        "source a | timeBucket t by \"1h\" as 1",
+        ErrorKind::Unexpected,
+    ),
+    (
+        "source a | timeBucket t by \"1h\" as b tz 1",
+        ErrorKind::Unexpected,
+    ),
+    (
+        "source a | timeBucket t by \"1h\" as b origin \"a\" origin \"b\"",
+        ErrorKind::BadShape,
+    ),
+    (
+        "source a | timeBucket t by \"1h\" as b origin 1",
+        ErrorKind::Unexpected,
+    ),
+    ("source a | gapfill 1 by \"1h\"", ErrorKind::Unexpected),
+    ("source a | gapfill t \"1h\"", ErrorKind::Unexpected),
+    ("source a | gapfill t by 1", ErrorKind::Unexpected),
+    (
+        "source a | gapfill t by \"1h\" start 1",
+        ErrorKind::Unexpected,
+    ),
+    (
+        "source a | gapfill t by \"1h\" end \"a\" end \"b\"",
+        ErrorKind::BadShape,
+    ),
+    (
+        "source a | gapfill t by \"1h\" end 1",
+        ErrorKind::Unexpected,
+    ),
+    (
+        "source a | gapfill t by \"1h\" method null method zero",
+        ErrorKind::BadShape,
+    ),
+    (
+        "source a | gapfill t by \"1h\" with 0 with 1",
+        ErrorKind::BadShape,
+    ),
+    ("source a | gapfill t by \"1h\" with", ErrorKind::Missing),
+    (
+        "source a | gapfill t by \"1h\" groupBy a groupBy b",
+        ErrorKind::BadShape,
+    ),
+    ("source a | gapfill t by \"1h\" groupBy", ErrorKind::Missing),
+    (
+        "source a | gapfill t by \"1h\" carry a carry b",
+        ErrorKind::BadShape,
+    ),
+    ("source a | gapfill t by \"1h\" carry", ErrorKind::Missing),
+    ("source a | aggregate expr ` ` as c", ErrorKind::Missing),
+    (
+        "source a | aggregate sum(expr ` `) as c",
+        ErrorKind::Missing,
+    ),
+    (
+        "source a | aggregate sum(a, expr ` `) as c",
+        ErrorKind::Missing,
+    ),
+    (
+        "source a | aggregate sum(a, expr 1) as c",
+        ErrorKind::BareWord,
+    ),
+    ("source a | aggregate sum(a 1) as c", ErrorKind::Unexpected),
+];
+
+const ERR_STEPS_PART_C: [(&str, ErrorKind); 78] = [
+    ("source a | aggregate sum(a) as 1", ErrorKind::Unexpected),
+    ("source a | aggregate sum(a) as c by", ErrorKind::Missing),
+    ("source a | histogram 1 bins 2", ErrorKind::Unexpected),
+    ("source a | histogram x bins 2 min", ErrorKind::Missing),
+    (
+        "source a | histogram x bins 2 max 1 max 2",
+        ErrorKind::BadShape,
+    ),
+    ("source a | histogram x bins 2 max", ErrorKind::Missing),
+    (
+        "source a | histogram x bins 2 count a count b",
+        ErrorKind::BadShape,
+    ),
+    ("source a | histogram x bins 2 count", ErrorKind::Missing),
+    (
+        "source a | histogram x bins 2 start a start b",
+        ErrorKind::BadShape,
+    ),
+    ("source a | histogram x bins 2 start", ErrorKind::Missing),
+    (
+        "source a | histogram x bins 2 end a end b",
+        ErrorKind::BadShape,
+    ),
+    ("source a | histogram x bins 2 end", ErrorKind::Missing),
+    ("source a | window 1() as w", ErrorKind::Unexpected),
+    ("source a | window lag as w", ErrorKind::Unexpected),
+    ("source a | window lag(1) as w", ErrorKind::Unexpected),
+    ("source a | window lag(x, offset) as w", ErrorKind::Missing),
+    ("source a | window lag(x, default) as w", ErrorKind::Missing),
+    ("source a | window lag(x as w", ErrorKind::Unexpected),
+    (
+        "source a | window lag(x) over partitionBy a) as w",
+        ErrorKind::Unexpected,
+    ),
+    (
+        "source a | window lag(x) over (partitionBy a partitionBy b) as w",
+        ErrorKind::BadShape,
+    ),
+    (
+        "source a | window lag(x) over (partitionBy) as w",
+        ErrorKind::Missing,
+    ),
+    (
+        "source a | window lag(x) over (orderBy) as w",
+        ErrorKind::Missing,
+    ),
+    (
+        "source a | window lag(x) over (orderBy a as w",
+        ErrorKind::Unexpected,
+    ),
+    ("source a | window lag(x) w", ErrorKind::Unexpected),
+    ("source a | window lag(x) as 1", ErrorKind::Unexpected),
+    ("source a | lookup b on 1 == a", ErrorKind::Unexpected),
+    ("source a | lookup b on a = a", ErrorKind::Unexpected),
+    ("source a | lookup b on a == 1", ErrorKind::Unexpected),
+    ("source a | lookup b on a == a as", ErrorKind::Missing),
+    (
+        "source a | lookup b on a == a select a select b",
+        ErrorKind::BadShape,
+    ),
+    ("source a | lookup b on a == a select", ErrorKind::Missing),
+    (
+        "source a | lookup b on a == a where (a == 1) where (b == 1)",
+        ErrorKind::BadShape,
+    ),
+    (
+        "source a | lookup b on a == a where a == 1",
+        ErrorKind::Unexpected,
+    ),
+    (
+        "source a | lookup b on a == a where (a)",
+        ErrorKind::Missing,
+    ),
+    (
+        "source a | lookup b on a == a where (a == 1",
+        ErrorKind::Missing,
+    ),
+    ("source a | lookup b on a == a limit", ErrorKind::Missing),
+    ("source a | lookup 1 on a == a", ErrorKind::Unexpected),
+    (
+        "source a | lookup b on a == a cache 1 cache 2",
+        ErrorKind::BadShape,
+    ),
+    ("source a | lookup b on a == a cache", ErrorKind::Missing),
+    ("source a | join inner 1 on a == a", ErrorKind::Unexpected),
+    ("source a | join inner b a == a", ErrorKind::Unexpected),
+    ("source a | asofJoin 1 on t == t", ErrorKind::Unexpected),
+    ("source a | asofJoin b t == t", ErrorKind::Unexpected),
+    (
+        "source a | asofJoin b on t == t by 1 == k",
+        ErrorKind::Unexpected,
+    ),
+    (
+        "source a | asofJoin b on t == t by k = k",
+        ErrorKind::Unexpected,
+    ),
+    (
+        "source a | asofJoin b on t == t by k == 1",
+        ErrorKind::Unexpected,
+    ),
+    (
+        "source a | asofJoin b on t == t forward nearest",
+        ErrorKind::BadShape,
+    ),
+    (
+        "source a | asofJoin b on t == t tolerance \"1m\" tolerance \"2m\"",
+        ErrorKind::BadShape,
+    ),
+    (
+        "source a | asofJoin b on t == t tolerance 1",
+        ErrorKind::Unexpected,
+    ),
+    ("source a | crossJoin 1", ErrorKind::Unexpected),
+    ("source a | callFunction 1", ErrorKind::Unexpected),
+    (
+        "source a | callFunction f mode perRow mode batch",
+        ErrorKind::BadShape,
+    ),
+    (
+        "source a | callFunction f literal literal",
+        ErrorKind::BadShape,
+    ),
+    ("source a | callFunction f as a as b", ErrorKind::BadShape),
+    ("source a | callFunction f as", ErrorKind::Missing),
+    ("source a | callApp 1", ErrorKind::Unexpected),
+    ("source a | callApp \"a\".1", ErrorKind::Unexpected),
+    ("source a | callApp a {1}", ErrorKind::BadDocument),
+    (
+        "source a | callApp a capability c1 capability c2",
+        ErrorKind::BadShape,
+    ),
+    ("source a | callApp a capability", ErrorKind::Missing),
+    (
+        "source a | callApp a dataset d1 dataset d2",
+        ErrorKind::BadShape,
+    ),
+    ("source a | callApp a dataset", ErrorKind::Missing),
+    ("source a | match 1 for \"q\"", ErrorKind::Unexpected),
+    ("source a | match c for 1", ErrorKind::Unexpected),
+    ("source a | match c for \"q\" as", ErrorKind::Missing),
+    ("source a | near 1 to [1.0]", ErrorKind::Unexpected),
+    ("source a | near v [1.0]", ErrorKind::Unexpected),
+    ("source a | near v to [bad]", ErrorKind::Unexpected),
+    ("source a | near v to [1.0", ErrorKind::Missing),
+    ("source a | near v to point 1, 2)", ErrorKind::Unexpected),
+    ("source a | near v to point(bad, 2)", ErrorKind::Unexpected),
+    ("source a | near v to point(1 2)", ErrorKind::Unexpected),
+    ("source a | near v to point(1, bad)", ErrorKind::Unexpected),
+    ("source a | near v to point(1, 2", ErrorKind::Missing),
+    ("source a | near v to 1", ErrorKind::Unexpected),
+    ("source a | near v to [1.0] within", ErrorKind::Missing),
+    ("source a | near v to [1.0] as a as b", ErrorKind::BadShape),
+    ("source a | near v to [1.0] as", ErrorKind::Missing),
+];
+
+const ERR_WALK_WITH_SET_ROWS: [(&str, ErrorKind); 27] = [
+    ("source a | walk l from 1(1)", ErrorKind::Unexpected),
+    ("source a | walk l from t 1)", ErrorKind::Unexpected),
+    ("source a | walk l from t(1, bare)", ErrorKind::BareWord),
+    ("source a | walk l from t(1", ErrorKind::Missing),
+    ("source a | walk l from t(1) from t(2)", ErrorKind::BadShape),
+    ("source a | walk l to a to b", ErrorKind::BadShape),
+    ("source a | walk l to", ErrorKind::Missing),
+    ("source a | walk l depth 1 depth 2", ErrorKind::BadShape),
+    ("source a | walk l depth", ErrorKind::Missing),
+    ("source a | walk l depth 1 to", ErrorKind::Missing),
+    ("source a | walk l rule a rule b", ErrorKind::BadShape),
+    ("source a | walk l rule", ErrorKind::Missing),
+    ("source a | walk l path path", ErrorKind::BadShape),
+    (
+        "source a | walk l budget rows 1 budget ms 2",
+        ErrorKind::BadShape,
+    ),
+    ("source a | walk l budget rows", ErrorKind::Missing),
+    ("source a | walk l budget bytes", ErrorKind::Missing),
+    ("source a | walk l budget ms", ErrorKind::Missing),
+    ("source a | walk l as a as b", ErrorKind::BadShape),
+    ("source a | walk l as", ErrorKind::Missing),
+    ("source a | with 1", ErrorKind::Unexpected),
+    ("source a | with l orderBy a orderBy b", ErrorKind::BadShape),
+    ("source a | with l orderBy", ErrorKind::Missing),
+    ("update a all | set 1 = 1", ErrorKind::Unexpected),
+    ("update a all | set x 1", ErrorKind::Unexpected),
+    ("update a all | set x = `unclosed", ErrorKind::OpenText),
+    ("update a all | set x = json {bad", ErrorKind::BadDocument),
+    ("insert a | rows [bad", ErrorKind::BadDocument),
+];
+
+#[test]
+fn text_read_exhaustive_error_paths_and_option_cap() {
+    for (input, kind) in ERR_HEADERS_AND_FLOW {
+        expect_err_kind(input, kind);
+    }
+    for (input, kind) in ERR_STEPS_PART_A {
+        expect_err_kind(input, kind);
+    }
+    for (input, kind) in ERR_STEPS_PART_B {
+        expect_err_kind(input, kind);
+    }
+    for (input, kind) in ERR_STEPS_PART_C {
+        expect_err_kind(input, kind);
+    }
+    for (input, kind) in ERR_WALK_WITH_SET_ROWS {
+        expect_err_kind(input, kind);
+    }
+
+    // 20 unknown keys in option viz are all reported and capped at MAX_ERRORS (20).
+    let mut viz = String::from("option viz = {");
+    for i in 0..25 {
+        if i > 0 {
+            viz.push_str(", ");
+        }
+        viz.push_str(&format!("\"u{i}\": 1"));
+    }
+    viz.push_str("}\nsource a");
+    let errs = read_text(&viz, &TextLimits::CRATE).unwrap_err();
+    assert_eq!(errs.len(), 20);
+    assert!(errs.iter().all(|e| e.kind == ErrorKind::Unexpected));
+
+    // Lex error inside bad_cur (e.g. non-operator emoji where a keyword or value is expected).
+    expect_err_kind("source a | pivot k, v 😀", ErrorKind::Unexpected);
+    expect_err_kind("source a | where x == #", ErrorKind::Unexpected);
+
+    let final_regions: [(&str, ErrorKind); 25] = [
+        ("source kg.rel(d : $1)", ErrorKind::Unexpected),
+        ("source kg.rel(1, $1)", ErrorKind::Unexpected),
+        ("source kg.rel(1, json {bad)", ErrorKind::BadDocument),
+        ("source kg.rel(1, {bad)", ErrorKind::BadDocument),
+        ("source $1", ErrorKind::Unexpected),
+        ("source a | @$1 tap", ErrorKind::Unexpected),
+        ("source a | compute x = `unclosed", ErrorKind::OpenText),
+        ("source a | assert `unclosed", ErrorKind::OpenText),
+        ("source a | sample ratio $1", ErrorKind::Unexpected),
+        ("source a | timeBucket t by $1 as b", ErrorKind::Unexpected),
+        ("source a | where x == {bad", ErrorKind::BadDocument),
+        ("source a | sort expr ` `", ErrorKind::Missing),
+        ("source a | where ` `", ErrorKind::Missing),
+        ("source a | where x in ($1)", ErrorKind::Unexpected),
+        ("source a | $1", ErrorKind::Unexpected),
+        (
+            "source a | topPerGroup 1.2.3 orderBy a",
+            ErrorKind::BadNumber,
+        ),
+        ("source a | tap $1", ErrorKind::Unexpected),
+        ("source a | fillNulls x method $1", ErrorKind::Unexpected),
+        ("source a | asofJoin b on t == t limit", ErrorKind::Missing),
+        (
+            "source a | asofJoin b on t == t nearest backward",
+            ErrorKind::BadShape,
+        ),
+        (
+            "source a | callFunction f args {} args {}",
+            ErrorKind::BadShape,
+        ),
+        ("source a | walk l in out", ErrorKind::BadShape),
+        ("source a | walk l out both", ErrorKind::BadShape),
+        ("update a all | set x = ` `", ErrorKind::Missing),
+        ("source a | where x == 1 #", ErrorKind::Unexpected),
+    ];
+    for (input, kind) in final_regions {
+        expect_err_kind(input, kind);
+    }
+
+    // Also cover `lookup b on a == a where (a == 1)` valid + `inner` clause duplicate.
+    expect_err_kind(
+        "source a | lookup b on a == a inner left",
+        ErrorKind::BadShape,
+    );
+    // Cover `asofJoin ... nearest forward` duplicate.
+    expect_err_kind(
+        "source a | asofJoin b on t == t nearest forward",
+        ErrorKind::BadShape,
+    );
 }

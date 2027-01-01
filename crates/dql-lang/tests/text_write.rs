@@ -1197,3 +1197,367 @@ fn write_text_max_depth_on_one_mib_stack() {
         .unwrap();
     handle.join().unwrap();
 }
+
+#[test]
+fn write_remaining_enum_and_formatting_branches() {
+    let mut named = BTreeMap::new();
+    named.insert("d1".to_string(), Operand::Literal(Literal::Int(1)));
+    named.insert("d2".to_string(), Operand::Literal(Literal::Int(2)));
+    let plan = Plan {
+        params: vec![
+            ParamDecl {
+                name: "i".to_string(),
+                ty: ParamType::Int32,
+                required: false,
+                default: None,
+                description: None,
+                at: None,
+            },
+            ParamDecl {
+                name: "b".to_string(),
+                ty: ParamType::Bool,
+                required: false,
+                default: None,
+                description: None,
+                at: None,
+            },
+        ],
+        given: BTreeMap::new(),
+        options: PlanOptions {
+            viz: Some(Viz {
+                kind: None,
+                config: BTreeMap::new(),
+                auto_viz: None,
+            }),
+            ..PlanOptions::default()
+        },
+        head: Head::Source(Source::Call {
+            name: "kg.rel".to_string(),
+            args: vec![
+                Operand::Literal(Literal::Int(1)),
+                Operand::Literal(Literal::Int(2)),
+            ],
+            named,
+        }),
+        pipe: write_remaining_stages(),
+    };
+
+    let written = write_text(&plan).unwrap();
+    assert!(!written.contains("option viz"));
+    assert!(written.contains("param i: int32\nparam b: bool\n"));
+    assert!(written.contains("source kg.rel(1, 2, d1: 1, d2: 2)\n"));
+    assert!(written.contains("| where a >= 'a\"\\'b' and b <= 2\n"));
+    assert!(written.contains("| fillNulls x method mean\n"));
+    assert!(written.contains("| fillNulls x method nextValue\n"));
+    assert!(written.contains("| pivot k, avg(v) for r\n"));
+    assert!(written.contains("| pivot k, count(v) for r\n"));
+    assert!(written.contains("| pivot k, min(v) for r\n"));
+    assert!(written.contains("| pivot k, max(v) for r\n"));
+    assert!(written.contains("| pivot k, last(v) for r\n"));
+    assert!(written.contains("| gapfill t by \"1h\" with null\n"));
+    assert!(written.contains("| gapfill t by \"1h\" method null\n"));
+    assert!(
+        written.contains(
+            "| window lag(x, offset 2, default 0) over (partitionBy p orderBy id) as w1\n"
+        )
+    );
+    assert!(written.contains("| window row_number() over (partitionBy p) as w2\n"));
+    assert!(written.contains("| window row_number() over (orderBy id) as w3\n"));
+    assert!(written.contains("| join left site on s == s\n"));
+    assert!(written.contains("| join right site on s == s\n"));
+    assert!(written.contains("| asofJoin q on t == t backward\n"));
+    assert!(written.contains("| asofJoin q on t == t forward\n"));
+    assert!(written.contains("| select *\n| select *\n"));
+    assert!(written.contains("| aggregate percentile(x, 50, 90) as p\n"));
+    assert!(written.contains("| walk l out from folder(1, 2) budget rows 1 bytes 2 ms 3\n"));
+
+    let reread = read_text(&written, &TextLimits::CRATE).unwrap();
+    assert_eq!(write_text(&reread.plan).unwrap(), written);
+}
+
+#[test]
+fn write_sparse_call_window_agg_and_budget() {
+    // Named-only source call, fieldless window args / no-over window, fieldless agg arg, partial walk budgets.
+    let mut only_named = BTreeMap::new();
+    only_named.insert("depth".to_string(), Operand::Literal(Literal::Int(2)));
+    let sparse = Plan {
+        params: Vec::new(),
+        given: BTreeMap::new(),
+        options: PlanOptions::default(),
+        head: Head::Source(Source::Call {
+            name: "kg.rel".to_string(),
+            args: Vec::new(),
+            named: only_named,
+        }),
+        pipe: vec![
+            stage(Step::Window {
+                func: "lag".to_string(),
+                field: None,
+                offset: Some(ParamOr::Value(2)),
+                default: None,
+                partition_by: Vec::new(),
+                order_by: Vec::new(),
+                target: "w_off".to_string(),
+            }),
+            stage(Step::Window {
+                func: "lag".to_string(),
+                field: None,
+                offset: None,
+                default: Some(Operand::Literal(Literal::Int(0))),
+                partition_by: Vec::new(),
+                order_by: Vec::new(),
+                target: "w_def".to_string(),
+            }),
+            stage(Step::Aggregate {
+                keys: Vec::new(),
+                aggs: vec![AggSpec {
+                    func: "PERCENTILE".to_string(),
+                    field: None,
+                    expr: None,
+                    args: vec![Operand::Literal(Literal::Int(90))],
+                    target: "p90".to_string(),
+                }],
+            }),
+            stage(Step::Walk(dql_lang::WalkStep {
+                start: None,
+                options: dql_lang::WalkOptions {
+                    links: vec!["l".to_string()],
+                    direction: None,
+                    to: None,
+                    depth_from: None,
+                    depth: None,
+                    rule: None,
+                    path: false,
+                    budget: Some(dql_lang::WalkBudget {
+                        rows: None,
+                        bytes: Some(ParamOr::Value(4)),
+                        ms: None,
+                    }),
+                    alias: None,
+                },
+            })),
+            stage(Step::Walk(dql_lang::WalkStep {
+                start: None,
+                options: dql_lang::WalkOptions {
+                    links: vec!["l".to_string()],
+                    direction: None,
+                    to: None,
+                    depth_from: None,
+                    depth: None,
+                    rule: None,
+                    path: false,
+                    budget: Some(dql_lang::WalkBudget {
+                        rows: None,
+                        bytes: None,
+                        ms: Some(ParamOr::Value(5)),
+                    }),
+                    alias: None,
+                },
+            })),
+        ],
+    };
+    let sparse_txt = write_text(&sparse).unwrap();
+    assert_eq!(
+        sparse_txt,
+        "\
+source kg.rel(depth: 2)
+| window lag(offset 2) as w_off
+| window lag(default 0) as w_def
+| aggregate percentile(*, 90) as p90
+| walk l budget bytes 4
+| walk l budget ms 5
+"
+    );
+}
+
+fn write_remaining_stages() -> Vec<Stage> {
+    let mut stages = write_remaining_stages_a();
+    stages.extend(write_remaining_stages_b());
+    stages
+}
+
+fn write_remaining_stages_a() -> Vec<Stage> {
+    vec![
+        stage(Step::Filter {
+            filter: Condition::And(vec![
+                Condition::Test {
+                    field: "a".to_string(),
+                    op: TestOp::Compare(
+                        CompareOp::Ge,
+                        Operand::Literal(Literal::Text("a\"'b".to_string())),
+                    ),
+                    at: None,
+                },
+                Condition::Test {
+                    field: "b".to_string(),
+                    op: TestOp::Compare(CompareOp::Le, Operand::Literal(Literal::Int(2))),
+                    at: None,
+                },
+            ]),
+        }),
+        stage(Step::FillNulls {
+            columns: vec!["x".to_string()],
+            method: FillMethod::Mean,
+            value: None,
+            partition_by: Vec::new(),
+            order_by: Vec::new(),
+        }),
+        stage(Step::FillNulls {
+            columns: vec!["x".to_string()],
+            method: FillMethod::NextValue,
+            value: None,
+            partition_by: Vec::new(),
+            order_by: Vec::new(),
+        }),
+        stage(pivot_stage(PivotFn::Avg)),
+        stage(pivot_stage(PivotFn::Count)),
+        stage(pivot_stage(PivotFn::Min)),
+        stage(pivot_stage(PivotFn::Max)),
+        stage(pivot_stage(PivotFn::Last)),
+        stage(Step::Gapfill {
+            field: "t".to_string(),
+            interval: ParamOr::Value("1h".to_string()),
+            start: None,
+            end: None,
+            to: None,
+            method: Some(GapfillMethod::Value),
+            value: None,
+            group_by: Vec::new(),
+            carry: Vec::new(),
+        }),
+        stage(Step::Gapfill {
+            field: "t".to_string(),
+            interval: ParamOr::Value("1h".to_string()),
+            start: None,
+            end: None,
+            to: None,
+            method: Some(GapfillMethod::Null),
+            value: None,
+            group_by: Vec::new(),
+            carry: Vec::new(),
+        }),
+    ]
+}
+
+fn pivot_stage(aggregate: PivotFn) -> Step {
+    Step::Pivot {
+        row_keys: vec!["r".to_string()],
+        column_key: "k".to_string(),
+        value_field: "v".to_string(),
+        aggregate,
+        fill_value: None,
+        prefix: None,
+    }
+}
+
+fn write_remaining_stages_b() -> Vec<Stage> {
+    let order_id = vec![dql_lang::OrderKey {
+        target: dql_lang::OrderTarget::Field("id".to_string()),
+        dir: dql_lang::SortDir::Asc,
+        nulls: None,
+    }];
+    vec![
+        stage(Step::Window {
+            func: "lag".to_string(),
+            field: Some("x".to_string()),
+            offset: Some(ParamOr::Value(2)),
+            default: Some(Operand::Literal(Literal::Int(0))),
+            partition_by: vec!["p".to_string()],
+            order_by: order_id.clone(),
+            target: "w1".to_string(),
+        }),
+        stage(Step::Window {
+            func: "row_number".to_string(),
+            field: None,
+            offset: None,
+            default: None,
+            partition_by: vec!["p".to_string()],
+            order_by: Vec::new(),
+            target: "w2".to_string(),
+        }),
+        stage(Step::Window {
+            func: "row_number".to_string(),
+            field: None,
+            offset: None,
+            default: None,
+            partition_by: Vec::new(),
+            order_by: order_id,
+            target: "w3".to_string(),
+        }),
+        stage(join_stage(JoinType::Left)),
+        stage(join_stage(JoinType::Right)),
+        stage(asof_stage(dql_lang::AsofDir::Backward)),
+        stage(asof_stage(dql_lang::AsofDir::Forward)),
+        stage(Step::Project {
+            spec: dql_lang::ProjectSpec::Select(Vec::new()),
+        }),
+        stage(Step::Project {
+            spec: dql_lang::ProjectSpec::Select(vec![dql_lang::SelectItem::Field {
+                field: "*".to_string(),
+                alias: None,
+            }]),
+        }),
+        stage(Step::Aggregate {
+            keys: Vec::new(),
+            aggs: vec![AggSpec {
+                func: "PERCENTILE".to_string(),
+                field: Some("x".to_string()),
+                expr: None,
+                args: vec![
+                    Operand::Literal(Literal::Int(50)),
+                    Operand::Literal(Literal::Int(90)),
+                ],
+                target: "p".to_string(),
+            }],
+        }),
+        stage(Step::Walk(dql_lang::WalkStep {
+            start: Some(dql_lang::WalkStart {
+                table: "folder".to_string(),
+                ids: vec![
+                    Operand::Literal(Literal::Int(1)),
+                    Operand::Literal(Literal::Int(2)),
+                ],
+            }),
+            options: dql_lang::WalkOptions {
+                links: vec!["l".to_string()],
+                direction: Some(dql_lang::WalkDir::Out),
+                to: None,
+                depth_from: None,
+                depth: None,
+                rule: None,
+                path: false,
+                budget: Some(dql_lang::WalkBudget {
+                    rows: Some(ParamOr::Value(1)),
+                    bytes: Some(ParamOr::Value(2)),
+                    ms: Some(ParamOr::Value(3)),
+                }),
+                alias: None,
+            },
+        })),
+    ]
+}
+
+fn join_stage(join_type: JoinType) -> Step {
+    Step::Join {
+        join_type,
+        dataset: "site".to_string(),
+        on: JoinOn {
+            left: "s".to_string(),
+            right: "s".to_string(),
+        },
+        side: empty_side(),
+    }
+}
+
+fn asof_stage(direction: dql_lang::AsofDir) -> Step {
+    Step::AsofJoin {
+        dataset: "q".to_string(),
+        left_time: "t".to_string(),
+        right_time: "t".to_string(),
+        left_key: None,
+        right_key: None,
+        direction: Some(direction),
+        tolerance: None,
+        side: empty_side(),
+    }
+}

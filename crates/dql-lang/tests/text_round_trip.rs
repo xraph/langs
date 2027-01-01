@@ -508,7 +508,8 @@ pipe:
         sources:
           - pipe:
               - op: tap
-          - pipe: []
+          - pipe:
+              - op: tap
     else:
       - op: except
         left:
