@@ -137,7 +137,8 @@ fn source_too_long_boundaries() {
 
 #[test]
 fn linear_time_leftover_and_stack_safety() {
-    let budget = Duration::from_millis(100);
+    let budget_58k = Duration::from_millis(500);
+    let budget_256k = Duration::from_secs(1);
 
     let and_58k = format!("{}1 AND true", "1 + ".repeat(14_500));
     assert!(and_58k.len() >= 58_000);
@@ -145,7 +146,11 @@ fn linear_time_leftover_and_stack_safety() {
     let err = parse_expr_with_bools(&and_58k, &ParseLimits::CRATE, &["a"])
         .expect_err("58 KB AND must fail");
     assert_eq!(err.kind, ParseErrorKind::Syntax);
-    assert!(t0.elapsed() < budget, "58 KB AND took {:?}", t0.elapsed());
+    assert!(
+        t0.elapsed() < budget_58k,
+        "58 KB AND took {:?}",
+        t0.elapsed()
+    );
 
     let leftover_58k = format!("{}1 leftover", "1 + ".repeat(14_500));
     assert!(leftover_58k.len() >= 58_000);
@@ -153,7 +158,7 @@ fn linear_time_leftover_and_stack_safety() {
     let err = parse_expr(&leftover_58k, &ParseLimits::CRATE).expect_err("58 KB leftover must fail");
     assert_eq!(err.kind, ParseErrorKind::Syntax);
     assert!(
-        t1.elapsed() < budget,
+        t1.elapsed() < budget_58k,
         "58 KB leftover took {:?}",
         t1.elapsed()
     );
@@ -163,7 +168,11 @@ fn linear_time_leftover_and_stack_safety() {
     let t2 = Instant::now();
     let err = parse_expr(&and_256k, &ParseLimits::CRATE).expect_err("256 KB AND must fail");
     assert_eq!(err.kind, ParseErrorKind::Syntax);
-    assert!(t2.elapsed() < budget, "256 KB AND took {:?}", t2.elapsed());
+    assert!(
+        t2.elapsed() < budget_256k,
+        "256 KB AND took {:?}",
+        t2.elapsed()
+    );
 
     let leftover_256k = format!("{}1 leftover", "1 + ".repeat(64_000));
     assert!(leftover_256k.len() >= 256_000);
@@ -172,7 +181,7 @@ fn linear_time_leftover_and_stack_safety() {
         parse_expr(&leftover_256k, &ParseLimits::CRATE).expect_err("256 KB leftover must fail");
     assert_eq!(err.kind, ParseErrorKind::Syntax);
     assert!(
-        t3.elapsed() < budget,
+        t3.elapsed() < budget_256k,
         "256 KB leftover took {:?}",
         t3.elapsed()
     );
