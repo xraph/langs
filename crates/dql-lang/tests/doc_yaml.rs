@@ -463,9 +463,32 @@ fn yaml_anchors_aliases_cycles_and_expansion_bomb() {
     );
 
     // Alias resolving to duplicate key.
-    expect_yaml_err(
-        "mode: pipe\nfrom: &k asset\n*k: other\npipe: []\n",
-        ErrorKind::BadDocument,
+    let dup_from = read_yaml(
+        "mode: pipe\nfrom: &k from\n*k: other\npipe: []\n",
+        &DocLimits::CRATE,
+        UnknownKeyPolicy::Warn,
+    )
+    .unwrap_err();
+    assert!(
+        dup_from.iter().any(|e| {
+            e.kind == ErrorKind::BadDocument
+                && matches!(&e.at, Some(Place::Pointer(p)) if p == "/from")
+        }),
+        "expected BadDocument at /from, got {dup_from:?}"
+    );
+
+    let dup_param = read_yaml(
+        "mode: pipe\nfrom: asset\nparameters:\n  a: &k b\n  b: 1\n  *k: 2\npipe: []\n",
+        &DocLimits::CRATE,
+        UnknownKeyPolicy::Warn,
+    )
+    .unwrap_err();
+    assert!(
+        dup_param.iter().any(|e| {
+            e.kind == ErrorKind::BadDocument
+                && matches!(&e.at, Some(Place::Pointer(p)) if p == "/parameters/b")
+        }),
+        "expected BadDocument at /parameters/b, got {dup_param:?}"
     );
 
     // Billion-laughs alias bomb exceeding 1 MiB -> SourceTooLong without allocating gigabytes.
@@ -690,4 +713,309 @@ fn write_yaml_round_trips_all_243_documents_and_ambiguous_strings() {
     let yaml = write_yaml(&plan).unwrap();
     let reread = read_yaml(&yaml, &DocLimits::CRATE, UnknownKeyPolicy::Warn).unwrap();
     assert_eq!(reread.plan.normalize(), plan.normalize());
+}
+
+#[test]
+fn yaml_alias_resolving_to_non_duplicate_key_warns_unknown_key() {
+    let doc = read_yaml(
+        "mode: pipe\nfrom: &k asset\n*k: other\npipe: []\n",
+        &DocLimits::CRATE,
+        UnknownKeyPolicy::Warn,
+    )
+    .unwrap();
+    assert_eq!(doc.plan.head, Head::Source(Source::Dataset("asset".into())));
+    assert!(
+        doc.warnings.iter().any(|w| {
+            w.kind == WarningKind::UnknownKey
+                && matches!(&w.at, Some(Place::Pointer(p)) if p == "/asset")
+        }),
+        "expected UnknownKey warning at /asset, got {:?}",
+        doc.warnings
+    );
+}
+
+#[test]
+fn yaml_block_sequence_at_parent_key_indent() {
+    let doc = read_yaml(
+        "mode: pipe\nfrom: asset\npipe:\n- op: limit\n  n: 5\n",
+        &DocLimits::CRATE,
+        UnknownKeyPolicy::Warn,
+    )
+    .unwrap();
+    assert_eq!(doc.plan.pipe.len(), 1);
+    assert!(matches!(
+        &doc.plan.pipe[0].step,
+        Step::Limit {
+            n: dql_lang::ParamOr::Value(5)
+        }
+    ));
+}
+
+#[test]
+fn yaml_doc_marker_inline_root() {
+    let doc = read_yaml(
+        "--- {mode: pipe, from: asset, pipe: []}\n",
+        &DocLimits::CRATE,
+        UnknownKeyPolicy::Warn,
+    )
+    .unwrap();
+    assert_eq!(doc.plan.head, Head::Source(Source::Dataset("asset".into())));
+    assert_eq!(doc.plan.pipe, Vec::new());
+}
+
+#[test]
+fn yaml_doc_marker_rejects_trailing_garbage() {
+    expect_yaml_err(
+        "mode: pipe\nfrom: asset\npipe: []\n... garbage\n",
+        ErrorKind::BadDocument,
+    );
+}
+
+#[test]
+fn yaml_doc_marker_does_not_drop_first_line() {
+    expect_yaml_err(
+        "--- {mode: pipe, from: site, pipe: []}\nfrom: asset\n",
+        ErrorKind::BadDocument,
+    );
+}
+
+#[test]
+fn yaml_anchored_block_scalar_keeps_hash_line() {
+    let yaml = "mode: pipe\nfrom: asset\npipe:\n  - op: filter\n    where:\n      field: x\n      op: '=='\n      value: &blk |-\n        # keep\n        line2\n";
+    let doc = read_yaml(yaml, &DocLimits::CRATE, UnknownKeyPolicy::Warn).unwrap();
+    assert_eq!(
+        first_filter_value(&doc.plan),
+        &Operand::Literal(Literal::Text("# keep\nline2".into()))
+    );
+}
+
+#[test]
+fn yaml_multiline_flow_collection() {
+    let doc = read_yaml(
+        "mode: pipe\nfrom: asset\npipe: [\n  {op: tap}\n]\n",
+        &DocLimits::CRATE,
+        UnknownKeyPolicy::Warn,
+    )
+    .unwrap();
+    assert_eq!(doc.plan.pipe.len(), 1);
+    assert!(matches!(&doc.plan.pipe[0].step, Step::Tap { label: None }));
+}
+
+#[test]
+fn yaml_multiline_quoted_strings_and_marker_inside_quotes() {
+    let dbl = read_yaml(
+        &filter_yaml("\"hello\nworld\""),
+        &DocLimits::CRATE,
+        UnknownKeyPolicy::Warn,
+    )
+    .unwrap();
+    assert_eq!(
+        first_filter_value(&dbl.plan),
+        &Operand::Literal(Literal::Text("hello world".into()))
+    );
+
+    let sgl = read_yaml(
+        &filter_yaml("'hello\nworld'"),
+        &DocLimits::CRATE,
+        UnknownKeyPolicy::Warn,
+    )
+    .unwrap();
+    assert_eq!(
+        first_filter_value(&sgl.plan),
+        &Operand::Literal(Literal::Text("hello world".into()))
+    );
+
+    let marker = read_yaml(
+        &filter_yaml("\"hello\n---\nworld\""),
+        &DocLimits::CRATE,
+        UnknownKeyPolicy::Warn,
+    )
+    .unwrap();
+    assert_eq!(
+        first_filter_value(&marker.plan),
+        &Operand::Literal(Literal::Text("hello --- world".into()))
+    );
+}
+
+#[test]
+fn yaml_sequence_anchor_before_mapping() {
+    let yaml = "mode: pipe\nfrom: asset\nparameters:\n  items:\n    - &a\n      x: 1\n    - *a\npipe: []\n";
+    let doc = read_yaml(yaml, &DocLimits::CRATE, UnknownKeyPolicy::Warn).unwrap();
+    let mut obj = std::collections::BTreeMap::new();
+    obj.insert("x".into(), Literal::Int(1));
+    assert_eq!(
+        doc.plan.given.get("items"),
+        Some(&Literal::List(vec![
+            Literal::Object(obj.clone()),
+            Literal::Object(obj),
+        ]))
+    );
+}
+
+#[test]
+fn yaml_block_scalar_all_blank_keep_and_folded_more_indented() {
+    let all_blank = read_yaml(
+        "mode: pipe\nfrom: asset\npipe:\n  - op: filter\n    where:\n      field: x\n      op: '=='\n      value: |+\n\n\n",
+        &DocLimits::CRATE,
+        UnknownKeyPolicy::Warn,
+    )
+    .unwrap();
+    assert_eq!(
+        first_filter_value(&all_blank.plan),
+        &Operand::Literal(Literal::Text("\n\n".into()))
+    );
+
+    let folded = read_yaml(
+        "mode: pipe\nfrom: asset\npipe:\n  - op: filter\n    where:\n      field: x\n      op: '=='\n      value: >\n        a\n          indented\n        b\n",
+        &DocLimits::CRATE,
+        UnknownKeyPolicy::Warn,
+    )
+    .unwrap();
+    assert_eq!(
+        first_filter_value(&folded.plan),
+        &Operand::Literal(Literal::Text("a\n  indented\nb\n".into()))
+    );
+}
+
+#[test]
+fn yaml_edge_case_nested_seq() {
+    let doc = read_yaml(
+        "mode: pipe\nfrom: asset\nparameters:\n  items:\n    - - 1\npipe: []\n",
+        &DocLimits::CRATE,
+        UnknownKeyPolicy::Warn,
+    )
+    .unwrap();
+    assert_eq!(
+        doc.plan.given.get("items"),
+        Some(&Literal::List(vec![Literal::List(vec![Literal::Int(1)])]))
+    );
+}
+
+#[test]
+fn yaml_edge_case_empty_flow_comma() {
+    expect_yaml_err(
+        "mode: pipe\nfrom: asset\nparameters:\n  items: [,]\npipe: []\n",
+        ErrorKind::BadDocument,
+    );
+}
+
+#[test]
+fn yaml_edge_case_double_anchor() {
+    expect_yaml_err(
+        "mode: pipe\nfrom: asset\nparameters:\n  a: &x &y 1\npipe: []\n",
+        ErrorKind::BadDocument,
+    );
+}
+
+#[test]
+fn yaml_edge_case_acyclic_key_alias_chain_depth() {
+    let mut yaml = String::from("mode: pipe\nfrom: asset\nparameters:\n  k0: &k0 leaf\n");
+    for i in 1..=135 {
+        yaml.push_str(&format!("  k{i}: &k{i} *k{prev}\n", prev = i - 1));
+    }
+    yaml.push_str("  *k135: 1\npipe: []\n");
+    let errs = read_yaml(&yaml, &DocLimits::CRATE, UnknownKeyPolicy::Warn).unwrap_err();
+    assert!(
+        errs.iter().any(|e| e.kind == ErrorKind::TooDeep),
+        "expected TooDeep, got {errs:?}"
+    );
+    assert!(
+        !format!("{errs:?}").contains("cyclic"),
+        "acyclic alias chain must not be reported as cyclic: {errs:?}"
+    );
+}
+
+#[test]
+fn yaml_edge_case_raw_nul_in_double_quoted_string() {
+    expect_yaml_err(&filter_yaml("\"a\x00b\""), ErrorKind::BadDocument);
+}
+
+#[test]
+fn yaml_edge_case_flow_colon_in_url_key() {
+    let doc = read_yaml(
+        "mode: pipe\nfrom: asset\nparameters: {http://x: 1}\npipe: []\n",
+        &DocLimits::CRATE,
+        UnknownKeyPolicy::Warn,
+    )
+    .unwrap();
+    assert_eq!(doc.plan.given.get("http://x"), Some(&Literal::Int(1)));
+}
+
+#[test]
+fn yaml_edge_case_tab_after_seq_dash() {
+    expect_yaml_err(
+        "mode: pipe\nfrom: asset\npipe:\n  -\top: tap\n",
+        ErrorKind::BadDocument,
+    );
+}
+
+#[test]
+fn yaml_norway_words_as_keys_and_values_block_and_flow() {
+    for word in [
+        "no", "No", "NO", "yes", "Yes", "YES", "on", "On", "ON", "off", "Off", "OFF", "y", "n",
+        "Y", "N",
+    ] {
+        // Block value.
+        let bv = read_yaml(
+            &filter_yaml(word),
+            &DocLimits::CRATE,
+            UnknownKeyPolicy::Warn,
+        )
+        .unwrap();
+        assert_eq!(
+            first_filter_value(&bv.plan),
+            &Operand::Literal(Literal::Text(word.into())),
+            "block value failed for {word}"
+        );
+
+        // Block key.
+        let bk = read_yaml(
+            &format!("mode: pipe\nfrom: asset\nparameters:\n  {word}: 1\npipe: []\n"),
+            &DocLimits::CRATE,
+            UnknownKeyPolicy::Warn,
+        )
+        .unwrap();
+        assert_eq!(
+            bk.plan.given.get(word),
+            Some(&Literal::Int(1)),
+            "block key failed for {word}"
+        );
+
+        // Flow value.
+        let fv = read_yaml(
+            &format!("mode: pipe\nfrom: asset\nparameters: {{k: {word}}}\npipe: []\n"),
+            &DocLimits::CRATE,
+            UnknownKeyPolicy::Warn,
+        )
+        .unwrap();
+        assert_eq!(
+            fv.plan.given.get("k"),
+            Some(&Literal::Text(word.into())),
+            "flow value failed for {word}"
+        );
+
+        // Flow key.
+        let fk = read_yaml(
+            &format!("mode: pipe\nfrom: asset\nparameters: {{{word}: 1}}\npipe: []\n"),
+            &DocLimits::CRATE,
+            UnknownKeyPolicy::Warn,
+        )
+        .unwrap();
+        assert_eq!(
+            fk.plan.given.get(word),
+            Some(&Literal::Int(1)),
+            "flow key failed for {word}"
+        );
+    }
+}
+
+#[test]
+fn yaml_duplicate_anchor_redefinition() {
+    let yaml =
+        "mode: pipe\nfrom: asset\nparameters:\n  a: &x 1\n  b: *x\n  c: &x 2\n  d: *x\npipe: []\n";
+    let doc = read_yaml(yaml, &DocLimits::CRATE, UnknownKeyPolicy::Warn).unwrap();
+    assert_eq!(doc.plan.given.get("a"), Some(&Literal::Int(1)));
+    assert_eq!(doc.plan.given.get("b"), Some(&Literal::Int(1)));
+    assert_eq!(doc.plan.given.get("c"), Some(&Literal::Int(2)));
+    assert_eq!(doc.plan.given.get("d"), Some(&Literal::Int(2)));
 }

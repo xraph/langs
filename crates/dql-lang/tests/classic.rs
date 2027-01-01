@@ -570,3 +570,284 @@ fn classic_deep_where_does_not_overflow_one_mib_stack() {
         .unwrap();
     handle.join().unwrap();
 }
+
+#[test]
+fn classic_join_alias_preserves_utf8_in_expr_strings() {
+    let input = r#"{
+        "from":"asset",
+        "join":[{"dataset":"site","alias":"s","on":{"left":"site","right":"site"},"type":"left"}],
+        "computed":[
+            {"name":"c","expr":"\"café\" ++ s.label"},
+            {"name":"d","expr":"\"\\é\" ++ s.label"}
+        ],
+        "select":["id","c","d"]
+    }"#;
+    let doc = read_json(input, &DocLimits::CRATE, UnknownKeyPolicy::Warn).unwrap();
+    assert!(matches!(
+        &doc.plan.pipe[1].step,
+        Step::Compute {
+            target,
+            source: dql_lang::ComputeSource::Expr(e)
+        } if target == "c" && e.source == "\"café\" ++ s_label"
+    ));
+    assert!(matches!(
+        &doc.plan.pipe[2].step,
+        Step::Compute {
+            target,
+            source: dql_lang::ComputeSource::Expr(e)
+        } if target == "d" && e.source == "\"\\é\" ++ s_label"
+    ));
+}
+
+#[test]
+fn classic_join_alias_select_expr_uses_post_rename_column() {
+    let input = r#"{
+        "from":"asset",
+        "join":[{"dataset":"site","alias":"s","on":{"left":"site","right":"site"},"type":"left"}],
+        "select":["s.label",{"expr":"upper(s.label)","as":"u"}]
+    }"#;
+    let doc = read_json(input, &DocLimits::CRATE, UnknownKeyPolicy::Warn).unwrap();
+    let rename_pos = doc
+        .plan
+        .pipe
+        .iter()
+        .position(|st| matches!(st.step, Step::Rename { .. }));
+    let project_pos = doc
+        .plan
+        .pipe
+        .iter()
+        .position(|st| matches!(st.step, Step::Project { .. }))
+        .expect("expected Project stage");
+    let proj_items = match &doc.plan.pipe[project_pos].step {
+        Step::Project {
+            spec: ProjectSpec::Select(items),
+        } => items,
+        other => panic!("expected Project Select, got {other:?}"),
+    };
+    let expr_src = proj_items
+        .iter()
+        .find_map(|item| match item {
+            SelectItem::Expr { expr, alias } if alias == "u" => Some(expr.source.as_str()),
+            _ => None,
+        })
+        .expect("expected expr alias u");
+
+    if let Some(rpos) = rename_pos
+        && rpos < project_pos
+    {
+        let Step::Rename { map } = &doc.plan.pipe[rpos].step else {
+            unreachable!();
+        };
+        if let Some((_, new_name)) = map.iter().find(|(old, _)| old == "s_label") {
+            assert_eq!(
+                expr_src,
+                format!("upper({new_name})"),
+                "Project expr must reference post-rename column after Rename {map:?}"
+            );
+            return;
+        }
+    }
+    assert_eq!(expr_src, "upper(s_label)");
+}
+
+#[test]
+fn classic_join_alias_duplicate_select_aliases_preserved() {
+    let input = r#"{
+        "from":"asset",
+        "join":[{"dataset":"site","alias":"s","on":{"left":"site","right":"site"},"type":"left"}],
+        "select":[{"field":"s.label","as":"x"},{"field":"s.label","as":"y"}]
+    }"#;
+    let doc = read_json(input, &DocLimits::CRATE, UnknownKeyPolicy::Warn).unwrap();
+    let project_pos = doc
+        .plan
+        .pipe
+        .iter()
+        .position(|st| matches!(st.step, Step::Project { .. }))
+        .expect("expected Project stage");
+    let proj_items = match &doc.plan.pipe[project_pos].step {
+        Step::Project {
+            spec: ProjectSpec::Select(items),
+        } => items,
+        other => panic!("expected Project Select, got {other:?}"),
+    };
+    assert_eq!(proj_items.len(), 2);
+
+    let mut s_label_renamed_to: Option<&str> = None;
+    let mut rename_targets: Vec<&str> = Vec::new();
+    for st in &doc.plan.pipe[..project_pos] {
+        if let Step::Rename { map } = &st.step {
+            for (old, new_name) in map {
+                rename_targets.push(new_name.as_str());
+                if old == "s_label" {
+                    s_label_renamed_to = Some(new_name.as_str());
+                }
+            }
+        }
+    }
+
+    let mut out_names = Vec::new();
+    for item in proj_items {
+        let SelectItem::Field { field, alias } = item else {
+            panic!("expected SelectItem::Field, got {item:?}");
+        };
+        let valid_src = if let Some(target) = s_label_renamed_to {
+            field == target || rename_targets.contains(&field.as_str())
+        } else {
+            field == "s_label"
+        };
+        assert!(
+            valid_src,
+            "Project references nonexistent column {field:?} after renames (s_label -> {s_label_renamed_to:?}) in {:?}",
+            doc.plan.pipe
+        );
+        out_names.push(alias.as_deref().unwrap_or(field.as_str()));
+    }
+    assert_eq!(out_names, vec!["x", "y"]);
+}
+
+#[test]
+fn classic_join_alias_does_not_rewrite_non_ascii_prefixed_ident() {
+    let input = r#"{
+        "from":"asset",
+        "join":[{"dataset":"site","alias":"s","on":{"left":"site","right":"site"},"type":"left"}],
+        "computed":[{"name":"c","expr":"rés.label"}],
+        "select":["id","c"]
+    }"#;
+    let doc = read_json(input, &DocLimits::CRATE, UnknownKeyPolicy::Warn).unwrap();
+    assert!(matches!(
+        &doc.plan.pipe[1].step,
+        Step::Compute {
+            target,
+            source: dql_lang::ComputeSource::Expr(e)
+        } if target == "c" && e.source == "rés.label"
+    ));
+}
+
+#[test]
+fn classic_join_alias_does_not_overwrite_base_column_on_select() {
+    let input = r#"{
+        "from":"asset",
+        "join":[{"dataset":"site","alias":"s","on":{"left":"site","right":"site"},"type":"left"}],
+        "select":["s.label","label"]
+    }"#;
+    let doc = read_json(input, &DocLimits::CRATE, UnknownKeyPolicy::Warn).unwrap();
+    for st in &doc.plan.pipe {
+        if let Step::Rename { map } = &st.step {
+            assert!(
+                !map.contains(&("s_label".into(), "label".into())),
+                "Rename must not overwrite base column label: {map:?}"
+            );
+        }
+    }
+    let proj = doc
+        .plan
+        .pipe
+        .iter()
+        .find_map(|st| match &st.step {
+            Step::Project {
+                spec: ProjectSpec::Select(items),
+            } => Some(items),
+            _ => None,
+        })
+        .expect("expected Project stage");
+    assert_eq!(proj.len(), 2);
+    let src0 = match &proj[0] {
+        SelectItem::Field { field, .. } => field.as_str(),
+        other => panic!("expected Field, got {other:?}"),
+    };
+    let src1 = match &proj[1] {
+        SelectItem::Field { field, .. } => field.as_str(),
+        other => panic!("expected Field, got {other:?}"),
+    };
+    assert_ne!(
+        src0, src1,
+        "s.label and base label must project from distinct source columns: {proj:?}"
+    );
+}
+
+#[test]
+fn classic_null_aggregate_having_and_group_by_treated_as_absent() {
+    let agg_null = r#"{"from":"asset","aggregate":null,"select":["id"]}"#;
+    let doc = read_json(agg_null, &DocLimits::CRATE, UnknownKeyPolicy::Warn).unwrap();
+    assert_eq!(doc.plan.pipe.len(), 2);
+    assert!(matches!(
+        &doc.plan.pipe[0].step,
+        Step::Limit {
+            n: ParamOr::Value(100)
+        }
+    ));
+    assert!(matches!(
+        &doc.plan.pipe[1].step,
+        Step::Project {
+            spec: ProjectSpec::Select(items)
+        } if items == &vec![SelectItem::Field {
+            field: "id".into(),
+            alias: None
+        }]
+    ));
+
+    for input in [
+        r#"{"from":"asset","having":null}"#,
+        r#"{"from":"asset","groupBy":null}"#,
+    ] {
+        let d = read_json(input, &DocLimits::CRATE, UnknownKeyPolicy::Warn)
+            .unwrap_or_else(|e| panic!("expected Ok for {input}, got {e:?}"));
+        assert_eq!(d.plan.pipe.len(), 1);
+        assert!(matches!(
+            &d.plan.pipe[0].step,
+            Step::Limit {
+                n: ParamOr::Value(100)
+            }
+        ));
+    }
+}
+
+#[test]
+fn classic_rejects_write_delete_and_negative_limit_and_no_dup_renamed_computed() {
+    let write_errs = read_json(
+        r#"{"mode":"classic","write":"delete","from":"asset","all":true}"#,
+        &DocLimits::CRATE,
+        UnknownKeyPolicy::Warn,
+    )
+    .unwrap_err();
+    assert!(
+        write_errs.iter().any(|e| e.kind == ErrorKind::BadShape),
+        "expected BadShape for classic with write=delete, got {write_errs:?}"
+    );
+
+    let lim_errs = read_json(
+        r#"{"from":"asset","limit":-1}"#,
+        &DocLimits::CRATE,
+        UnknownKeyPolicy::Warn,
+    )
+    .unwrap_err();
+    assert!(
+        lim_errs.iter().any(|e| e.kind == ErrorKind::BadValue),
+        "expected BadValue for classic limit=-1, got {lim_errs:?}"
+    );
+
+    let renamed = read_json(
+        r#"{"from":"asset","computed":[{"name":"c","expr":"id * 2"}],"select":[{"field":"c","as":"c2"}]}"#,
+        &DocLimits::CRATE,
+        UnknownKeyPolicy::Warn,
+    )
+    .unwrap();
+    let proj = renamed
+        .plan
+        .pipe
+        .iter()
+        .find_map(|st| match &st.step {
+            Step::Project {
+                spec: ProjectSpec::Select(items),
+            } => Some(items),
+            _ => None,
+        })
+        .expect("expected Project stage");
+    assert_eq!(
+        proj,
+        &vec![SelectItem::Field {
+            field: "c".into(),
+            alias: Some("c2".into())
+        }]
+    );
+}

@@ -304,6 +304,54 @@ fn collect_strings(val: &JVal, out: &mut BTreeSet<String>) {
     }
 }
 
+fn collect_refs(val: &JVal, out: &mut BTreeSet<String>) {
+    let mut stack = vec![val];
+    while let Some(cur) = stack.pop() {
+        match &cur.kind {
+            JKind::List(items) => {
+                for item in items {
+                    stack.push(item);
+                }
+            }
+            JKind::Obj(fields) => {
+                for (k, v) in fields {
+                    if k == "$ref"
+                        && let Some(r) = v.as_str()
+                    {
+                        out.insert(r.to_string());
+                    }
+                    stack.push(v);
+                }
+            }
+            JKind::Null | JKind::Bool | JKind::Num | JKind::Str(_) => {}
+        }
+    }
+}
+
+fn resolve_def<'a>(defs: &'a JVal, node: &'a JVal) -> &'a JVal {
+    let mut cur = node;
+    for _ in 0..8 {
+        if let Some(r) = cur.get("$ref").and_then(JVal::as_str)
+            && let Some(name) = r.strip_prefix("#/$defs/")
+            && let Some(target) = defs.get(name)
+        {
+            cur = target;
+            continue;
+        }
+        return cur;
+    }
+    cur
+}
+
+fn has_schema_type(defs: &JVal, node: &JVal) -> bool {
+    let target = resolve_def(defs, node);
+    target.get("type").is_some()
+        || target.get("oneOf").is_some()
+        || target.get("anyOf").is_some()
+        || target.get("allOf").is_some()
+        || target.get("enum").is_some()
+}
+
 fn flag_matches(section_lower: &str, labels: &[&str], expected: bool) -> bool {
     let want_tokens = if expected {
         &["yes", "true"][..]
@@ -374,14 +422,210 @@ fn json_schema_is_valid_draft_2020_12_and_covers_all_49_steps() {
             "json_schema() missing token {required_token}"
         );
     }
+
+    check_schema_refs_and_classic(&parsed, one_of);
 }
 
-fn spot_check_keys(op: &str) -> &'static [&'static str] {
-    match op {
-        "filter" => &["where"],
-        "project" => &["select", "drop"],
-        "limit" => &["n"],
-        "walk" => &[
+fn check_schema_refs_and_classic(parsed: &JVal, one_of: &[JVal]) {
+    // L7 & L8: every $ref resolves, $defs/wrappers is referenced, pipeDocument does not require
+    // "pipe", and classicDocument defines typed properties for join/computed/groupBy/aggregate/select/orderBy.
+    let defs = parsed.get("$defs").expect("json_schema() missing $defs");
+    let mut refs = BTreeSet::new();
+    collect_refs(parsed, &mut refs);
+    assert!(!refs.is_empty(), "expected at least one $ref in schema");
+    for r in &refs {
+        let name = r
+            .strip_prefix("#/$defs/")
+            .unwrap_or_else(|| panic!("unexpected $ref format: {r}"));
+        assert!(defs.get(name).is_some(), "unresolved $ref target {r}");
+    }
+    assert!(
+        defs.get("wrappers").is_some(),
+        "expected $defs/wrappers to exist"
+    );
+    assert!(
+        refs.contains("#/$defs/wrappers"),
+        "$defs/wrappers is unused; expected at least one $ref to #/$defs/wrappers"
+    );
+
+    let pipe_doc = defs
+        .get("pipeDocument")
+        .or_else(|| Some(resolve_def(defs, &one_of[0])))
+        .expect("missing pipeDocument schema");
+    if let Some(req) = pipe_doc.get("required").and_then(JVal::as_list) {
+        assert!(
+            !req.iter().any(|v| v.as_str() == Some("pipe")),
+            "pipeDocument must not require \"pipe\" (doc_read.rs treats it as optional)"
+        );
+    }
+
+    let classic_doc = defs
+        .get("classicDocument")
+        .or_else(|| Some(resolve_def(defs, &one_of[1])))
+        .expect("missing classicDocument schema");
+    let classic_props = classic_doc
+        .get("properties")
+        .expect("classicDocument missing properties");
+    for prop in [
+        "join",
+        "computed",
+        "groupBy",
+        "aggregate",
+        "select",
+        "orderBy",
+    ] {
+        let entry = classic_props
+            .get(prop)
+            .unwrap_or_else(|| panic!("classicDocument missing property {prop}"));
+        let resolved = resolve_def(defs, entry);
+        assert_eq!(
+            resolved.get("type").and_then(JVal::as_str),
+            Some("array"),
+            "classicDocument.properties.{prop} must be typed as array"
+        );
+        let items = resolved
+            .get("items")
+            .unwrap_or_else(|| panic!("classicDocument.properties.{prop} missing items schema"));
+        assert!(
+            has_schema_type(defs, items),
+            "classicDocument.properties.{prop}.items must define a schema type"
+        );
+        if matches!(prop, "join" | "computed" | "aggregate" | "orderBy") {
+            let item_resolved = resolve_def(defs, items);
+            let has_props = item_resolved
+                .get("properties")
+                .is_some_and(|p| matches!(&p.kind, JKind::Obj(f) if !f.is_empty()));
+            assert!(
+                has_props,
+                "classicDocument.properties.{prop}.items must define non-empty object properties"
+            );
+        }
+    }
+}
+
+const STEP_KEYS: &[(&str, &[&str])] = &[
+    ("filter", &["where"]),
+    ("project", &["select", "drop"]),
+    ("rename", &["map"]),
+    ("drop", &["columns"]),
+    ("compute", &["as", "expr", "kind", "formula"]),
+    ("sheet", &["formulas", "onError", "columnBudgetBytes"]),
+    ("transform", &["compute", "drop", "replace"]),
+    ("cast", &["casts"]),
+    ("dropNulls", &["columns", "any"]),
+    (
+        "fillNulls",
+        &["columns", "method", "value", "partitionBy", "orderBy"],
+    ),
+    ("flatten", &["field", "as", "indexAs", "preserveEmpty"]),
+    ("unnestObject", &["field", "prefix", "drop"]),
+    ("nest", &["by", "into", "include"]),
+    (
+        "pivot",
+        &[
+            "columnKey",
+            "valueField",
+            "rowKeys",
+            "aggregate",
+            "fillValue",
+            "prefix",
+        ],
+    ),
+    ("unpivot", &["nameAs", "valueAs", "idCols", "valueCols"]),
+    ("distinct", &["by"]),
+    ("dedupe", &["by", "keep", "orderBy"]),
+    ("sample", &["n", "ratio", "seed", "method"]),
+    ("assert", &["expr", "scope", "message"]),
+    ("timeBucket", &["field", "interval", "as", "tz", "origin"]),
+    (
+        "gapfill",
+        &[
+            "field", "interval", "start", "end", "method", "value", "groupBy", "carry",
+        ],
+    ),
+    ("sort", &["by"]),
+    ("limit", &["n"]),
+    ("skip", &["n"]),
+    ("topPerGroup", &["n", "by", "partitionBy"]),
+    ("groupBy", &["keys"]),
+    ("aggregate", &["aggs", "keys"]),
+    (
+        "histogram",
+        &["field", "bins", "min", "max", "asCount", "asStart", "asEnd"],
+    ),
+    (
+        "window",
+        &[
+            "fn",
+            "as",
+            "orderBy",
+            "field",
+            "partitionBy",
+            "offset",
+            "default",
+        ],
+    ),
+    (
+        "lookup",
+        &[
+            "dataset",
+            "on",
+            "as",
+            "select",
+            "mode",
+            "where",
+            "limit",
+            "cacheTtlMs",
+        ],
+    ),
+    (
+        "join",
+        &["type", "dataset", "on", "as", "select", "where", "limit"],
+    ),
+    (
+        "asofJoin",
+        &[
+            "dataset",
+            "leftTime",
+            "rightTime",
+            "leftKey",
+            "rightKey",
+            "direction",
+            "tolerance",
+            "as",
+            "select",
+            "where",
+            "limit",
+        ],
+    ),
+    ("crossJoin", &["dataset", "as", "select", "where", "limit"]),
+    ("intersect", &["sources", "by"]),
+    ("except", &["left", "right", "by"]),
+    ("merge", &["sources"]),
+    ("branch", &["when", "then", "else"]),
+    ("tap", &["label"]),
+    (
+        "callFunction",
+        &["name", "args", "as", "mode", "pure", "literalArgs"],
+    ),
+    (
+        "callApp",
+        &[
+            "appId",
+            "method",
+            "payload",
+            "capability",
+            "batch",
+            "dataset",
+        ],
+    ),
+    ("algo", &["name", "params"]),
+    ("asOf", &["at"]),
+    ("match", &["columns", "for", "as"]),
+    ("near", &["field", "to", "within", "as"]),
+    (
+        "walk",
+        &[
             "links",
             "direction",
             "depth",
@@ -393,22 +637,21 @@ fn spot_check_keys(op: &str) -> &'static [&'static str] {
             "to",
             "as",
         ],
-        "with" => &["link", "as", "select", "where", "orderBy", "limit"],
-        "set" => &["set"],
-        "rows" => &["rows"],
-        "returning" => &["columns"],
-        "join" => &["type", "dataset", "on", "as", "select", "where", "limit"],
-        "asofJoin" => &[
-            "dataset",
-            "leftTime",
-            "rightTime",
-            "leftKey",
-            "rightKey",
-            "direction",
-            "tolerance",
-        ],
-        _ => &[],
-    }
+    ),
+    (
+        "with",
+        &["link", "as", "select", "where", "orderBy", "limit"],
+    ),
+    ("set", &["set"]),
+    ("rows", &["rows"]),
+    ("returning", &["columns"]),
+];
+
+fn spot_check_keys(op: &str) -> &'static [&'static str] {
+    STEP_KEYS
+        .iter()
+        .find(|(name, _)| *name == op)
+        .map_or_else(|| panic!("unhandled step {op} in key table"), |(_, k)| *k)
 }
 
 #[test]

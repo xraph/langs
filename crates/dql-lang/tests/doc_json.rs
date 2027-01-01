@@ -6,8 +6,9 @@ use std::path::Path;
 
 use dql_lang::{
     CallArg, CallMode, Condition, DocLimits, DqlError, ErrorKind, Expand, FlagOrList, Head,
-    Literal, Operand, ParamOr, ParamType, Place, Plan, PlanOptions, ProjectSpec, SelectItem,
-    SetValue, Source, Stage, Step, UnknownKeyPolicy, WarningKind, read_json, write_json,
+    Literal, NearTarget, Operand, ParamOr, ParamType, Place, Plan, PlanOptions, ProjectSpec,
+    SelectItem, SetValue, Source, Stage, Step, UnknownKeyPolicy, WarningKind, read_json, read_yaml,
+    write_json, write_yaml,
 };
 
 #[derive(Clone, Debug)]
@@ -1196,5 +1197,205 @@ fn all_non_classic_spec_case_files_round_trip_or_fail_reading() {
     assert!(
         round_tripped >= 850,
         "expected >= 850 round-tripped docs, got {round_tripped}"
+    );
+}
+
+#[test]
+fn near_text_dollar_round_trips_json_and_yaml() {
+    let plan = Plan {
+        params: Vec::new(),
+        given: BTreeMap::new(),
+        options: PlanOptions::default(),
+        head: Head::Source(Source::Dataset("asset".into())),
+        pipe: vec![Stage {
+            id: None,
+            from: None,
+            step: Step::Near {
+                field: "notes".into(),
+                target: NearTarget::Text("$v".into()),
+                within: None,
+                alias: None,
+            },
+            at: None,
+        }],
+    };
+    let json = write_json(&plan).unwrap();
+    let jrt = read_json(&json, &DocLimits::CRATE, UnknownKeyPolicy::Warn)
+        .unwrap_or_else(|e| panic!("near text JSON round-trip failed on {json}: {e:?}"));
+    assert_eq!(jrt.plan.normalize(), plan.normalize());
+    assert!(matches!(
+        &jrt.plan.pipe[0].step,
+        Step::Near {
+            target: NearTarget::Text(t),
+            ..
+        } if t == "$v"
+    ));
+
+    let yaml = write_yaml(&plan).unwrap();
+    let yrt = read_yaml(&yaml, &DocLimits::CRATE, UnknownKeyPolicy::Warn)
+        .unwrap_or_else(|e| panic!("near text YAML round-trip failed on:\n{yaml}\n{e:?}"));
+    assert_eq!(yrt.plan.normalize(), plan.normalize());
+    assert!(matches!(
+        &yrt.plan.pipe[0].step,
+        Step::Near {
+            target: NearTarget::Text(t),
+            ..
+        } if t == "$v"
+    ));
+}
+
+#[test]
+fn literal_objects_shaped_like_wrappers_round_trip() {
+    let mut text_obj = BTreeMap::new();
+    text_obj.insert("$text".into(), Literal::Text("hello".into()));
+    let filter_plan = Plan {
+        params: Vec::new(),
+        given: BTreeMap::new(),
+        options: PlanOptions::default(),
+        head: Head::Source(Source::Dataset("asset".into())),
+        pipe: vec![Stage {
+            id: None,
+            from: None,
+            step: Step::Filter {
+                filter: Condition::Test {
+                    field: "x".into(),
+                    op: dql_lang::TestOp::Compare(
+                        dql_lang::CompareOp::Eq,
+                        Operand::Literal(Literal::Object(text_obj.clone())),
+                    ),
+                    at: None,
+                },
+            },
+            at: None,
+        }],
+    };
+    let fjson = write_json(&filter_plan).unwrap();
+    let frt = read_json(&fjson, &DocLimits::CRATE, UnknownKeyPolicy::Warn)
+        .unwrap_or_else(|e| panic!("filter wrapper-shaped object failed on {fjson}: {e:?}"));
+    assert_eq!(
+        first_filter_value(&frt.plan),
+        &Operand::Literal(Literal::Object(text_obj))
+    );
+
+    let mut param_obj = BTreeMap::new();
+    param_obj.insert("$param".into(), Literal::Text("n".into()));
+    for literal_args in [true, false] {
+        let call_plan = Plan {
+            params: Vec::new(),
+            given: BTreeMap::new(),
+            options: PlanOptions::default(),
+            head: Head::Source(Source::Dataset("asset".into())),
+            pipe: vec![Stage {
+                id: None,
+                from: None,
+                step: Step::CallFunction {
+                    name: "f".into(),
+                    args: vec![(
+                        "a".into(),
+                        CallArg::Literal(Literal::Object(param_obj.clone())),
+                    )],
+                    alias: None,
+                    mode: CallMode::PerRow,
+                    pure: false,
+                    literal_args,
+                },
+                at: None,
+            }],
+        };
+        let cjson = write_json(&call_plan).unwrap();
+        let crt =
+            read_json(&cjson, &DocLimits::CRATE, UnknownKeyPolicy::Warn).unwrap_or_else(|e| {
+                panic!("callFunction literal_args={literal_args} failed on {cjson}: {e:?}")
+            });
+        match &crt.plan.pipe[0].step {
+            Step::CallFunction { args, .. } => {
+                assert_eq!(
+                    args,
+                    &vec![(
+                        "a".into(),
+                        CallArg::Literal(Literal::Object(param_obj.clone()))
+                    )],
+                    "literal_args={literal_args} misinterpreted object on {cjson}"
+                );
+            }
+            other => panic!("expected CallFunction, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn gapfill_rejects_both_end_and_to() {
+    expect_err_kind(
+        r#"{"mode":"pipe","from":"asset","pipe":[{"op":"gapfill","field":"t","interval":"1h","end":"2026-01-02","to":"2026-01-03"}]}"#,
+        ErrorKind::BadShape,
+    );
+}
+
+#[test]
+fn branch_null_else_missing_pipe_wrapper_extra_keys_and_read_write_flags() {
+    let br = read_json(
+        r#"{"mode":"pipe","from":"asset","pipe":[{"op":"branch","when":"a > 1","then":[{"op":"tap"}],"else":null}]}"#,
+        &DocLimits::CRATE,
+        UnknownKeyPolicy::Warn,
+    )
+    .unwrap();
+    assert!(matches!(
+        &br.plan.pipe[0].step,
+        Step::Branch { else_pipe, .. } if else_pipe.is_empty()
+    ));
+
+    expect_err_kind(
+        &filter_doc(r#"{"$text":"$x","extra":1}"#),
+        ErrorKind::BadShape,
+    );
+    expect_err_kind(
+        r#"{"mode":"pipe","from":"asset","pipe":[{"op":"callFunction","name":"f","args":{"p":{"$param":"n","extra":1}}}]}"#,
+        ErrorKind::BadShape,
+    );
+
+    let no_pipe = read_json(
+        r#"{"mode":"pipe","from":"asset"}"#,
+        &DocLimits::CRATE,
+        UnknownKeyPolicy::Warn,
+    )
+    .unwrap();
+    assert_eq!(no_pipe.plan.pipe, Vec::new());
+
+    expect_err_kind(
+        r#"{"mode":"pipe","from":"asset","on":["code"],"pipe":[]}"#,
+        ErrorKind::BadShape,
+    );
+    expect_err_kind(
+        r#"{"mode":"pipe","from":"asset","all":true,"pipe":[]}"#,
+        ErrorKind::BadShape,
+    );
+}
+
+#[test]
+fn deep_large_key_json_parses_within_sanity_bound() {
+    let mut input = String::from(r#"{"mode":"pipe","from":"asset","parameters":"#);
+    let pad = "k".repeat(4000);
+    for i in 0..100 {
+        input.push_str(&format!(r#"{{"k{i:03}_{pad}":"#));
+    }
+    input.push('[');
+    for i in 0..1000 {
+        if i > 0 {
+            input.push(',');
+        }
+        input.push_str(&i.to_string());
+    }
+    input.push(']');
+    input.extend(std::iter::repeat_n('}', 100));
+    input.push_str(r#","pipe":[]}"#);
+    assert!(input.len() < DocLimits::CRATE.max_bytes);
+
+    let start = std::time::Instant::now();
+    let doc = read_json(&input, &DocLimits::CRATE, UnknownKeyPolicy::Warn).unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(doc.plan.pipe, Vec::new());
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "parsing 100 nested 4 KB keys + 1,000 ints took too long: {elapsed:?}"
     );
 }
