@@ -1,0 +1,20 @@
+// Workspace linking the Go language modules and their LSP command modules.
+// cmd/dtl-lsp and cmd/dql-lsp stay separate modules so dtl and dql stay
+// dependency-light and `go install` works without replace directives in their
+// go.mod files. Local replace directives here let Go resolve the unreleased
+// v0.0.0 versions from this checkout before tags exist.
+go 1.26.0
+
+use (
+	./dql
+	./dql/cmd/dql-lsp
+	./dtl
+	./dtl/cmd/dtl-lsp
+	./langserver
+)
+
+replace (
+	github.com/xraph/langs/go/dql v0.0.0 => ./dql
+	github.com/xraph/langs/go/dtl v0.0.0 => ./dtl
+	github.com/xraph/langs/go/langserver v0.0.0 => ./langserver
+)
