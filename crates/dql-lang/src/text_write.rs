@@ -1620,32 +1620,25 @@ impl TextWriter {
         }
         self.out.push_str(&agg.func.to_ascii_lowercase());
         self.out.push('(');
-        let mut first = true;
         if let Some(f) = &agg.field {
             if f == "*" {
                 self.out.push('*');
             } else {
                 self.write_name(f);
             }
-            first = false;
         } else if agg.expr.is_none() {
             self.out.push('*');
-            first = false;
         }
         if let Some(expr) = &agg.expr {
-            if !first {
+            if agg.field.is_some() {
                 self.out.push_str(", ");
             }
             self.out.push_str("expr ");
             self.write_raw(&expr.source);
-            first = false;
         }
         for arg in &agg.args {
-            if !first {
-                self.out.push_str(", ");
-            }
+            self.out.push_str(", ");
             self.write_operand(arg);
-            first = false;
         }
         self.out.push_str(") as ");
         self.write_name(&agg.target);

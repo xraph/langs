@@ -151,6 +151,21 @@ struct Parser<'a> {
     errors: Vec<DqlError>,
 }
 
+enum StrictValue {
+    Literal(Literal),
+    Param(String),
+}
+
+enum StageStart {
+    Leaf(Box<Stage>),
+    Frame(PipeFrame),
+}
+
+enum FrameStep {
+    Done(Box<Stage>),
+    Next(PipeFrame),
+}
+
 enum PipeFrame {
     Intersect {
         hdr: PipeHdr,
@@ -227,9 +242,7 @@ impl<'a> Parser<'a> {
     }
 
     fn push_err(&mut self, err: DqlError) {
-        if self.errors.len() < MAX_ERRORS {
-            self.errors.push(err);
-        }
+        self.errors.push(err);
     }
 
     fn push_opt_err(&mut self, err: Option<Box<DqlError>>) {
@@ -244,7 +257,8 @@ impl<'a> Parser<'a> {
         f: impl FnOnce(&mut Reader) -> Result<T, ()>,
     ) -> ParseRes<T> {
         decode_with_doc_reader(f).map_err(|errs| {
-            for mut err in errs {
+            let room = MAX_ERRORS.saturating_sub(self.errors.len());
+            for mut err in errs.into_iter().take(room) {
                 err.at = Some(Place::Text(span));
                 self.push_err(err);
             }
@@ -374,10 +388,6 @@ impl<'a> Parser<'a> {
                     self.recover_to_pipe();
                 }
             }
-        }
-        if !matches!(self.peek(0).kind, TokKind::Eof) {
-            let err = self.bad_cur("unexpected trailing text");
-            self.push_opt_err(err);
         }
 
         if !self.errors.is_empty() {
@@ -581,6 +591,16 @@ impl<'a> Parser<'a> {
         Ok(Head::Write(wh))
     }
 
+    fn eat_non_raw_name(&mut self) -> Option<String> {
+        let name = match &self.peek(0).kind {
+            TokKind::Word(s) | TokKind::Str(s) => (*s).to_string(),
+            TokKind::Lit(s) => s.clone(),
+            _ => return None,
+        };
+        self.next();
+        Some(name)
+    }
+
     fn parse_source_head(&mut self) -> ParseRes<Source> {
         let is_walk_head = self.is_word("walk")
             && matches!(
@@ -590,8 +610,8 @@ impl<'a> Parser<'a> {
             && matches!(self.peek(2).kind, TokKind::Op("("));
         if is_walk_head {
             self.next();
-            let table = self.parse_non_raw_name("expected table name in source walk")?;
-            self.need_op("(", "expected '(' in source walk")?;
+            let table = self.eat_non_raw_name().unwrap_or_default();
+            self.next();
             let mut start = vec![self.parse_value_operand(false)?];
             while self.eat_op(",") {
                 start.push(self.parse_value_operand(false)?);
@@ -824,41 +844,60 @@ impl<'a> Parser<'a> {
             .collect())
     }
 
-    fn parse_value_operand(&mut self, allow_bare: bool) -> ParseRes<Operand> {
+    fn try_parse_bare_operand(&mut self) -> Option<Operand> {
+        let kind = self.peek(0).kind.clone();
+        match kind {
+            TokKind::Raw(s) => {
+                self.next();
+                Some(Operand::Literal(Literal::Text(format!("`{s}`"))))
+            }
+            TokKind::Word(w) => {
+                let is_kw = (w.eq_ignore_ascii_case("json")
+                    && matches!(self.peek(1).kind, TokKind::Op("{" | "[")))
+                    || w.eq_ignore_ascii_case("true")
+                    || w.eq_ignore_ascii_case("false")
+                    || w.eq_ignore_ascii_case("null");
+                if is_kw {
+                    return None;
+                }
+                self.next();
+                Some(Operand::BareWord(w.to_string()))
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_strict_value(&mut self, allow_bare_json: bool) -> ParseRes<StrictValue> {
         self.check_cur_lex_err()?;
         match self.peek(0).kind.clone() {
             TokKind::Int(n) => {
                 self.next();
-                Ok(Operand::Literal(Literal::Int(n)))
+                Ok(StrictValue::Literal(Literal::Int(n)))
             }
             TokKind::Float(f) => {
                 self.next();
-                Ok(Operand::Literal(Literal::Float(f)))
+                Ok(StrictValue::Literal(Literal::Float(f)))
             }
             TokKind::Str(s) => {
                 self.next();
                 if let Some(p) = parse_param_name(s) {
-                    Ok(Operand::Param(p.to_string()))
+                    Ok(StrictValue::Param(p.to_string()))
                 } else {
-                    Ok(Operand::Literal(Literal::Text(s.to_string())))
+                    Ok(StrictValue::Literal(Literal::Text(s.to_string())))
                 }
             }
             TokKind::Lit(s) => {
                 self.next();
-                Ok(Operand::Literal(Literal::Text(s)))
+                Ok(StrictValue::Literal(Literal::Text(s)))
             }
             TokKind::Param(p) => {
                 self.next();
-                Ok(Operand::Param(p.to_string()))
+                Ok(StrictValue::Param(p.to_string()))
             }
             TokKind::Op("{") => {
                 let span = self.next().span;
-                let doc = self.parse_json_at(span, allow_bare)?;
-                Ok(Operand::Literal(doc_to_literal(&doc)))
-            }
-            TokKind::Raw(s) if allow_bare => {
-                self.next();
-                Ok(Operand::Literal(Literal::Text(format!("`{s}`"))))
+                let doc = self.parse_json_at(span, allow_bare_json)?;
+                Ok(StrictValue::Literal(doc_to_literal(&doc)))
             }
             TokKind::Word(w) => {
                 if w.eq_ignore_ascii_case("json")
@@ -867,40 +906,45 @@ impl<'a> Parser<'a> {
                     self.next();
                     let span = self.next().span;
                     let doc = self.parse_json_at(span, false)?;
-                    return Ok(Operand::Literal(doc_to_literal(&doc)));
+                    return Ok(StrictValue::Literal(doc_to_literal(&doc)));
                 }
                 if w.eq_ignore_ascii_case("true") {
                     self.next();
-                    return Ok(Operand::Literal(Literal::Bool(true)));
+                    return Ok(StrictValue::Literal(Literal::Bool(true)));
                 }
                 if w.eq_ignore_ascii_case("false") {
                     self.next();
-                    return Ok(Operand::Literal(Literal::Bool(false)));
+                    return Ok(StrictValue::Literal(Literal::Bool(false)));
                 }
                 if w.eq_ignore_ascii_case("null") {
                     self.next();
-                    return Ok(Operand::Literal(Literal::Null));
+                    return Ok(StrictValue::Literal(Literal::Null));
                 }
                 let tok = self.next();
-                if allow_bare {
-                    Ok(Operand::BareWord(w.to_string()))
-                } else {
-                    Err(err_box(
-                        ErrorKind::BareWord,
-                        tok.span,
-                        "bare word is not allowed here",
-                    ))
-                }
+                Err(err_box(
+                    ErrorKind::BareWord,
+                    tok.span,
+                    "bare word is not allowed here",
+                ))
             }
             _ => Err(self.bad_cur("expected value")),
         }
     }
 
+    fn parse_value_operand(&mut self, allow_bare: bool) -> ParseRes<Operand> {
+        if allow_bare && let Some(op) = self.try_parse_bare_operand() {
+            return Ok(op);
+        }
+        match self.parse_strict_value(allow_bare)? {
+            StrictValue::Literal(lit) => Ok(Operand::Literal(lit)),
+            StrictValue::Param(p) => Ok(Operand::Param(p)),
+        }
+    }
+
     fn parse_value_doc(&mut self) -> ParseRes<DocValue> {
-        match self.parse_value_operand(false)? {
-            Operand::Param(p) => Ok(DocValue::Text(format!("${p}"))),
-            Operand::Literal(lit) => Ok(DocBuilder::new().literal_to_doc(&lit)),
-            Operand::BareWord(w) => Ok(DocValue::Text(w)),
+        match self.parse_strict_value(false)? {
+            StrictValue::Param(p) => Ok(DocValue::Text(format!("${p}"))),
+            StrictValue::Literal(lit) => Ok(DocBuilder::new().literal_to_doc(&lit)),
         }
     }
 
@@ -1150,7 +1194,7 @@ impl<'a> Parser<'a> {
         Ok(TestOp::In { negated, list })
     }
 
-    fn start_stage_or_frame(&mut self, frames: &mut Vec<PipeFrame>) -> ParseRes<Option<Stage>> {
+    fn start_stage_or_frame(&mut self) -> ParseRes<StageStart> {
         let id = if self.eat_op("@") {
             Some(self.parse_stage_id()?)
         } else {
@@ -1193,28 +1237,39 @@ impl<'a> Parser<'a> {
             }
             _ => {
                 let step = self.parse_leaf_step(&lower, hdr.at)?;
-                return Ok(Some(Stage {
+                return Ok(StageStart::Leaf(Box::new(Stage {
                     id: hdr.id,
                     from: hdr.from,
                     step,
                     at: Some(Place::Text(hdr.at)),
-                }));
+                })));
             }
         };
-        frames.push(frame);
-        Ok(None)
+        Ok(StageStart::Frame(frame))
     }
 
     fn parse_stage_chain(&mut self) -> ParseRes<Stage> {
-        let mut frames: Vec<PipeFrame> = Vec::new();
-        let mut pipe_stages: Vec<Vec<Stage>> = Vec::new();
-        let mut need_stage = true;
-        let mut enter_pipe = false;
+        let mut active = match self.start_stage_or_frame()? {
+            StageStart::Leaf(stage) => return Ok(*stage),
+            StageStart::Frame(frame) => frame,
+        };
+        let mut parents: Vec<(PipeFrame, Vec<Stage>)> = Vec::new();
+        let mut cur_pipe: Vec<Stage> = Vec::new();
+        let mut pending: Option<Stage> = None;
+        let mut enter_pipe = true;
 
         loop {
-            if enter_pipe {
+            if let Some(stage) = pending.take() {
+                cur_pipe.push(stage);
+                if self.eat_op("|") {
+                    continue;
+                }
+                if !self.eat_op(")") {
+                    return Err(self.bad_cur("expected '|' or ')' in inner pipe"));
+                }
+            } else if enter_pipe {
                 enter_pipe = false;
-                if frames.len() > self.limits.max_pipe_depth {
+                if parents.len() >= self.limits.max_pipe_depth {
                     return Err(err_box(
                         ErrorKind::TooDeep,
                         self.peek(0).span,
@@ -1222,43 +1277,37 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 self.need_op("(", "expected '(' to start inner pipe")?;
-                let empty = self.eat_op(")");
-                if !empty {
+                cur_pipe = Vec::new();
+                if !self.eat_op(")") {
                     self.eat_op("|");
+                    continue;
                 }
-                pipe_stages.push(Vec::new());
-                need_stage = !empty;
+            } else {
+                match self.start_stage_or_frame()? {
+                    StageStart::Leaf(stage) => pending = Some(*stage),
+                    StageStart::Frame(frame) => {
+                        parents.push((active, std::mem::take(&mut cur_pipe)));
+                        active = frame;
+                        enter_pipe = true;
+                    }
+                }
                 continue;
             }
-            let done_stage = if need_stage {
-                let Some(stage) = self.start_stage_or_frame(&mut frames)? else {
+            let finished = std::mem::take(&mut cur_pipe);
+            let stage = match self.finish_pipe_frame(active, finished)? {
+                FrameStep::Next(next_frame) => {
+                    active = next_frame;
                     enter_pipe = true;
                     continue;
-                };
-                stage
-            } else {
-                let finished = pipe_stages.pop().unwrap_or_default();
-                let Some(frame) = frames.pop() else {
-                    return Err(self.bad_cur("unexpected ')'"));
-                };
-                let Some(stage) = self.finish_pipe_frame(frame, finished, &mut frames)? else {
-                    enter_pipe = true;
-                    continue;
-                };
-                stage
-            };
-            if let Some(cur_pipe) = pipe_stages.last_mut() {
-                cur_pipe.push(done_stage);
-                if self.eat_op(")") {
-                    need_stage = false;
-                } else if self.eat_op("|") {
-                    need_stage = true;
-                } else {
-                    return Err(self.bad_cur("expected '|' or ')' in inner pipe"));
                 }
-            } else {
-                return Ok(done_stage);
-            }
+                FrameStep::Done(stage) => *stage,
+            };
+            let Some((parent_frame, parent_pipe)) = parents.pop() else {
+                return Ok(stage);
+            };
+            active = parent_frame;
+            cur_pipe = parent_pipe;
+            pending = Some(stage);
         }
     }
 
@@ -1270,18 +1319,12 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn finish_pipe_frame(
-        &mut self,
-        frame: PipeFrame,
-        finished: Vec<Stage>,
-        frames: &mut Vec<PipeFrame>,
-    ) -> ParseRes<Option<Stage>> {
+    fn finish_pipe_frame(&mut self, frame: PipeFrame, finished: Vec<Stage>) -> ParseRes<FrameStep> {
         let (hdr, step) = match frame {
             PipeFrame::Intersect { hdr, mut sources } => {
                 sources.push(finished);
                 if self.eat_op(",") {
-                    frames.push(PipeFrame::Intersect { hdr, sources });
-                    return Ok(None);
+                    return Ok(FrameStep::Next(PipeFrame::Intersect { hdr, sources }));
                 }
                 let by = self.parse_opt_by()?;
                 (hdr, Step::Intersect { sources, by })
@@ -1289,18 +1332,16 @@ impl<'a> Parser<'a> {
             PipeFrame::Merge { hdr, mut sources } => {
                 sources.push(finished);
                 if self.eat_op(",") {
-                    frames.push(PipeFrame::Merge { hdr, sources });
-                    return Ok(None);
+                    return Ok(FrameStep::Next(PipeFrame::Merge { hdr, sources }));
                 }
                 (hdr, Step::Merge { sources })
             }
             PipeFrame::ExceptFirst { hdr } => {
                 self.need_op(",", "except requires ',' between pipes")?;
-                frames.push(PipeFrame::ExceptSecond {
+                return Ok(FrameStep::Next(PipeFrame::ExceptSecond {
                     hdr,
                     left: finished,
-                });
-                return Ok(None);
+                }));
             }
             PipeFrame::ExceptSecond { hdr, left } => {
                 let by = self.parse_opt_by()?;
@@ -1315,12 +1356,11 @@ impl<'a> Parser<'a> {
             }
             PipeFrame::BranchThen { hdr, when } => {
                 if self.eat_word("else") {
-                    frames.push(PipeFrame::BranchElse {
+                    return Ok(FrameStep::Next(PipeFrame::BranchElse {
                         hdr,
                         when,
                         then_pipe: finished,
-                    });
-                    return Ok(None);
+                    }));
                 }
                 (
                     hdr,
@@ -1344,12 +1384,12 @@ impl<'a> Parser<'a> {
                 },
             ),
         };
-        Ok(Some(Stage {
+        Ok(FrameStep::Done(Box::new(Stage {
             id: hdr.id,
             from: hdr.from,
             step,
             at: Some(Place::Text(hdr.at)),
-        }))
+        })))
     }
 
     fn parse_leaf_step(&mut self, word: &str, span: Span) -> ParseRes<Step> {
@@ -1456,17 +1496,9 @@ impl<'a> Parser<'a> {
 
     fn parse_call_write_steps(&mut self, word: &str) -> ParseRes<Option<Step>> {
         let step = match word {
-            "tap" => {
-                let label = if matches!(
-                    self.peek(0).kind,
-                    TokKind::Word(_) | TokKind::Str(_) | TokKind::Lit(_)
-                ) {
-                    Some(self.parse_non_raw_name("expected tap label")?)
-                } else {
-                    None
-                };
-                Step::Tap { label }
-            }
+            "tap" => Step::Tap {
+                label: self.eat_non_raw_name(),
+            },
             "callfunction" | "call_function" => self.parse_call_function_step()?,
             "callapp" | "call_app" => self.parse_call_app_step()?,
             "algo" => {

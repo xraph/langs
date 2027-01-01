@@ -291,10 +291,7 @@ impl<'a> Lexer<'a> {
         let start = self.cur_span(0);
         self.advance_char();
         let mut buf = String::new();
-        while self.pos < self.src.len() {
-            let Some(ch) = self.peek_char() else {
-                break;
-            };
+        while let Some(ch) = self.peek_char() {
             if ch == '\'' {
                 self.advance_char();
                 return Token {
