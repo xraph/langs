@@ -813,10 +813,6 @@ pub fn parse_go_response_line(line: &str) -> Result<GoResponse, DiffError> {
     })
 }
 
-fn write_normalized(plan: &Plan) -> Result<String, DiffError> {
-    write_json(&plan.normalize()).map_err(|_| diff_err("failed to format normalized plan"))
-}
-
 /// Compares a Go plan document (decoded with `dql_lang::read_json` and `UnknownKeyPolicy::Error`)
 /// against a Rust `Plan` after calling `Plan::normalize()` and `dql_lang::write_json` on both.
 pub fn compare_plan(
@@ -826,7 +822,12 @@ pub fn compare_plan(
     let go_json = format_from_stack(vec![FmtItem::Object(go_doc)]);
     let go_read = read_json(&go_json, &DocLimits::CRATE, UnknownKeyPolicy::Error)
         .map_err(|_| diff_err("invalid Go plan document"))?;
-    Ok(write_normalized(&go_read.plan)? == write_normalized(rust_plan)?)
+    let go_norm = write_json(&go_read.plan.normalize());
+    let rust_norm = write_json(&rust_plan.normalize());
+    let (Ok(g), Ok(r)) = (go_norm, rust_norm) else {
+        return Err(diff_err("failed to format normalized plan"));
+    };
+    Ok(g == r)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1149,22 +1150,30 @@ fn update_project_cols<'a>(
     renamed: &mut BTreeSet<&'a str>,
 ) {
     renamed.clear();
-    if items.is_empty() || items.iter().any(|i| matches!(i, SelectItem::All { .. })) {
+    if items.is_empty() {
         *output_cols = None;
         return;
     }
     let mut next_cols = BTreeSet::new();
     for item in items {
-        if let SelectItem::Field { field, alias } = item {
-            let out = alias.as_deref().unwrap_or(field.as_str());
-            next_cols.insert(out);
-            if let Some(a) = alias.as_deref()
-                && a != field.as_str()
-            {
-                renamed.insert(a);
+        match item {
+            SelectItem::All { .. } => {
+                renamed.clear();
+                *output_cols = None;
+                return;
             }
-        } else if let SelectItem::Expr { alias, .. } = item {
-            next_cols.insert(alias.as_str());
+            SelectItem::Field { field, alias } => {
+                let out = alias.as_deref().unwrap_or(field.as_str());
+                next_cols.insert(out);
+                if let Some(a) = alias.as_deref()
+                    && a != field.as_str()
+                {
+                    renamed.insert(a);
+                }
+            }
+            SelectItem::Expr { alias, .. } => {
+                next_cols.insert(alias.as_str());
+            }
         }
     }
     *output_cols = Some(next_cols);
