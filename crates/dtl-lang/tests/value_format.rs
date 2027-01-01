@@ -1895,3 +1895,132 @@ fn object_key_mismatch_eq_and_access_budget() {
         assert_eq!(res, Err(limit_steps_err()));
     }
 }
+
+#[test]
+fn mutation_kills_format() {
+    let utc_frac = dt(1_773_582_330, 500_000_000, 0, Some("UTC"));
+    assert_err_kind(format_datetime(&utc_frac, 30), RuntimeErrorKind::LimitSize);
+
+    let utc_whole = dt(1_773_582_330, 0, 0, Some("UTC"));
+    assert_err_kind(format_datetime(&utc_whole, 25), RuntimeErrorKind::LimitSize);
+
+    let long_zone = "Z".repeat(30);
+    let long_zone_dt = dt(1_773_582_330, 0, 0, Some(&long_zone));
+    assert_eq!(
+        format_datetime(&long_zone_dt, 100).expect("long zone"),
+        format!("2026-03-15 13:45:30 +0000 {long_zone}")
+    );
+
+    assert_eq!(
+        format_container_value(&Value::Float(1.234_567_890_123_456_7e100), 100).expect("1e100"),
+        "1.2345678901234567e+100"
+    );
+    assert_eq!(
+        format_container_value(&Value::Float(9.876_543_210_987_654e-200), 100).expect("1e-200"),
+        "9.876543210987654e-200"
+    );
+    assert_eq!(
+        format_container_value(&Value::Float(f64::MAX), 100).expect("f64 max"),
+        "1.7976931348623157e+308"
+    );
+
+    assert_eq!(
+        format_container_value(&Value::Float(1.0), 100).expect("1.0 cont"),
+        "1"
+    );
+    assert_eq!(
+        format_container_value(&Value::Float(1.5), 100).expect("1.5 cont"),
+        "1.5"
+    );
+
+    assert_err_kind(
+        format_value(&arr(vec![s("x"), dval(123, 0)]), 4),
+        RuntimeErrorKind::LimitSize,
+    );
+    assert_err_kind(
+        format_value(&arr(vec![s("x"), Value::DateTime(utc_whole)]), 30),
+        RuntimeErrorKind::LimitSize,
+    );
+}
+
+#[test]
+fn mutation_kills_value() {
+    assert_eq!(
+        dec(i128::from(u64::MAX), 0)
+            .checked_add(dec(1, 0))
+            .expect("u64::MAX + 1"),
+        dec(1_i128 << 64, 0)
+    );
+    assert_eq!(
+        dec(1_i128 << 64, 0)
+            .checked_sub(dec(1, 0))
+            .expect("2^64 - 1"),
+        dec(i128::from(u64::MAX), 0)
+    );
+    assert_eq!(
+        dtl_cmp(&dval(1, 0), &Value::Float(1.5e-38_f64)),
+        Some(Ordering::Greater)
+    );
+    assert!(!dtl_eq(&dval(1, 0), &Value::Float(1.5e-38_f64)));
+
+    assert_eq!(
+        dec(10_i128.pow(17), 0)
+            .checked_mul(dec(10_i128.pow(20), 0))
+            .expect("10^17 * 10^20"),
+        dec(TEN_POW_37, 0)
+    );
+    assert_err_kind(
+        dec(4, 0).checked_div(dec(1, 38), 0),
+        RuntimeErrorKind::Overflow,
+    );
+    assert_err_kind(
+        dec(62_771_017_353_866_807_639, 0).checked_div(dec(1, 38), 0),
+        RuntimeErrorKind::Overflow,
+    );
+    assert_err_kind(
+        dec(245_274_364_067_833_404_656, 0).checked_div(dec(21_182_307_503_334_095_817, 38), 38),
+        RuntimeErrorKind::Overflow,
+    );
+
+    assert_eq!(
+        dec(-2, 0).checked_mul(dec(-3, 0)).expect("-2 * -3"),
+        dec(6, 0)
+    );
+    assert_eq!(
+        dec(2, 0).checked_mul(dec(-3, 0)).expect("2 * -3"),
+        dec(-6, 0)
+    );
+    assert_eq!(
+        dec(-6, 0).checked_div(dec(-2, 0), 0).expect("-6 / -2"),
+        dec(3, 0)
+    );
+
+    let left_ne = arr(vec![arr(vec![Value::Int(1)]), arr(vec![Value::Int(2)])]);
+    let right_ne = arr(vec![arr(vec![Value::Int(1)]), arr(vec![Value::Int(3)])]);
+    let right_eq = arr(vec![arr(vec![Value::Int(1)]), arr(vec![Value::Int(2)])]);
+    assert_ne!(left_ne, right_ne);
+    assert!(!dtl_eq(&left_ne, &right_ne));
+    assert_eq!(left_ne, right_eq);
+    assert!(dtl_eq(&left_ne, &right_eq));
+
+    let a = arr(vec![Value::Int(1)]);
+    let b = arr(vec![Value::Int(2)]);
+    let ab = arr(vec![a.clone(), b.clone()]);
+    let ba = arr(vec![b, a]);
+    assert_ne!(ab, ba);
+    assert!(!dtl_eq(&ab, &ba));
+    assert_eq!(ab, ab);
+    assert!(dtl_eq(&ab, &ab));
+
+    let seq = arr(vec![Value::Int(1), Value::Int(2), Value::Int(3)]);
+    assert_eq!(format!("{seq:?}"), "Array([Int(1), Int(2), Int(3)])");
+    let map = obj(vec![
+        ("a", Value::Int(1)),
+        ("b", Value::Int(2)),
+        ("c", Value::Int(3)),
+    ]);
+    assert_eq!(
+        format!("{map:?}"),
+        "Object({\"a\": Int(1), \"b\": Int(2), \"c\": Int(3)})"
+    );
+}
