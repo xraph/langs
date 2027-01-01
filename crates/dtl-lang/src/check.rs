@@ -246,13 +246,13 @@ struct FuncSummary {
     used_functions: BTreeSet<String>,
 }
 
-struct DirectHelper {
+struct DirectHelper<'a> {
     name: String,
     min_args: usize,
     max_args: Option<usize>,
     ret: DtlType,
     effects: Effects,
-    deps: Vec<String>,
+    deps: Vec<(String, &'a File)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -462,7 +462,7 @@ struct Checker<'a> {
     empty_totals_null: bool,
     host_fns: BTreeMap<String, &'a HostFunctionSpec>,
     raw_helper_files: &'a BTreeMap<String, File>,
-    direct_helpers: BTreeMap<String, Option<DirectHelper>>,
+    direct_helpers: BTreeMap<String, Option<DirectHelper<'a>>>,
     helper_summaries: BTreeMap<String, Option<FuncSummary>>,
     local_helpers: BTreeMap<String, FuncSummary>,
     vars: BTreeMap<String, DtlType>,
@@ -1678,8 +1678,8 @@ impl<'a> Checker<'a> {
                 self.invoke_local_lambda(&lam, arg_tys, id, frames, vals)?;
             }
             ResolvedCall::LocalHelper(s) => {
-                self.check_call_restrictions(arg_tys, false, false, span.start)?;
-                self.apply_summary(&s, span.start)?;
+                self.effects.merge(&s.effects);
+                self.used_functions.extend(s.used_functions);
                 self.record_and_push(id, s.ret, vals);
             }
             ResolvedCall::HelperFile(s) => {
@@ -1993,8 +1993,8 @@ impl<'a> Checker<'a> {
             self.check_arity(&full, argc, hf.min_args, hf.max_args, pos)?;
             return Ok(ResolvedCall::Host(hf));
         }
-        if self.raw_helper_files.contains_key(&full)
-            && let Some(s) = self.get_helper_summary(&full)?
+        if let Some(file) = self.raw_helper_files.get(&full)
+            && let Some(s) = self.get_helper_summary(&full, file)?
         {
             self.check_arity(&full, argc, s.min_args, s.max_args, pos)?;
             return Ok(ResolvedCall::HelperFile(s));
@@ -2035,12 +2035,12 @@ impl<'a> Checker<'a> {
             self.check_arity(&hf.name, argc, hf.min_args, hf.max_args, pos)?;
             return Ok(Some(ResolvedCall::Host(hf)));
         }
-        if let Some(name) = self
+        if let Some((name, file)) = self
             .raw_helper_files
-            .keys()
-            .find(|n| matches_used_ns(n, &dot, &colon, short))
-            .cloned()
-            && let Some(s) = self.get_helper_summary(&name)?
+            .iter()
+            .find(|(n, _)| matches_used_ns(n, &dot, &colon, short))
+            .map(|(n, f)| (n.clone(), f))
+            && let Some(s) = self.get_helper_summary(&name, file)?
         {
             self.check_arity(&s.name, argc, s.min_args, s.max_args, pos)?;
             return Ok(Some(ResolvedCall::HelperFile(s)));
@@ -2052,23 +2052,28 @@ impl<'a> Checker<'a> {
         Ok(None)
     }
 
-    fn get_direct_helper(&mut self, name: &str) -> Result<Option<&DirectHelper>, CheckError> {
+    fn get_direct_helper(
+        &mut self,
+        name: &str,
+        file: &'a File,
+    ) -> Result<Option<&DirectHelper<'a>>, CheckError> {
         if !self.direct_helpers.contains_key(name) {
-            let entry = match self.raw_helper_files.get(name) {
-                Some(file) => self.scan_direct_helper(name, file)?,
-                None => None,
-            };
+            let entry = self.scan_direct_helper(name, file)?;
             self.direct_helpers.insert(name.to_owned(), entry);
         }
         Ok(self.direct_helpers.get(name).and_then(Option::as_ref))
     }
 
-    fn get_helper_summary(&mut self, entry_name: &str) -> Result<Option<FuncSummary>, CheckError> {
+    fn get_helper_summary(
+        &mut self,
+        entry_name: &str,
+        entry_file: &'a File,
+    ) -> Result<Option<FuncSummary>, CheckError> {
         if let Some(cached) = self.helper_summaries.get(entry_name) {
             return Ok(cached.clone());
         }
         let Some((name, min_args, max_args, ret)) = self
-            .get_direct_helper(entry_name)?
+            .get_direct_helper(entry_name, entry_file)?
             .map(|d| (d.name.clone(), d.min_args, d.max_args, d.ret.clone()))
         else {
             self.helper_summaries.insert(entry_name.to_owned(), None);
@@ -2076,8 +2081,8 @@ impl<'a> Checker<'a> {
         };
         let mut effects = Effects::new();
         let mut visited = BTreeSet::new();
-        let mut worklist = vec![entry_name.to_owned()];
-        while let Some(cur) = worklist.pop() {
+        let mut worklist = vec![(entry_name.to_owned(), entry_file)];
+        while let Some((cur, cur_file)) = worklist.pop() {
             if !visited.insert(cur.clone()) {
                 continue;
             }
@@ -2085,7 +2090,7 @@ impl<'a> Checker<'a> {
                 effects.merge(&done.effects);
                 continue;
             }
-            if let Some(direct) = self.get_direct_helper(&cur)? {
+            if let Some(direct) = self.get_direct_helper(&cur, cur_file)? {
                 effects.merge(&direct.effects);
                 worklist.extend(direct.deps.iter().cloned());
             }
@@ -2107,7 +2112,7 @@ impl<'a> Checker<'a> {
         &self,
         entry_name: &str,
         file: &File,
-    ) -> Result<Option<DirectHelper>, CheckError> {
+    ) -> Result<Option<DirectHelper<'a>>, CheckError> {
         let Some(main_idx) = file
             .functions
             .iter()
@@ -2184,7 +2189,7 @@ impl<'a> Checker<'a> {
         scan: &mut Vec<ScanItem>,
         active_uses: &mut Vec<Vec<String>>,
         effects: &mut Effects,
-        deps: &mut Vec<String>,
+        deps: &mut Vec<(String, &'a File)>,
         fn_worklist: &mut Vec<usize>,
     ) {
         while let Some(item) = scan.pop() {
@@ -2248,7 +2253,7 @@ impl<'a> Checker<'a> {
         callee: &FuncName,
         active_uses: &[Vec<String>],
         effects: &mut Effects,
-        deps: &mut Vec<String>,
+        deps: &mut Vec<(String, &'a File)>,
         fn_worklist: &mut Vec<usize>,
     ) {
         if callee.package.is_none() && callee.path.len() == 1 {
@@ -2272,12 +2277,12 @@ impl<'a> Checker<'a> {
                     effects.uses_outside |= hf.outside_service;
                     return;
                 }
-                if let Some(name) = self
+                if let Some((name, hfile)) = self
                     .raw_helper_files
-                    .keys()
-                    .find(|n| matches_used_ns(n, &dot, &colon, short))
+                    .iter()
+                    .find(|(n, _)| matches_used_ns(n, &dot, &colon, short))
                 {
-                    deps.push(name.clone());
+                    deps.push((name.clone(), hfile));
                     return;
                 }
                 if let Some(sig) = lookup_builtin(&format!("{colon}::{short}")) {
@@ -2293,8 +2298,8 @@ impl<'a> Checker<'a> {
         } else if let Some(hf) = self.host_fns.get(&full) {
             effects.stability = effects.stability.join(hf.stability);
             effects.uses_outside |= hf.outside_service;
-        } else if self.raw_helper_files.contains_key(&full) {
-            deps.push(full);
+        } else if let Some(hfile) = self.raw_helper_files.get(&full) {
+            deps.push((full, hfile));
         } else if let Some(sig) = lookup_builtin(&full) {
             effects.stability = effects.stability.join(sig.stability);
             effects.data_deps.extend(sig.data_dep);
