@@ -1,2 +1,6 @@
 github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=
 github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=
+github.com/xraph/langs/go/dtl v1.0.0 h1:YnFdhUbad2qYi5vIblR+VSeexoFWQ3Z3RBhSxWUScCc=
+github.com/xraph/langs/go/dtl v1.0.0/go.mod h1:PxWefyShBjzIBtvKpD9cnYJ6O4hWXDflQnTHO7QCbbA=
+github.com/xraph/langs/go/langserver v1.0.0 h1:KDply4gk5jLAP9zH+c99CES4NY7hihKmlCJpIY3u9ns=
+github.com/xraph/langs/go/langserver v1.0.0/go.mod h1:Dkq73Kzur4dOU0BH1lGEkUJopOxYpFiLjC4QfJulr0c=
