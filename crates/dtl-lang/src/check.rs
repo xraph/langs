@@ -270,7 +270,6 @@ enum Frame<'a> {
         uses_len: usize,
     },
     Discard,
-    AfterReturn,
     RecordTop(ExprId),
     PopPushAny(ExprId),
     MergeTwo(ExprId),
@@ -527,9 +526,9 @@ impl<'a> Checker<'a> {
             .collect();
         let helper_files = opts
             .helper_files
-            .keys()
-            .filter_map(|name| {
-                compute_helper_summary(name, &opts.helper_files, &host_fns)
+            .iter()
+            .filter_map(|(name, file)| {
+                compute_helper_summary(name, file, &opts.helper_files, &host_fns)
                     .map(|s| (name.clone(), s))
             })
             .collect();
@@ -741,11 +740,6 @@ impl<'a> Checker<'a> {
                 }
                 Frame::Discard => {
                     vals.pop();
-                }
-                Frame::AfterReturn => {
-                    while matches!(frames.last(), Some(Frame::Block { .. } | Frame::Discard)) {
-                        frames.pop();
-                    }
                 }
                 Frame::RecordTop(id) => {
                     let ty = pop_val(vals);
@@ -1338,7 +1332,6 @@ impl<'a> Checker<'a> {
             }
             Stmt::Use { segments, .. } => self.uses.push(segments.clone()),
             Stmt::Return { value, .. } => {
-                frames.push(Frame::AfterReturn);
                 frames.push(Frame::Expr(*value));
             }
         }
@@ -1599,7 +1592,7 @@ impl<'a> Checker<'a> {
     }
 
     fn extract_local_lambda(&self, expr_id: ExprId) -> Option<LocalLambda> {
-        let (kind, _) = self.ast.expr(expr_id)?;
+        let kind = self.ast.expr_at(expr_id).0;
         let cap = self.mode.site().is_some();
         match kind {
             ExprKind::Lambda { params, body } => Some(LocalLambda {
@@ -1624,8 +1617,8 @@ impl<'a> Checker<'a> {
     }
 
     fn as_lambda(&self, expr_id: ExprId) -> Option<(Vec<Ident>, LambdaBody)> {
-        match self.ast.expr(expr_id)? {
-            (ExprKind::Lambda { params, body }, _) => Some((params.clone(), body.clone())),
+        match self.ast.expr_at(expr_id).0 {
+            ExprKind::Lambda { params, body } => Some((params.clone(), body.clone())),
             _ => None,
         }
     }
@@ -2079,7 +2072,7 @@ fn numeric_result(lhs: &DtlType, rhs: &DtlType) -> Option<DtlType> {
 fn extract_null_guard(ast: &Ast, expr_id: ExprId) -> Option<(String, bool)> {
     let (mut cur, mut invert) = (expr_id, false);
     loop {
-        match ast.expr(cur)?.0 {
+        match ast.expr_at(cur).0 {
             ExprKind::Unary {
                 op: UnaryOp::Not | UnaryOp::Bang,
                 expr,
@@ -2118,7 +2111,7 @@ fn extract_null_guard(ast: &Ast, expr_id: ExprId) -> Option<(String, bool)> {
 }
 
 fn short_var_name(ast: &Ast, id: ExprId) -> Option<String> {
-    match ast.expr(id)?.0 {
+    match ast.expr_at(id).0 {
         ExprKind::Var(f) if f.package.is_none() && f.path.len() == 1 => Some(f.path[0].clone()),
         _ => None,
     }
@@ -2432,10 +2425,10 @@ fn push_body_children(ast: &Ast, body: &LambdaBody, next: usize, stack: &mut Vec
 
 fn compute_helper_summary(
     entry_name: &str,
+    entry_file: &File,
     helper_files: &BTreeMap<String, File>,
     host_fns: &BTreeMap<String, &HostFunctionSpec>,
 ) -> Option<FuncSummary> {
-    let entry_file = helper_files.get(entry_name)?;
     let main_fn = entry_file
         .functions
         .iter()

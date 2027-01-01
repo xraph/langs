@@ -390,7 +390,6 @@ pub(crate) fn resolve_type_expr(
                 "float" => break DtlType::Float,
                 "string" | "text" => break DtlType::String,
                 "bool" => break DtlType::Bool,
-                "null" => break DtlType::Null,
                 "array" => break DtlType::Array(Box::new(DtlType::Any)),
                 "object" => break DtlType::Object,
                 "datetime" | "timestamp" => break DtlType::Timestamp,
