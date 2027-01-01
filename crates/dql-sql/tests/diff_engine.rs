@@ -2916,3 +2916,15 @@ fn format_json_special_floats_and_invalid_float_tolerances() {
         );
     }
 }
+
+#[test]
+fn redact_query_snippet_join_on_then_where_preserves_column_name() {
+    assert_eq!(
+        redact_query_snippet("source asset | join inner other on id == id where name like SECRET"),
+        "source asset | join inner other on id == id where name like <redacted>"
+    );
+    assert_eq!(
+        redact_query_snippet("source asset | join inner other on id == id and owner == SECRET"),
+        "source asset | join inner other on id == id and owner == <redacted>"
+    );
+}
