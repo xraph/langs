@@ -266,6 +266,53 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn bad_top_trailing(&mut self, msg: &'static str) -> Option<Box<DqlError>> {
+        if self.is_op(")") {
+            err_box(ErrorKind::Unexpected, self.peek(0).span, msg)
+        } else {
+            self.bad_cur(msg)
+        }
+    }
+
+    fn is_agg_expr_start(&mut self) -> bool {
+        self.is_word("expr")
+            && matches!(
+                self.peek(1).kind,
+                TokKind::Raw(_) | TokKind::Err(ErrorKind::OpenText, _)
+            )
+    }
+
+    fn insert_named_arg(
+        named: &mut BTreeMap<String, Operand>,
+        key: String,
+        val: Operand,
+        span: Span,
+    ) -> ParseRes<()> {
+        if named.contains_key(&key) {
+            return Err(err_box(
+                ErrorKind::BadShape,
+                span,
+                "duplicate named argument in source call",
+            ));
+        }
+        named.insert(key, val);
+        Ok(())
+    }
+
+    fn non_empty_compute_str(source: String, span: Span) -> ParseRes<ComputeSource> {
+        if source.trim().is_empty() {
+            return Err(err_box(
+                ErrorKind::Missing,
+                span,
+                "expression cannot be empty",
+            ));
+        }
+        Ok(ComputeSource::Expr(Expr {
+            source,
+            at: Some(Place::Text(span)),
+        }))
+    }
+
     fn bad_cur(&mut self, msg: &'static str) -> Option<Box<DqlError>> {
         let tok = self.peek(0);
         if let TokKind::Err(kind, lmsg) = tok.kind {
@@ -362,7 +409,7 @@ impl<'a> Parser<'a> {
 
         let mut pipe = Vec::new();
         if !matches!(self.peek(0).kind, TokKind::Eof) && !self.is_op("|") {
-            let err = self.bad_cur("unexpected text after query head");
+            let err = self.bad_top_trailing("unexpected text after query head");
             self.push_opt_err(err);
             self.recover_to_pipe();
         }
@@ -370,7 +417,7 @@ impl<'a> Parser<'a> {
             match self.parse_stage_chain() {
                 Ok(stage) => {
                     if !matches!(self.peek(0).kind, TokKind::Eof) && !self.is_op("|") {
-                        let err = self.bad_cur("unexpected trailing text in step");
+                        let err = self.bad_top_trailing("unexpected trailing text in step");
                         self.push_opt_err(err);
                         if self.errors.len() >= MAX_ERRORS {
                             return Err(self.errors.clone());
@@ -633,20 +680,24 @@ impl<'a> Parser<'a> {
             while !self.is_op(")") {
                 self.check_cur_lex_err()?;
                 if let TokKind::Word(w) = self.peek(0).kind {
-                    if let Some(colon_idx) = w.find(':') {
+                    let named_entry = if let Some(colon_idx) = w.find(':') {
                         let tok = self.next();
                         let key = w[..colon_idx].to_string();
                         if colon_idx + 1 < w.len() {
                             self.reset_after_colon(w, tok.span, colon_idx);
                         }
-                        let val = self.parse_value_operand(false)?;
-                        named.insert(key, val);
+                        Some((key, tok.span))
                     } else if matches!(self.peek(1).kind, TokKind::Op(":")) {
                         let key = w.to_string();
+                        let key_span = self.next().span;
                         self.next();
-                        self.next();
+                        Some((key, key_span))
+                    } else {
+                        None
+                    };
+                    if let Some((key, key_span)) = named_entry {
                         let val = self.parse_value_operand(false)?;
-                        named.insert(key, val);
+                        Self::insert_named_arg(&mut named, key, val, key_span)?;
                     } else {
                         if !named.is_empty() {
                             return Err(err_box(
@@ -1647,17 +1698,11 @@ impl<'a> Parser<'a> {
                 }
                 TokKind::Str(s) => {
                     let tok = self.next();
-                    ComputeSource::Expr(Expr {
-                        source: s.to_string(),
-                        at: Some(Place::Text(tok.span)),
-                    })
+                    Self::non_empty_compute_str(s.to_string(), tok.span)?
                 }
                 TokKind::Lit(s) => {
                     let tok = self.next();
-                    ComputeSource::Expr(Expr {
-                        source: s,
-                        at: Some(Place::Text(tok.span)),
-                    })
+                    Self::non_empty_compute_str(s, tok.span)?
                 }
                 _ => ComputeSource::Expr(self.parse_raw()?),
             }
@@ -2167,7 +2212,7 @@ impl<'a> Parser<'a> {
                     return Err(self.bad_cur("expected 'null', 'zero', or 'lastValue'"));
                 });
             } else if self.eat_word("with") {
-                Self::mark_clause(&mut seen, 8, span)?;
+                Self::mark_clause(&mut seen, 4, span)?;
                 method = Some(GapfillMethod::Value);
                 value = Some(self.parse_value_operand(true)?);
             } else if self.eat_word("groupby") {
@@ -2199,7 +2244,7 @@ impl<'a> Parser<'a> {
             let mut field = None;
             let mut expr = None;
             let mut args = Vec::new();
-            let func = if self.is_word("expr") && matches!(self.peek(1).kind, TokKind::Raw(_)) {
+            let func = if self.is_agg_expr_start() {
                 self.next();
                 expr = Some(self.parse_raw()?);
                 "EXPR".to_string()
@@ -2215,7 +2260,7 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 self.need_op("(", "expected '(' after aggregate function")?;
-                if self.is_word("expr") && matches!(self.peek(1).kind, TokKind::Raw(_)) {
+                if self.is_agg_expr_start() {
                     self.next();
                     expr = Some(self.parse_raw()?);
                 } else if self.eat_op("*") {
@@ -2224,7 +2269,15 @@ impl<'a> Parser<'a> {
                     field = Some(self.parse_name("expected field name or '*' in aggregate")?);
                 }
                 while self.eat_op(",") {
-                    if self.is_word("expr") && matches!(self.peek(1).kind, TokKind::Raw(_)) {
+                    if self.is_agg_expr_start() {
+                        let span = self.peek(0).span;
+                        if expr.is_some() {
+                            return Err(err_box(
+                                ErrorKind::BadShape,
+                                span,
+                                "duplicate expr in aggregate",
+                            ));
+                        }
                         self.next();
                         expr = Some(self.parse_raw()?);
                     } else {
@@ -2318,10 +2371,14 @@ impl<'a> Parser<'a> {
         let mut default = None;
         if !self.is_op(")") {
             field = Some(self.parse_name("expected field name in window")?);
+            let mut arg_seen = 0u32;
             while self.eat_op(",") {
+                let span = self.peek(0).span;
                 if self.eat_word("offset") {
+                    Self::mark_clause(&mut arg_seen, 1, span)?;
                     offset = Some(self.parse_param_or_i64()?);
                 } else if self.eat_word("default") {
+                    Self::mark_clause(&mut arg_seen, 2, span)?;
                     default = Some(self.parse_value_operand(true)?);
                 } else {
                     return Err(self.bad_cur("expected 'offset' or 'default' in window"));
@@ -2743,22 +2800,23 @@ impl<'a> Parser<'a> {
                 let mut rows = None;
                 let mut bytes = None;
                 let mut ms = None;
-                let mut any_part = false;
+                let mut budget_seen = 0u32;
                 loop {
+                    let bspan = self.peek(0).span;
                     if self.eat_word("rows") {
+                        Self::mark_clause(&mut budget_seen, 1, bspan)?;
                         rows = Some(self.parse_param_or_i64()?);
-                        any_part = true;
                     } else if self.eat_word("bytes") {
+                        Self::mark_clause(&mut budget_seen, 2, bspan)?;
                         bytes = Some(self.parse_param_or_i64()?);
-                        any_part = true;
                     } else if self.eat_word("ms") {
+                        Self::mark_clause(&mut budget_seen, 4, bspan)?;
                         ms = Some(self.parse_param_or_i64()?);
-                        any_part = true;
                     } else {
                         break;
                     }
                 }
-                if !any_part {
+                if budget_seen == 0 {
                     return Err(self.bad_cur("expected 'rows', 'bytes', or 'ms' in budget"));
                 }
                 budget = Some(WalkBudget { rows, bytes, ms });

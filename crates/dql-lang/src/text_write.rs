@@ -1586,11 +1586,7 @@ impl TextWriter {
                     match item {
                         SelectItem::All { .. } => self.out.push('*'),
                         SelectItem::Field { field, alias } => {
-                            if field == "*" {
-                                self.out.push('*');
-                            } else {
-                                self.write_name(field);
-                            }
+                            self.write_name(field);
                             if let Some(a) = alias {
                                 self.out.push_str(" as ");
                                 self.write_name(a);
