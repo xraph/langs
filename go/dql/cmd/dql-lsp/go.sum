@@ -1,0 +1,4 @@
+github.com/xraph/langs/go/dql v1.0.0 h1:W3nYFwK9rs2Omjg8WLcs+6zBoRgSoKZpnLYcs1ZZxiw=
+github.com/xraph/langs/go/dql v1.0.0/go.mod h1:Y2tZ4y025w4ba/RMI0zETbCZweNw5qw1s66i4i2Z/z0=
+github.com/xraph/langs/go/langserver v1.0.0 h1:KDply4gk5jLAP9zH+c99CES4NY7hihKmlCJpIY3u9ns=
+github.com/xraph/langs/go/langserver v1.0.0/go.mod h1:Dkq73Kzur4dOU0BH1lGEkUJopOxYpFiLjC4QfJulr0c=

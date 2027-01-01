@@ -12,9 +12,3 @@ use (
 	./dtl/cmd/dtl-lsp
 	./langserver
 )
-
-replace (
-	github.com/xraph/langs/go/dql v0.0.0 => ./dql
-	github.com/xraph/langs/go/dtl v0.0.0 => ./dtl
-	github.com/xraph/langs/go/langserver v0.0.0 => ./langserver
-)
