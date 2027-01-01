@@ -2,12 +2,12 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::marker::PhantomData;
+use std::sync::Arc;
 
-use dql_lang::{ColumnOrigin, DqlError, Literal};
+use dql_lang::{ColumnOrigin, DqlError, ErrorKind, Literal};
 use dtl_lang::{DtlType, Value};
 
-use crate::tenant::{CancelFn, TenantScope};
+use crate::tenant::{CancelFn, TenantScope, static_error};
 
 /// Runtime schema description for a single column.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,7 +53,9 @@ pub trait RowStream {
 
 /// Fused wrapper rejecting cancelled calls and mismatched batch tenants.
 pub struct CheckedRowStream<'a> {
-    _marker: PhantomData<&'a ()>,
+    inner: Option<Box<dyn RowStream + 'a>>,
+    expected_tenant: TenantScope,
+    cancel: Option<CancelFn<'a>>,
 }
 
 impl<'a> CheckedRowStream<'a> {
@@ -64,17 +66,50 @@ impl<'a> CheckedRowStream<'a> {
         expected_tenant: TenantScope,
         cancel: Option<CancelFn<'a>>,
     ) -> Self {
-        let _ = (inner, expected_tenant, cancel);
         Self {
-            _marker: PhantomData,
+            inner: Some(inner),
+            expected_tenant,
+            cancel,
         }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.is_some_and(|cancel| cancel())
     }
 }
 
 impl RowStream for CheckedRowStream<'_> {
     fn next_batch(&mut self) -> Result<Option<RowBatch>, DqlError> {
-        Ok(None)
+        let Some(mut inner) = self.inner.take() else {
+            return Ok(None);
+        };
+        if self.is_cancelled() {
+            drop(inner);
+            return Err(cancelled_error());
+        }
+        let batch = match inner.next_batch() {
+            Ok(Some(batch)) => batch,
+            Ok(None) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if batch.tenant != self.expected_tenant {
+            drop(inner);
+            return Err(static_error(
+                ErrorKind::NotAllowed,
+                "batch tenant does not match expected scope",
+            ));
+        }
+        if self.is_cancelled() {
+            drop(inner);
+            return Err(cancelled_error());
+        }
+        self.inner = Some(inner);
+        Ok(Some(batch))
     }
+}
+
+fn cancelled_error() -> DqlError {
+    static_error(ErrorKind::Cancelled, "query cancelled")
 }
 
 /// Resolved explicit starting table and identifiers for a `walk` source or step.
@@ -86,7 +121,10 @@ pub struct ResolvedWalkStart<'a> {
 
 impl fmt::Debug for ResolvedWalkStart<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ResolvedWalkStart(<stub>)")
+        f.debug_struct("ResolvedWalkStart")
+            .field("table", &self.table)
+            .field("ids", &self.ids.len())
+            .finish()
     }
 }
 
@@ -132,14 +170,14 @@ impl BoundParams {
 
     /// Constructs a parameter map from pre-resolved values.
     #[must_use]
-    pub fn from_map(_values: BTreeMap<String, Value>) -> Self {
-        Self::default()
+    pub fn from_map(values: BTreeMap<String, Value>) -> Self {
+        Self { values }
     }
 
     /// Looks up a bound parameter value by name without leading `$`.
     #[must_use]
-    pub fn get(&self, _name: &str) -> Option<&Value> {
-        None
+    pub fn get(&self, name: &str) -> Option<&Value> {
+        self.values.get(name)
     }
 
     /// Iterates over bound `(name, value)` pairs in sorted name order.
@@ -148,8 +186,50 @@ impl BoundParams {
     }
 }
 
+enum LitOp<'a> {
+    Enter(&'a Literal),
+    FinishList(usize),
+    FinishObject(Vec<&'a str>),
+}
+
 /// Iteratively converts a [`Literal`] into a [`Value`] without losing `i64` precision.
 #[must_use]
-pub fn literal_to_value(_lit: &Literal) -> Value {
-    Value::Null
+pub fn literal_to_value(lit: &Literal) -> Value {
+    let mut work = vec![LitOp::Enter(lit)];
+    let mut values = Vec::new();
+
+    while let Some(op) = work.pop() {
+        match op {
+            LitOp::Enter(Literal::Null) => values.push(Value::Null),
+            LitOp::Enter(Literal::Bool(b)) => values.push(Value::Bool(*b)),
+            LitOp::Enter(Literal::Int(n)) => values.push(Value::Int(*n)),
+            LitOp::Enter(Literal::Float(f)) => values.push(Value::Float(*f)),
+            LitOp::Enter(Literal::Text(s)) => values.push(Value::String(Arc::from(s.as_str()))),
+            LitOp::Enter(Literal::List(items)) => {
+                work.push(LitOp::FinishList(items.len()));
+                work.extend(items.iter().rev().map(LitOp::Enter));
+            }
+            LitOp::Enter(Literal::Object(map)) => {
+                let keys = map.keys().map(String::as_str).collect();
+                work.push(LitOp::FinishObject(keys));
+                work.extend(map.values().rev().map(LitOp::Enter));
+            }
+            LitOp::FinishList(len) => {
+                let start = values.len() - len;
+                let items = values.drain(start..).collect();
+                values.push(Value::Array(items));
+            }
+            LitOp::FinishObject(keys) => {
+                let start = values.len() - keys.len();
+                let map = keys
+                    .into_iter()
+                    .zip(values.drain(start..))
+                    .map(|(k, v)| (Arc::from(k), v))
+                    .collect();
+                values.push(Value::Object(Arc::new(map)));
+            }
+        }
+    }
+
+    values.pop().unwrap_or(Value::Null)
 }
