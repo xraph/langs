@@ -3,8 +3,17 @@
 use std::error::Error;
 use std::fmt;
 
+mod builtins_sig;
+mod check;
 mod lexer;
 mod parser;
+mod types;
+
+pub use check::{
+    CheckError, CheckErrorKind, CheckOptions, CheckStage, CheckedInfo, ColumnSpec, FreeName,
+    HostFunctionSpec, check_file, check_standalone, check_with_schema,
+};
+pub use types::{DataDep, DtlType, Stability, UseSite};
 
 /// A 1-based line, 1-based UTF-8 byte column, and 0-based byte offset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
