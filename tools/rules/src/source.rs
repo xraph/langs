@@ -36,6 +36,7 @@ const TAKES: &str = "`include_str!` and `include_bytes!` take one plain string, 
 const SYSTEMS: &str = "unix windows target_os target_family target_arch target_env not any ( ) , =";
 
 const COVERS: &str = "// covers:";
+const COVERS_PROMISE: &str = "// covers-promise:";
 
 /// Words in attributes that make a test, switch it off or turn around what it has to show.
 const FOR_TESTS: [&str; 4] = ["test", "bench", "ignore", "should_panic"];
@@ -297,8 +298,27 @@ impl<'a> Source<'a> {
     }
 
     /// Every line `// covers: <case>`: its number, the case, and the test right under it. More of
-    /// them and doc comments can stand between it and its test, but no empty line.
+    /// them, `// covers-promise:` lines and doc comments can stand between it and its test, but no
+    /// empty line.
     pub fn covers<'t>(&'t self, tests: &'t [Test]) -> Vec<(usize, &'t str, Option<&'t Test>)> {
+        self.covers_for(tests, COVERS)
+    }
+
+    /// Every line `// covers-promise: <id>`: its number, the id, and the test right under it. More
+    /// of them, `// covers:` lines and doc comments can stand between it and its test, but no
+    /// empty line.
+    pub fn covers_promises<'t>(
+        &'t self,
+        tests: &'t [Test],
+    ) -> Vec<(usize, &'t str, Option<&'t Test>)> {
+        self.covers_for(tests, COVERS_PROMISE)
+    }
+
+    fn covers_for<'t>(
+        &'t self,
+        tests: &'t [Test],
+        prefix: &str,
+    ) -> Vec<(usize, &'t str, Option<&'t Test>)> {
         let mut found = Vec::new();
         let mut under = BTreeMap::from_iter(tests.iter().map(|test| (test.start, test)));
         for comment in self.comments.iter().rev() {
@@ -311,9 +331,10 @@ impl<'a> Source<'a> {
             let test = under.get(&(comment.end + gap.len())).filter(|_| close);
             let test = test.copied();
             let explains = text.starts_with("///") && !text.starts_with("////");
-            let case = text.strip_prefix(COVERS).map(str::trim);
-            found.extend(case.map(|case| (self.line(comment.start), case, test)));
-            let goes_on = case.is_some() || explains || text.starts_with("/**");
+            let is_cover = text.starts_with(COVERS) || text.starts_with(COVERS_PROMISE);
+            let name = text.strip_prefix(prefix).map(str::trim);
+            found.extend(name.map(|name| (self.line(comment.start), name, test)));
+            let goes_on = is_cover || explains || text.starts_with("/**");
             under.extend(test.filter(|_| goes_on).map(|test| (comment.start, test)));
         }
         found

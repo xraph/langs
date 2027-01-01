@@ -12,6 +12,7 @@ mod layers;
 mod licence;
 mod metadata;
 mod options;
+mod promises;
 mod ran;
 mod source;
 mod tables;
@@ -49,8 +50,9 @@ pub fn run(args: &[String], dir: &Path, out: &mut dyn Write) -> i32 {
         "change" => change::check(rest, dir, &mut report),
         "tests" => tested::check(rest, dir, &mut report),
         "cases" => cases::check(rest, dir, &mut report),
+        "promises" => promises::check(rest, dir, &mut report),
         _ => Err(format!(
-            "`{rule}` isn't layers, dependencies, change, tests or cases"
+            "`{rule}` isn't layers, dependencies, change, tests, cases or promises"
         )),
     };
     let (code, start, lines) = if let Err(why) = done {

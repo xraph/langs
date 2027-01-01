@@ -13,18 +13,13 @@ use std::{collections::BTreeMap, path::Path};
 type Place = (Vec<String>, [usize; 2]);
 
 /// Every `.rs` file of the repository, by its path.
-type Sources<'a> = BTreeMap<&'a String, Source<'a>>;
+pub(crate) type Sources<'a> = BTreeMap<&'a String, Source<'a>>;
 
 pub fn check(args: &[String], dir: &Path, report: &mut Report) -> Result<(), String> {
     let options = Options::read(args, [&[], &["--ran"], &[]])?;
     let list = &options.needed("--ran")?[0];
     let text = read(dir, list)?;
-    let programs = programs(&text);
-    // A program that ended before its first test is reported below.
-    let is_empty = |one: &Program| one.is_fine() && one.results().next().is_none();
-    if programs.iter().all(is_empty) {
-        return Err(format!("{list} has no test that cargo ran"));
-    }
+    let programs = parse_ran(list, &text)?;
     let conf = Conf::read(dir)?;
 
     let mut places: BTreeMap<String, Place> = BTreeMap::new();
@@ -67,9 +62,11 @@ pub fn check(args: &[String], dir: &Path, report: &mut Report) -> Result<(), Str
             report.broken(format!("{path} hangs on no plain chain of `mod` lines"));
         }
         // The file of a program next to `src`, or a module that such programs can share.
-        let is_own = |rest: &str| !rest.contains('/') || rest.ends_with("/main.rs");
-        let is_own = file.strip_prefix("tests/").is_some_and(is_own);
-        let other = if is_own { file } else { module(file) };
+        let other = if is_own_test(file) {
+            file
+        } else {
+            module(file)
+        };
         // The program that a file with a broken chain could still belong to.
         let place = place.or_else(|| chain(&sources, of_crate, file, false));
         let place = place.unwrap_or(other.to_string());
@@ -86,11 +83,9 @@ pub fn check(args: &[String], dir: &Path, report: &mut Report) -> Result<(), Str
             report.broken(format!("{name} ended early, or not everything passed"));
         }
         // Its own file, the modules next to it, and those that programs under `tests` share.
-        let folder = name.rsplit_once('/').map_or("", |(folder, _)| folder);
-        let starts = [name, folder, "tests"].into_iter();
-        let starts: Vec<&str> = starts.filter(|start| name.starts_with(start)).collect();
+        let starts = result_starts(name);
         for (test, word) in program.results().filter(|_| !program.has_examples()) {
-            let test = test.trim_end_matches(" - should panic").replace("r#", "");
+            let test = result_name(test);
             let module = test.replace("::", "/");
             let mut known = starts.iter().map(|start| format!("{start}/{module}"));
             // If no file has it, a macro made it, and only the output has its name.
@@ -149,23 +144,65 @@ fn split<'a>(path: &'a str, files: &Files) -> (&'a str, &'a str) {
     path.split_at(folders.find(has_crate).unwrap_or(0))
 }
 
+/// Every program in `text`, or an error when cargo ran no test in it.
+pub(crate) fn parse_ran<'a>(list: &str, text: &'a str) -> Result<Vec<Program<'a>>, String> {
+    let programs = programs(text);
+    // A program that ended before its first test is reported below.
+    let is_empty = |one: &Program| one.is_fine() && one.results().next().is_none();
+    if programs.iter().all(is_empty) {
+        return Err(format!("{list} has no test that cargo ran"));
+    }
+    Ok(programs)
+}
+
+/// Whether `file` (relative to its crate) is its own integration test program under `tests/`.
+pub(crate) fn is_own_test(file: &str) -> bool {
+    let is_own = |rest: &str| !rest.contains('/') || rest.ends_with("/main.rs");
+    file.strip_prefix("tests/").is_some_and(is_own)
+}
+
+/// Whether `file` (relative to its crate) is a unit-test program root.
+pub(crate) fn is_root(file: &str, has_lib: bool) -> bool {
+    match Vec::from_iter(file.split('/'))[..] {
+        ["src", "lib.rs"] | ["src", "bin", _] | ["src", "bin", _, "main.rs"] => true,
+        ["src", "main.rs"] => !has_lib,
+        _ => false,
+    }
+}
+
+/// The place prefixes that a test result from `name` can match, in precedence order.
+pub(crate) fn result_starts(name: &str) -> Vec<&str> {
+    let folder = name.rsplit_once('/').map_or("", |(folder, _)| folder);
+    [name, folder, "tests"]
+        .into_iter()
+        .filter(|start| name.starts_with(start))
+        .collect()
+}
+
+/// A test result name without ` - should panic` or `r#`.
+pub(crate) fn result_name(test: &str) -> String {
+    test.trim_end_matches(" - should panic").replace("r#", "")
+}
+
 /// The path of a module without the end of its file: `src/a` for `src/a.rs` and `src/a/mod.rs`.
-fn module(file: &str) -> &str {
+pub(crate) fn module(file: &str) -> &str {
     let file = file.strip_suffix(".rs").unwrap_or(file);
     file.strip_suffix("/mod").unwrap_or(file)
 }
 
 /// Where cargo runs the tests of a file in `src`, such as `src/lib.rs/a/tests`. With `is_sure` it's
 /// nothing unless plain `mod` lines lead to the file, all the way from the first file of a program.
-fn chain(sources: &Sources, of_crate: &str, file: &str, is_sure: bool) -> Option<String> {
+pub(crate) fn chain(
+    sources: &Sources,
+    of_crate: &str,
+    file: &str,
+    is_sure: bool,
+) -> Option<String> {
     let (folder, name) = module(file).rsplit_once('/')?;
     sources.iter().find_map(|(path, source)| {
         let parent = path.strip_prefix(of_crate)?;
-        let is_first = match Vec::from_iter(parent.split('/'))[..] {
-            ["src", "lib.rs"] | ["src", "bin", _] | ["src", "bin", _, "main.rs"] => true,
-            ["src", "main.rs"] => !sources.contains_key(&format!("{of_crate}src/lib.rs")),
-            _ => false,
-        };
+        let has_lib = sources.contains_key(&format!("{of_crate}src/lib.rs"));
+        let is_first = is_root(parent, has_lib);
         let is_beside = parent.rsplit_once('/').is_some_and(|(of, _)| of == folder);
         let start = match is_first && is_beside {
             true => parent.to_string(),

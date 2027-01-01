@@ -45,7 +45,7 @@ pub fn tables(path: &str, text: &str) -> Result<Vec<Table>, String> {
 }
 
 /// The marks that begin or end a block of code, and what comes after them.
-fn fence(line: &str) -> Option<(&str, &str)> {
+pub(crate) fn fence(line: &str) -> Option<(&str, &str)> {
     let rest = line.trim_start_matches(' ');
     let mark = rest.chars().next().filter(|c| ['`', '~'].contains(c))?;
     let after = rest.trim_start_matches(mark);
