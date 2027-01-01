@@ -5,40 +5,164 @@ on:
     branches: [main]
     paths:
       - 'go/**'
+      - 'spec/**'
       - '.github/workflows/go.yml'
   pull_request:
     paths:
       - 'go/**'
+      - 'spec/**'
       - '.github/workflows/go.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
 
 jobs:
-  test:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      dtl: ${{ steps.changes.outputs.dtl }}
+      dql: ${{ steps.changes.outputs.dql }}
+      langserver: ${{ steps.changes.outputs.langserver }}
+      spec: ${{ steps.changes.outputs.spec }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          dtl=false
+          dql=false
+          langserver=false
+          spec=false
+
+          if [ "$EVENT_NAME" != "pull_request" ] || [ -z "$BASE_SHA" ]; then
+            dtl=true
+            dql=true
+            langserver=true
+            spec=true
+          else
+            files=$(git diff --name-only "$BASE_SHA" HEAD)
+            while IFS= read -r file; do
+              [ -z "$file" ] && continue
+              case "$file" in
+                go/go.work | .github/workflows/go.yml)
+                  dtl=true
+                  dql=true
+                  langserver=true
+                  spec=true
+                  ;;
+                go/langserver/*)
+                  langserver=true
+                  dtl=true
+                  dql=true
+                  ;;
+                go/dtl/*)
+                  dtl=true
+                  ;;
+                go/dql/*)
+                  dql=true
+                  ;;
+                spec/dtl-go.md)
+                  dtl=true
+                  spec=true
+                  ;;
+                spec/dql-operators.md)
+                  dql=true
+                  spec=true
+                  ;;
+                spec/*)
+                  spec=true
+                  ;;
+              esac
+            done <<< "$files"
+          fi
+
+          {
+            echo "dtl=$dtl"
+            echo "dql=$dql"
+            echo "langserver=$langserver"
+            echo "spec=$spec"
+          } >> "$GITHUB_OUTPUT"
+
+  dtl:
+    needs: detect
+    if: needs.detect.outputs.dtl == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.26'
-      - name: test dtl
+          go-version: '1.26.3'
+          cache-dependency-path: 'go/**/go.sum'
+      - name: vet and test dtl
         working-directory: go/dtl
-        run: go test -race ./...
-      - name: test dtl-lsp
+        run: |
+          go vet ./...
+          go test -race ./...
+      - name: vet and test dtl-lsp
         working-directory: go/dtl/cmd/dtl-lsp
-        run: go test -race ./...
-      - name: test dql
-        working-directory: go/dql
-        run: go test -race ./...
-      - name: test dql-lsp
-        working-directory: go/dql/cmd/dql-lsp
-        run: go test -race ./...
-      - name: test langserver
-        working-directory: go/langserver
-        run: go test -race ./...
+        run: |
+          go vet ./...
+          go test -race ./...
       - name: test dtl benchmarks parity
         working-directory: go/dtl/benchmarks
         env:
           GOWORK: 'off'
         run: go test -run TestParity ./...
+
+  dql:
+    needs: detect
+    if: needs.detect.outputs.dql == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.3'
+          cache-dependency-path: 'go/**/go.sum'
+      - name: vet and test dql
+        working-directory: go/dql
+        run: |
+          go vet ./...
+          go test -race ./...
+      - name: vet and test dql-lsp
+        working-directory: go/dql/cmd/dql-lsp
+        run: |
+          go vet ./...
+          go test -race ./...
+
+  langserver:
+    needs: detect
+    if: needs.detect.outputs.langserver == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.3'
+          cache-dependency-path: 'go/**/go.sum'
+      - name: vet and test langserver
+        working-directory: go/langserver
+        run: |
+          go vet ./...
+          go test -race ./...
+
+  spec-tools:
+    needs: detect
+    if: needs.detect.outputs.spec == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: check spec cases and tools
+        run: |
+          python3 -B -I spec/tools/check_cases.py --allow-missing-manifest
+          python3 -B -I spec/tools/tests/test_tools.py

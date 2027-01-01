@@ -1,0 +1,363 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Folder to release in isolation'
+        required: true
+        type: choice
+        options:
+          - go/dtl
+          - go/dtl/cmd/dtl-lsp
+          - go/dql
+          - go/dql/cmd/dql-lsp
+          - go/langserver
+          - crates/dtl-lang
+          - crates/dql-lang
+          - crates/dql-run
+          - crates/dql-sql
+          - crates/dql-lsp
+      version:
+        description: 'Semantic version with leading v (e.g. v1.7.0 or v0.1.0-alpha.1)'
+        required: true
+        type: string
+      dry_run:
+        description: 'Validate and print release notes without creating a tag or release'
+        type: boolean
+        default: false
+      publish_crates_io:
+        description: 'Publish Rust crate to crates.io (Rust targets only)'
+        type: boolean
+        default: false
+  push:
+    tags:
+      - 'go/dtl/v*'
+      - 'go/dtl/cmd/dtl-lsp/v*'
+      - 'go/dql/v*'
+      - 'go/dql/cmd/dql-lsp/v*'
+      - 'go/langserver/v*'
+      - 'crates/dtl-lang/v*'
+      - 'crates/dql-lang/v*'
+      - 'crates/dql-run/v*'
+      - 'crates/dql-sql/v*'
+      - 'crates/dql-lsp/v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.repository }}-${{ inputs.target || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.resolve.outputs.mode }}
+      target: ${{ steps.resolve.outputs.target }}
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      kind: ${{ steps.resolve.outputs.kind }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+      dry_run: ${{ steps.resolve.outputs.dry_run }}
+      publish_crates_io: ${{ steps.resolve.outputs.publish_crates_io }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TARGET: ${{ inputs.target }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_PUBLISH: ${{ inputs.publish_crates_io }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            mode=dispatch
+            target="$INPUT_TARGET"
+            version="$INPUT_VERSION"
+            dry_run="${INPUT_DRY_RUN:-false}"
+            publish_crates_io="${INPUT_PUBLISH:-false}"
+          else
+            mode=tag
+            target="${REF_NAME%/*}"
+            version="${REF_NAME##*/}"
+            dry_run=false
+            publish_crates_io=false
+          fi
+
+          case "$target" in
+            go/dtl | go/dtl/cmd/dtl-lsp | go/dql | go/dql/cmd/dql-lsp | go/langserver)
+              kind=go
+              publish_crates_io=false
+              ;;
+            crates/dtl-lang | crates/dql-lang | crates/dql-run | crates/dql-sql | crates/dql-lsp)
+              kind=rust
+              ;;
+            *)
+              echo "::error::unsupported release target: $target"
+              exit 1
+              ;;
+          esac
+
+          if ! printf '%s' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::version must match vX.Y.Z or vX.Y.Z-pre, got: $version"
+            exit 1
+          fi
+
+          tag="${target}/${version}"
+          if [ "$mode" = "dispatch" ] && git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "::error::tag $tag already exists"
+            exit 1
+          fi
+
+          case "$version" in
+            *-*) prerelease=true ;;
+            *) prerelease=false ;;
+          esac
+
+          {
+            echo "mode=$mode"
+            echo "target=$target"
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "kind=$kind"
+            echo "prerelease=$prerelease"
+            echo "dry_run=$dry_run"
+            echo "publish_crates_io=$publish_crates_io"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Release plan"
+            echo "- Mode: \`$mode\`"
+            echo "- Target: \`$target\` ($kind)"
+            echo "- Tag: \`$tag\`"
+            echo "- Dry run: \`$dry_run\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  release-go:
+    needs: plan
+    if: needs.plan.outputs.kind == 'go'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.plan.outputs.mode == 'dispatch' && 'main' || github.ref }}
+          fetch-depth: 0
+          fetch-tags: true
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.3'
+          cache-dependency-path: 'go/**/go.sum'
+      - name: validate Go module
+        env:
+          TARGET: ${{ needs.plan.outputs.target }}
+        run: |
+          set -euo pipefail
+          test -f "$TARGET/go.mod"
+          case "$TARGET" in
+            go/*/cmd/*)
+              if grep -Eq 'github\.com/xraph/langs/go/[^[:space:]]+[[:space:]]+v0\.0\.0' "$TARGET/go.mod"; then
+                echo "::error::$TARGET/go.mod still requires v0.0.0 placeholder versions; pin released module tags first"
+                exit 1
+              fi
+              ;;
+          esac
+      - name: vet and test target module
+        env:
+          TARGET: ${{ needs.plan.outputs.target }}
+        run: |
+          set -euo pipefail
+          go vet -C "$TARGET" ./...
+          go test -C "$TARGET" -race ./...
+          if [ "$TARGET" = "go/dtl" ]; then
+            GOWORK=off go test -C go/dtl/benchmarks -run TestParity ./...
+          fi
+      - name: build release notes
+        env:
+          TARGET: ${{ needs.plan.outputs.target }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          prev=$(git tag --list "${TARGET}/v*" --sort=-v:refname | grep -Fxv "$TAG" | head -n 1 || true)
+          range="${prev:+$prev..}HEAD"
+          {
+            echo "## $TARGET $VERSION"
+            echo
+            if [ -n "$prev" ]; then
+              echo "Changes in \`$TARGET\` since \`$prev\`:"
+            else
+              echo "Changes in \`$TARGET\`:"
+            fi
+            echo
+            notes=$(git log --no-merges --pretty=format:'- %s (%h)' "$range" -- "$TARGET")
+            if [ -n "$notes" ]; then
+              printf '%s\n' "$notes"
+            else
+              echo "- No commits touched \`$TARGET\` in this range."
+            fi
+          } > /tmp/release-notes.md
+          cat /tmp/release-notes.md >> "$GITHUB_STEP_SUMMARY"
+      - name: tag and create GitHub release
+        if: needs.plan.outputs.dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MODE: ${{ needs.plan.outputs.mode }}
+          TARGET: ${{ needs.plan.outputs.target }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = "dispatch" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$TAG" -m "Release $TAG"
+            git push origin "refs/tags/$TAG"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG already exists; skipping creation"
+          else
+            args=(--title "$TAG" --notes-file /tmp/release-notes.md)
+            if [ "$PRERELEASE" = "true" ]; then
+              args+=(--prerelease)
+            fi
+            gh release create "$TAG" "${args[@]}"
+          fi
+      - name: warm Go module proxy
+        if: needs.plan.outputs.dry_run != 'true'
+        env:
+          TARGET: ${{ needs.plan.outputs.target }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          mod="github.com/xraph/langs/${TARGET}@${VERSION}"
+          if ! GOPROXY=https://proxy.golang.org go list -m "$mod" >/dev/null 2>&1; then
+            echo "::warning::could not warm proxy.golang.org for $mod (expected for private repositories)"
+          fi
+
+  release-rust:
+    needs: plan
+    if: needs.plan.outputs.kind == 'rust'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.plan.outputs.mode == 'dispatch' && 'main' || github.ref }}
+          fetch-depth: 0
+          fetch-tags: true
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.101.0'
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: resolve crate name
+        id: crate
+        env:
+          TARGET: ${{ needs.plan.outputs.target }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          PUBLISH: ${{ needs.plan.outputs.publish_crates_io }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+          target = os.path.abspath(os.environ["TARGET"])
+          bare_version = os.environ["VERSION"].lstrip("v")
+          want_publish = os.environ["PUBLISH"] == "true"
+          meta = json.loads(subprocess.check_output(
+              ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"],
+              text=True,
+          ))
+          pkg = next(
+              (p for p in meta["packages"] if os.path.dirname(os.path.abspath(p["manifest_path"])) == target),
+              None,
+          )
+          if pkg is None:
+              sys.exit(f"no crate found at {target}")
+          if want_publish:
+              if pkg["version"] != bare_version:
+                  sys.exit(f"crate {pkg['name']} has version {pkg['version']}, expected {bare_version}")
+              if pkg.get("publish") == []:
+                  sys.exit(f"crate {pkg['name']} has publish = false")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"name={pkg['name']}\n")
+          PY
+      - name: clippy and test target crate
+        env:
+          CRATE: ${{ steps.crate.outputs.name }}
+        run: |
+          set -euo pipefail
+          cargo clippy -p "$CRATE" --all-targets --locked -- -D warnings
+          cargo test -p "$CRATE" --locked
+      - name: build release notes
+        env:
+          TARGET: ${{ needs.plan.outputs.target }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          prev=$(git tag --list "${TARGET}/v*" --sort=-v:refname | grep -Fxv "$TAG" | head -n 1 || true)
+          range="${prev:+$prev..}HEAD"
+          {
+            echo "## $TARGET $VERSION"
+            echo
+            if [ -n "$prev" ]; then
+              echo "Changes in \`$TARGET\` since \`$prev\`:"
+            else
+              echo "Changes in \`$TARGET\`:"
+            fi
+            echo
+            notes=$(git log --no-merges --pretty=format:'- %s (%h)' "$range" -- "$TARGET")
+            if [ -n "$notes" ]; then
+              printf '%s\n' "$notes"
+            else
+              echo "- No commits touched \`$TARGET\` in this range."
+            fi
+          } > /tmp/release-notes.md
+          cat /tmp/release-notes.md >> "$GITHUB_STEP_SUMMARY"
+      - name: publish crate dry-run
+        if: needs.plan.outputs.publish_crates_io == 'true' && needs.plan.outputs.dry_run == 'true'
+        env:
+          CRATE: ${{ steps.crate.outputs.name }}
+        run: cargo publish -p "$CRATE" --locked --dry-run
+      - name: tag, publish, and create GitHub release
+        if: needs.plan.outputs.dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          MODE: ${{ needs.plan.outputs.mode }}
+          TARGET: ${{ needs.plan.outputs.target }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          CRATE: ${{ steps.crate.outputs.name }}
+          PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+          PUBLISH: ${{ needs.plan.outputs.publish_crates_io }}
+        run: |
+          set -euo pipefail
+          if [ "$PUBLISH" = "true" ]; then
+            cargo publish -p "$CRATE" --locked
+          fi
+          if [ "$MODE" = "dispatch" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$TAG" -m "Release $TAG"
+            git push origin "refs/tags/$TAG"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG already exists; skipping creation"
+          else
+            args=(--title "$TAG" --notes-file /tmp/release-notes.md)
+            if [ "$PRERELEASE" = "true" ]; then
+              args+=(--prerelease)
+            fi
+            gh release create "$TAG" "${args[@]}"
+          fi

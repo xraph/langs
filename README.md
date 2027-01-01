@@ -91,6 +91,15 @@ A crate that somebody else wrote can be in a folder here. It needs a `path_depen
 
 It ends with 0 if everything holds, 1 if a rule is broken, and 2 if you called it wrongly or it couldn't read something. The settings are explained in `rules.conf`.
 
+## Releases
+
+You can release any Go module or Rust crate on its own through the `Release` workflow in GitHub Actions, or by pushing a folder tag:
+
+- Go modules: `go/dtl/vX.Y.Z`, `go/dtl/cmd/dtl-lsp/vX.Y.Z`, `go/dql/vX.Y.Z`, `go/dql/cmd/dql-lsp/vX.Y.Z`, `go/langserver/vX.Y.Z`
+- Rust crates: `crates/dtl-lang/vX.Y.Z`, `crates/dql-lang/vX.Y.Z`, `crates/dql-run/vX.Y.Z`, `crates/dql-sql/vX.Y.Z`, `crates/dql-lsp/vX.Y.Z`
+
+Each release validates only the selected folder and writes release notes from commits touching that folder since its previous tag. Set `dry_run` to check a release without pushing a tag. For Rust crates, set `publish_crates_io` only after removing `publish = false` and matching the crate version in `Cargo.toml`.
+
 ## Licence
 
 Apache 2.0, see `LICENSE`.
