@@ -216,7 +216,10 @@ impl Preproc<'_> {
                 "unexpected content after YAML document end marker",
             ));
         }
-        if trimmed.starts_with("-\t") {
+        if trimmed
+            .strip_prefix('-')
+            .is_some_and(|rest| rest.trim_start_matches(' ').starts_with('\t'))
+        {
             return Err(make_err(
                 ErrorKind::BadDocument,
                 Some(String::new()),
@@ -1178,7 +1181,29 @@ enum BlockFrame {
         items: Vec<usize>,
         slot: usize,
         pending_anchor: Option<String>,
+        pending_item: bool,
     },
+}
+
+fn check_parent_accepts_child(
+    frames: &[BlockFrame],
+    indent: usize,
+    is_seq_dash: bool,
+) -> DocResult<()> {
+    if let Some(BlockFrame::Seq {
+        indent: fi,
+        pending_item: false,
+        ..
+    }) = frames.last()
+        && !(is_seq_dash && indent == *fi)
+    {
+        return Err(make_err(
+            ErrorKind::BadDocument,
+            Some(String::new()),
+            "unexpected nested YAML block after sequence item",
+        ));
+    }
+    Ok(())
 }
 
 fn take_parent_anchor(frames: &mut [BlockFrame]) -> Option<String> {
@@ -1208,8 +1233,13 @@ fn attach_block_value(frames: &mut [BlockFrame], val_id: usize) -> DocResult<Opt
             entries.push((k, val_id));
             Ok(None)
         }
-        Some(BlockFrame::Seq { items, .. }) => {
+        Some(BlockFrame::Seq {
+            items,
+            pending_item,
+            ..
+        }) => {
             items.push(val_id);
+            *pending_item = false;
             Ok(None)
         }
     }
@@ -1256,7 +1286,14 @@ fn finalize_block_frame(
                 })?;
                 entries.push((k, closed_id));
             }
-            BlockFrame::Seq { items, .. } => items.push(closed_id),
+            BlockFrame::Seq {
+                items,
+                pending_item,
+                ..
+            } => {
+                items.push(closed_id);
+                *pending_item = false;
+            }
         }
     } else {
         *root = Some(closed_id);
@@ -1421,6 +1458,7 @@ impl BlockParser<'_> {
                 items,
                 slot,
                 pending_anchor,
+                ..
             }) if indent == cur_indent => Ok(SeqFrame {
                 indent,
                 items,
@@ -1450,12 +1488,13 @@ impl BlockParser<'_> {
         }
     }
 
-    fn push_seq(&mut self, seq: SeqFrame) {
+    fn push_seq(&mut self, seq: SeqFrame, pending_item: bool) {
         self.frames.push(BlockFrame::Seq {
             indent: seq.indent,
             items: seq.items,
             slot: seq.slot,
             pending_anchor: seq.anchor,
+            pending_item,
         });
     }
 
@@ -1472,18 +1511,18 @@ impl BlockParser<'_> {
             let trimmed_after = after_dash.trim_start();
             let item_indent = cur_indent + 2 + (after_dash.len() - trimmed_after.len());
             if trimmed_after.is_empty() {
-                self.push_seq(seq);
+                self.push_seq(seq, true);
                 self.idx += 1;
                 return Ok(());
             }
             if let Some((key_raw, val_raw)) = split_block_mapping(trimmed_after)? {
-                self.push_seq(seq);
+                self.push_seq(seq, true);
                 return self.parse_seq_map_entry(key_raw, val_raw, cur_indent, item_indent);
             }
             let (val_anchor, val_after) = parse_anchor_or_tag(trimmed_after)?;
             if val_after == "-" || val_after.starts_with("- ") {
                 seq.anchor = val_anchor;
-                self.push_seq(seq);
+                self.push_seq(seq, true);
                 cur_clean = val_after;
                 cur_indent = item_indent + (trimmed_after.len() - val_after.len());
                 continue;
@@ -1496,7 +1535,7 @@ impl BlockParser<'_> {
                     .is_some_and(|next_ln| next_ln.indent > cur_indent);
                 if next_is_child {
                     seq.anchor = val_anchor;
-                    self.push_seq(seq);
+                    self.push_seq(seq, true);
                     return Ok(());
                 }
             }
@@ -1512,7 +1551,7 @@ impl BlockParser<'_> {
                 )?
             };
             seq.items.push(val_id);
-            self.push_seq(seq);
+            self.push_seq(seq, false);
             return Ok(());
         }
     }
@@ -1599,6 +1638,7 @@ fn parse_blocks(lines: &[Line<'_>], limits: &DocLimits) -> DocResult<(Arena, usi
             is_seq_dash,
             &mut bp.root,
         )?;
+        check_parent_accepts_child(&bp.frames, indent, is_seq_dash)?;
         if bp.root.is_some() {
             return Err(make_err(
                 ErrorKind::BadDocument,

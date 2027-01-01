@@ -457,20 +457,47 @@ fn rewrite_expr_tokens(
     expr.source = out;
 }
 
+fn match_alias_col(
+    src: &str,
+    start: usize,
+    end: usize,
+    aliases: &BTreeSet<String>,
+) -> Option<usize> {
+    let ident = &src[start..end];
+    if src.as_bytes().get(end) == Some(&b'.') && aliases.contains(ident) {
+        let col_start = end + 1;
+        let col_end = scan_ident_end(src, col_start);
+        if col_end > col_start {
+            return Some(col_end);
+        }
+    }
+    None
+}
+
 fn rewrite_expr_aliases(expr: &mut Expr, aliases: &BTreeSet<String>, used: &mut BTreeSet<String>) {
     rewrite_expr_tokens(expr, |src, start, end, out| {
+        let col_end = match_alias_col(src, start, end, aliases)?;
         let ident = &src[start..end];
-        if src.as_bytes().get(end) == Some(&b'.') && aliases.contains(ident) {
-            let col_start = end + 1;
-            let col_end = scan_ident_end(src, col_start);
-            if col_end > col_start {
-                used.insert(ident.to_string());
-                out.push_str(ident);
-                out.push('_');
-                out.push_str(&src[col_start..col_end]);
-                return Some(col_end);
-            }
+        used.insert(ident.to_string());
+        out.push_str(ident);
+        out.push('_');
+        out.push_str(&src[end + 1..col_end]);
+        Some(col_end)
+    });
+}
+
+fn collect_expr_unqualified_idents(
+    expr: &Expr,
+    aliases: &BTreeSet<String>,
+    reserved: &mut BTreeSet<String>,
+) {
+    let mut copy = expr.clone();
+    rewrite_expr_tokens(&mut copy, |src, start, end, out| {
+        if let Some(col_end) = match_alias_col(src, start, end, aliases) {
+            out.push_str(&src[start..col_end]);
+            return Some(col_end);
         }
+        reserved.insert(src[start..end].to_string());
         None
     });
 }
@@ -553,25 +580,34 @@ fn rewrite_select_aliases(
 ) {
     let mut reserved = computed_names.clone();
     for item in items.iter() {
-        if let SelectItem::Field { field, .. } = item {
-            let is_join_ref = field
-                .split_once('.')
-                .is_some_and(|(p, c)| !c.is_empty() && aliases.contains(p));
-            if !is_join_ref {
-                reserved.insert(field.clone());
+        match item {
+            SelectItem::Field { field, .. } => {
+                let is_join_ref = field
+                    .split_once('.')
+                    .is_some_and(|(p, c)| !c.is_empty() && aliases.contains(p));
+                if !is_join_ref {
+                    reserved.insert(field.clone());
+                }
             }
+            SelectItem::Expr { expr, .. } => {
+                collect_expr_unqualified_idents(expr, aliases, &mut reserved);
+            }
+            SelectItem::All { .. } => {}
         }
     }
-    for item in items.iter_mut() {
+    let mut was_join_ref = vec![false; items.len()];
+    for (item, is_join_ref) in items.iter_mut().zip(&mut was_join_ref) {
         if let SelectItem::Field { field, alias } = item
             && let Some((prefix, col)) = field.split_once('.')
             && !col.is_empty()
             && aliases.contains(prefix)
         {
+            *is_join_ref = true;
             used.insert(prefix.to_string());
             let flattened = format!("{prefix}_{col}");
             if alias.is_none()
                 && !reserved.contains(col)
+                && !reserved.contains(&flattened)
                 && !renames.iter().any(|(old, _)| old == &flattened)
                 && !renames.iter().any(|(_, target)| target == col)
             {
@@ -584,10 +620,12 @@ fn rewrite_select_aliases(
             }
         }
     }
-    for item in items.iter_mut() {
+    for (item, is_join_ref) in items.iter_mut().zip(was_join_ref) {
         match item {
             SelectItem::Field { field, .. } => {
-                if let Some((_, target)) = renames.iter().find(|(old, _)| old == field) {
+                if is_join_ref
+                    && let Some((_, target)) = renames.iter().find(|(old, _)| old == field)
+                {
                     *field = target.clone();
                 }
             }
