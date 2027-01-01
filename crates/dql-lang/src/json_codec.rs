@@ -118,14 +118,58 @@ pub(crate) fn make_err(kind: ErrorKind, ptr: Option<String>, message: &str) -> B
 enum JsonFrame {
     Arr {
         items: Vec<DocValue>,
-        base_ptr: String,
     },
     Obj {
         fields: Vec<(String, DocValue)>,
         seen: BTreeSet<String>,
         pending_key: String,
-        base_ptr: String,
     },
+}
+
+fn push_escaped_seg(out: &mut String, seg: &str) {
+    out.push('/');
+    for ch in seg.chars() {
+        match ch {
+            '~' => out.push_str("~0"),
+            '/' => out.push_str("~1"),
+            other => out.push(other),
+        }
+    }
+}
+
+fn frames_ptr(frames: &[JsonFrame]) -> String {
+    let mut out = String::new();
+    for frame in frames {
+        match frame {
+            JsonFrame::Arr { items } => {
+                out.push('/');
+                let _ = write!(out, "{}", items.len());
+            }
+            JsonFrame::Obj { pending_key, .. } => push_escaped_seg(&mut out, pending_key),
+        }
+    }
+    out
+}
+
+fn frames_key_ptr(frames: &[JsonFrame], key: &str) -> String {
+    let mut out = frames_ptr(frames);
+    push_escaped_seg(&mut out, key);
+    out
+}
+
+#[derive(Clone, Copy)]
+enum PtrCtx<'a> {
+    Static(&'a str),
+    Frames(&'a [JsonFrame]),
+}
+
+impl PtrCtx<'_> {
+    fn resolve(self) -> String {
+        match self {
+            Self::Static(s) => s.to_string(),
+            Self::Frames(frames) => frames_ptr(frames),
+        }
+    }
 }
 
 fn skip_ws(bytes: &[u8], pos: &mut usize) {
@@ -134,18 +178,18 @@ fn skip_ws(bytes: &[u8], pos: &mut usize) {
     }
 }
 
-fn parse_hex4(input: &str, pos: &mut usize, ptr: &str) -> DocResult<u16> {
+fn parse_hex4(input: &str, pos: &mut usize, ctx: PtrCtx<'_>) -> DocResult<u16> {
     let slice = input.get(*pos..*pos + 4).ok_or_else(|| {
         make_err(
             ErrorKind::BadDocument,
-            Some(ptr.to_string()),
+            Some(ctx.resolve()),
             "truncated unicode escape",
         )
     })?;
     let val = u16::from_str_radix(slice, 16).map_err(|_| {
         make_err(
             ErrorKind::BadDocument,
-            Some(ptr.to_string()),
+            Some(ctx.resolve()),
             "invalid unicode escape",
         )
     })?;
@@ -153,12 +197,12 @@ fn parse_hex4(input: &str, pos: &mut usize, ptr: &str) -> DocResult<u16> {
     Ok(val)
 }
 
-pub(crate) fn parse_json_string(input: &str, pos: &mut usize, ptr: &str) -> DocResult<String> {
+fn parse_json_string_ctx(input: &str, pos: &mut usize, ctx: PtrCtx<'_>) -> DocResult<String> {
     let bytes = input.as_bytes();
     if bytes.get(*pos) != Some(&b'"') {
         return Err(make_err(
             ErrorKind::BadDocument,
-            Some(ptr.to_string()),
+            Some(ctx.resolve()),
             "expected quoted string",
         ));
     }
@@ -172,7 +216,7 @@ pub(crate) fn parse_json_string(input: &str, pos: &mut usize, ptr: &str) -> DocR
         if b < 0x20 {
             return Err(make_err(
                 ErrorKind::BadDocument,
-                Some(ptr.to_string()),
+                Some(ctx.resolve()),
                 "unescaped control character in string",
             ));
         }
@@ -181,7 +225,7 @@ pub(crate) fn parse_json_string(input: &str, pos: &mut usize, ptr: &str) -> DocR
             let esc = *bytes.get(*pos).ok_or_else(|| {
                 make_err(
                     ErrorKind::BadDocument,
-                    Some(ptr.to_string()),
+                    Some(ctx.resolve()),
                     "truncated escape sequence",
                 )
             })?;
@@ -196,14 +240,14 @@ pub(crate) fn parse_json_string(input: &str, pos: &mut usize, ptr: &str) -> DocR
                 b'r' => out.push('\r'),
                 b't' => out.push('\t'),
                 b'u' => {
-                    let code = parse_hex4(input, pos, ptr)?;
-                    let ch = decode_utf16_unit(input, pos, code, ptr)?;
+                    let code = parse_hex4(input, pos, ctx)?;
+                    let ch = decode_utf16_unit_ctx(input, pos, code, ctx)?;
                     out.push(ch);
                 }
                 _ => {
                     return Err(make_err(
                         ErrorKind::BadDocument,
-                        Some(ptr.to_string()),
+                        Some(ctx.resolve()),
                         "invalid escape sequence in string",
                     ));
                 }
@@ -212,7 +256,7 @@ pub(crate) fn parse_json_string(input: &str, pos: &mut usize, ptr: &str) -> DocR
             let Some(ch) = input[*pos..].chars().next() else {
                 return Err(make_err(
                     ErrorKind::BadDocument,
-                    Some(ptr.to_string()),
+                    Some(ctx.resolve()),
                     "invalid UTF-8 in string",
                 ));
             };
@@ -222,7 +266,7 @@ pub(crate) fn parse_json_string(input: &str, pos: &mut usize, ptr: &str) -> DocR
     }
     Err(make_err(
         ErrorKind::BadDocument,
-        Some(ptr.to_string()),
+        Some(ctx.resolve()),
         "unterminated string",
     ))
 }
@@ -233,20 +277,29 @@ pub(crate) fn decode_utf16_unit(
     code: u16,
     ptr: &str,
 ) -> DocResult<char> {
+    decode_utf16_unit_ctx(input, pos, code, PtrCtx::Static(ptr))
+}
+
+fn decode_utf16_unit_ctx(
+    input: &str,
+    pos: &mut usize,
+    code: u16,
+    ctx: PtrCtx<'_>,
+) -> DocResult<char> {
     if (0xD800..=0xDBFF).contains(&code) {
         if input.get(*pos..*pos + 2) != Some("\\u") {
             return Err(make_err(
                 ErrorKind::BadDocument,
-                Some(ptr.to_string()),
+                Some(ctx.resolve()),
                 "lone high surrogate in string",
             ));
         }
         *pos += 2;
-        let lo = parse_hex4(input, pos, ptr)?;
+        let lo = parse_hex4(input, pos, ctx)?;
         if !(0xDC00..=0xDFFF).contains(&lo) {
             return Err(make_err(
                 ErrorKind::BadDocument,
-                Some(ptr.to_string()),
+                Some(ctx.resolve()),
                 "invalid low surrogate in string",
             ));
         }
@@ -254,28 +307,28 @@ pub(crate) fn decode_utf16_unit(
         char::from_u32(full).ok_or_else(|| {
             make_err(
                 ErrorKind::BadDocument,
-                Some(ptr.to_string()),
+                Some(ctx.resolve()),
                 "invalid Unicode scalar value",
             )
         })
     } else if (0xDC00..=0xDFFF).contains(&code) {
         Err(make_err(
             ErrorKind::BadDocument,
-            Some(ptr.to_string()),
+            Some(ctx.resolve()),
             "lone low surrogate in string",
         ))
     } else {
         char::from_u32(u32::from(code)).ok_or_else(|| {
             make_err(
                 ErrorKind::BadDocument,
-                Some(ptr.to_string()),
+                Some(ctx.resolve()),
                 "invalid Unicode scalar value",
             )
         })
     }
 }
 
-fn parse_json_number(input: &str, pos: &mut usize, ptr: &str) -> DocResult<DocValue> {
+fn parse_json_number(input: &str, pos: &mut usize, ctx: PtrCtx<'_>) -> DocResult<DocValue> {
     let bytes = input.as_bytes();
     let start = *pos;
     if bytes.get(*pos) == Some(&b'-') {
@@ -287,7 +340,7 @@ fn parse_json_number(input: &str, pos: &mut usize, ptr: &str) -> DocResult<DocVa
             if bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
                 return Err(make_err(
                     ErrorKind::BadNumber,
-                    Some(ptr.to_string()),
+                    Some(ctx.resolve()),
                     "leading zero is not allowed in JSON number",
                 ));
             }
@@ -300,7 +353,7 @@ fn parse_json_number(input: &str, pos: &mut usize, ptr: &str) -> DocResult<DocVa
         _ => {
             return Err(make_err(
                 ErrorKind::BadNumber,
-                Some(ptr.to_string()),
+                Some(ctx.resolve()),
                 "invalid JSON number",
             ));
         }
@@ -312,7 +365,7 @@ fn parse_json_number(input: &str, pos: &mut usize, ptr: &str) -> DocResult<DocVa
         if !bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
             return Err(make_err(
                 ErrorKind::BadNumber,
-                Some(ptr.to_string()),
+                Some(ctx.resolve()),
                 "missing fractional digits in JSON number",
             ));
         }
@@ -329,7 +382,7 @@ fn parse_json_number(input: &str, pos: &mut usize, ptr: &str) -> DocResult<DocVa
         if !bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
             return Err(make_err(
                 ErrorKind::BadNumber,
-                Some(ptr.to_string()),
+                Some(ctx.resolve()),
                 "missing exponent digits in JSON number",
             ));
         }
@@ -342,14 +395,14 @@ fn parse_json_number(input: &str, pos: &mut usize, ptr: &str) -> DocResult<DocVa
         let num: f64 = raw.parse().map_err(|_| {
             make_err(
                 ErrorKind::BadNumber,
-                Some(ptr.to_string()),
+                Some(ctx.resolve()),
                 "floating-point number is out of range",
             )
         })?;
         if !num.is_finite() {
             return Err(make_err(
                 ErrorKind::BadNumber,
-                Some(ptr.to_string()),
+                Some(ctx.resolve()),
                 "floating-point number is out of range",
             ));
         }
@@ -360,7 +413,7 @@ fn parse_json_number(input: &str, pos: &mut usize, ptr: &str) -> DocResult<DocVa
         let num: i64 = raw.parse().map_err(|_| {
             make_err(
                 ErrorKind::BadNumber,
-                Some(ptr.to_string()),
+                Some(ctx.resolve()),
                 "integer is outside signed 64-bit range",
             )
         })?;
@@ -368,29 +421,17 @@ fn parse_json_number(input: &str, pos: &mut usize, ptr: &str) -> DocResult<DocVa
     }
 }
 
-fn current_ptr(frames: &[JsonFrame]) -> String {
-    match frames.last() {
-        None => String::new(),
-        Some(JsonFrame::Arr { items, base_ptr }) => join_index_pointer(base_ptr, items.len()),
-        Some(JsonFrame::Obj {
-            pending_key,
-            base_ptr,
-            ..
-        }) => join_pointer(base_ptr, pending_key),
-    }
-}
-
-fn parse_scalar(input: &str, pos: &mut usize, ptr: &str) -> DocResult<DocValue> {
+fn parse_scalar(input: &str, pos: &mut usize, ctx: PtrCtx<'_>) -> DocResult<DocValue> {
     let bytes = input.as_bytes();
     let b = *bytes.get(*pos).ok_or_else(|| {
         make_err(
             ErrorKind::BadDocument,
-            Some(ptr.to_string()),
+            Some(ctx.resolve()),
             "unexpected end of JSON document",
         )
     })?;
     match b {
-        b'"' => Ok(DocValue::Text(parse_json_string(input, pos, ptr)?)),
+        b'"' => Ok(DocValue::Text(parse_json_string_ctx(input, pos, ctx)?)),
         b't' if input[*pos..].starts_with("true") => {
             *pos += 4;
             Ok(DocValue::Bool(true))
@@ -403,15 +444,15 @@ fn parse_scalar(input: &str, pos: &mut usize, ptr: &str) -> DocResult<DocValue> 
             *pos += 4;
             Ok(DocValue::Null)
         }
-        b'-' | b'0'..=b'9' => parse_json_number(input, pos, ptr),
+        b'-' | b'0'..=b'9' => parse_json_number(input, pos, ctx),
         b'+' | b'.' => Err(make_err(
             ErrorKind::BadNumber,
-            Some(ptr.to_string()),
+            Some(ctx.resolve()),
             "invalid JSON number syntax",
         )),
         _ => Err(make_err(
             ErrorKind::BadDocument,
-            Some(ptr.to_string()),
+            Some(ctx.resolve()),
             "unexpected character in JSON document",
         )),
     }
@@ -420,16 +461,15 @@ fn parse_scalar(input: &str, pos: &mut usize, ptr: &str) -> DocResult<DocValue> 
 fn parse_object_key(
     input: &str,
     pos: &mut usize,
-    base_ptr: &str,
+    frames: &[JsonFrame],
     seen: &mut BTreeSet<String>,
 ) -> DocResult<String> {
     let bytes = input.as_bytes();
-    let key = parse_json_string(input, pos, base_ptr)?;
-    let key_ptr = join_pointer(base_ptr, &key);
+    let key = parse_json_string_ctx(input, pos, PtrCtx::Frames(frames))?;
     if !seen.insert(key.clone()) {
         return Err(make_err(
             ErrorKind::BadDocument,
-            Some(key_ptr),
+            Some(frames_key_ptr(frames, &key)),
             "duplicate object key in JSON document",
         ));
     }
@@ -437,7 +477,7 @@ fn parse_object_key(
     if bytes.get(*pos) != Some(&b':') {
         return Err(make_err(
             ErrorKind::BadDocument,
-            Some(key_ptr),
+            Some(frames_key_ptr(frames, &key)),
             "expected ':' after JSON object key",
         ));
     }
@@ -453,11 +493,10 @@ fn open_json_value(
 ) -> DocResult<Option<DocValue>> {
     let bytes = input.as_bytes();
     skip_ws(bytes, pos);
-    let ptr = current_ptr(frames);
     let b = *bytes.get(*pos).ok_or_else(|| {
         make_err(
             ErrorKind::BadDocument,
-            Some(ptr.clone()),
+            Some(frames_ptr(frames)),
             "unexpected end of JSON document",
         )
     })?;
@@ -466,7 +505,7 @@ fn open_json_value(
             if frames.len() >= limits.max_doc_depth {
                 return Err(make_err(
                     ErrorKind::TooDeep,
-                    Some(ptr),
+                    Some(frames_ptr(frames)),
                     "JSON nesting depth limit exceeded",
                 ));
             }
@@ -476,10 +515,7 @@ fn open_json_value(
                 *pos += 1;
                 Ok(Some(DocValue::List(Vec::new())))
             } else {
-                frames.push(JsonFrame::Arr {
-                    items: Vec::new(),
-                    base_ptr: ptr,
-                });
+                frames.push(JsonFrame::Arr { items: Vec::new() });
                 Ok(None)
             }
         }
@@ -487,7 +523,7 @@ fn open_json_value(
             if frames.len() >= limits.max_doc_depth {
                 return Err(make_err(
                     ErrorKind::TooDeep,
-                    Some(ptr),
+                    Some(frames_ptr(frames)),
                     "JSON nesting depth limit exceeded",
                 ));
             }
@@ -498,40 +534,42 @@ fn open_json_value(
                 Ok(Some(DocValue::Object(Vec::new())))
             } else {
                 let mut seen = BTreeSet::new();
-                let key = parse_object_key(input, pos, &ptr, &mut seen)?;
+                let key = parse_object_key(input, pos, frames, &mut seen)?;
                 frames.push(JsonFrame::Obj {
                     fields: Vec::new(),
                     seen,
                     pending_key: key,
-                    base_ptr: ptr,
                 });
                 Ok(None)
             }
         }
-        _ => parse_scalar(input, pos, &ptr).map(Some),
+        _ => parse_scalar(input, pos, PtrCtx::Frames(frames)).map(Some),
     }
 }
 
-fn close_json_frame(top: JsonFrame, next: u8, pos: &mut usize) -> DocResult<DocValue> {
+fn close_json_frame(
+    top: JsonFrame,
+    next: u8,
+    pos: &mut usize,
+    frames: &[JsonFrame],
+) -> DocResult<DocValue> {
     match top {
-        JsonFrame::Arr { items, base_ptr } => {
+        JsonFrame::Arr { items } => {
             if next != b']' {
                 return Err(make_err(
                     ErrorKind::BadDocument,
-                    Some(base_ptr),
+                    Some(frames_ptr(frames)),
                     "expected ']' to close JSON array",
                 ));
             }
             *pos += 1;
             Ok(DocValue::List(items))
         }
-        JsonFrame::Obj {
-            fields, base_ptr, ..
-        } => {
+        JsonFrame::Obj { fields, .. } => {
             if next != b'}' {
                 return Err(make_err(
                     ErrorKind::BadDocument,
-                    Some(base_ptr),
+                    Some(frames_ptr(frames)),
                     "expected '}' to close JSON object",
                 ));
             }
@@ -569,7 +607,7 @@ pub(crate) fn parse_json(input: &str, limits: &DocLimits) -> DocResult<DocValue>
                 return Ok(finished);
             };
             match &mut top {
-                JsonFrame::Arr { items, .. } => items.push(finished),
+                JsonFrame::Arr { items } => items.push(finished),
                 JsonFrame::Obj {
                     fields,
                     pending_key,
@@ -577,15 +615,10 @@ pub(crate) fn parse_json(input: &str, limits: &DocLimits) -> DocResult<DocValue>
                 } => fields.push((std::mem::take(pending_key), finished)),
             }
             skip_ws(bytes, &mut pos);
-            let err_ptr = match &top {
-                JsonFrame::Arr { base_ptr, .. } | JsonFrame::Obj { base_ptr, .. } => {
-                    base_ptr.clone()
-                }
-            };
             let next = *bytes.get(pos).ok_or_else(|| {
                 make_err(
                     ErrorKind::BadDocument,
-                    Some(err_ptr),
+                    Some(frames_ptr(&frames)),
                     "unexpected end of JSON container",
                 )
             })?;
@@ -593,18 +626,15 @@ pub(crate) fn parse_json(input: &str, limits: &DocLimits) -> DocResult<DocValue>
                 pos += 1;
                 skip_ws(bytes, &mut pos);
                 if let JsonFrame::Obj {
-                    seen,
-                    pending_key,
-                    base_ptr,
-                    ..
+                    seen, pending_key, ..
                 } = &mut top
                 {
-                    *pending_key = parse_object_key(input, &mut pos, base_ptr, seen)?;
+                    *pending_key = parse_object_key(input, &mut pos, &frames, seen)?;
                 }
                 frames.push(top);
                 break;
             }
-            finished = close_json_frame(top, next, &mut pos)?;
+            finished = close_json_frame(top, next, &mut pos, &frames)?;
         }
     }
 }

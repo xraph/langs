@@ -109,10 +109,25 @@ fn text_operand_doc(s: &str) -> DocValue {
     }
 }
 
+fn literal_value_doc(lit: &Literal) -> DocResult<DocValue> {
+    let doc = literal_to_doc(lit)?;
+    if let Literal::Object(map) = lit
+        && map.len() == 1
+        && matches!(
+            map.keys().next().map(String::as_str),
+            Some("$text" | "$param" | "$json")
+        )
+    {
+        Ok(DocValue::Object(vec![("$json".to_string(), doc)]))
+    } else {
+        Ok(doc)
+    }
+}
+
 fn operand_to_doc(op: &Operand) -> DocResult<DocValue> {
     match op {
         Operand::Literal(Literal::Text(s)) => Ok(text_operand_doc(s)),
-        Operand::Literal(lit) => literal_to_doc(lit),
+        Operand::Literal(lit) => literal_value_doc(lit),
         Operand::Param(name) => Ok(DocValue::Text(format!("${name}"))),
         Operand::BareWord(word) => Ok(text_operand_doc(word)),
     }
@@ -1358,7 +1373,7 @@ fn write_call_step(f: &mut Vec<(String, DocValue)>, step: &Step) -> DocResult<bo
                             DocValue::Text(p.clone()),
                         )]),
                         CallArg::Literal(Literal::Text(s)) if !*literal_args => text_operand_doc(s),
-                        CallArg::Literal(lit) => literal_to_doc(lit)?,
+                        CallArg::Literal(lit) => literal_value_doc(lit)?,
                     };
                     af.push((k.clone(), av));
                 }

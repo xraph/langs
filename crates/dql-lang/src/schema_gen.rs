@@ -263,7 +263,8 @@ fn str_enum(vals: &[&str]) -> DocValue {
 fn pipe_doc_schema() -> DocValue {
     obj(vec![
         ("type", s("object")),
-        ("required", list(vec![s("mode"), s("from"), s("pipe")])),
+        ("required", list(vec![s("mode"), s("from")])),
+        ("additionalProperties", DocValue::Bool(false)),
         (
             "properties",
             obj(vec![
@@ -304,10 +305,120 @@ fn pipe_doc_schema() -> DocValue {
     ])
 }
 
+fn classic_join_item_schema() -> DocValue {
+    obj(vec![
+        ("type", s("object")),
+        ("required", list(vec![s("dataset"), s("type")])),
+        ("additionalProperties", DocValue::Bool(false)),
+        (
+            "properties",
+            obj(vec![
+                ("dataset", obj(vec![("type", s("string"))])),
+                ("alias", obj(vec![("type", s("string"))])),
+                (
+                    "type",
+                    str_enum(&["inner", "left", "right", "full", "cross"]),
+                ),
+                (
+                    "on",
+                    obj(vec![
+                        ("type", s("object")),
+                        ("required", list(vec![s("left"), s("right")])),
+                        ("additionalProperties", DocValue::Bool(false)),
+                        (
+                            "properties",
+                            obj(vec![
+                                ("left", obj(vec![("type", s("string"))])),
+                                ("right", obj(vec![("type", s("string"))])),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ]),
+        ),
+    ])
+}
+
 fn classic_doc_schema() -> DocValue {
+    let join_item = classic_join_item_schema();
+    let computed_item = obj(vec![
+        ("type", s("object")),
+        ("required", list(vec![s("name"), s("expr")])),
+        ("additionalProperties", DocValue::Bool(false)),
+        (
+            "properties",
+            obj(vec![
+                ("name", obj(vec![("type", s("string"))])),
+                ("expr", obj(vec![("type", s("string"))])),
+            ]),
+        ),
+    ]);
+    let aggregate_item = obj(vec![
+        ("type", s("object")),
+        ("required", list(vec![s("fn"), s("as")])),
+        ("additionalProperties", DocValue::Bool(false)),
+        (
+            "properties",
+            obj(vec![
+                ("fn", obj(vec![("type", s("string"))])),
+                ("field", obj(vec![("type", s("string"))])),
+                ("expr", obj(vec![("type", s("string"))])),
+                ("args", obj(vec![("type", s("array"))])),
+                ("as", obj(vec![("type", s("string"))])),
+            ]),
+        ),
+    ]);
+    let select_item = obj(vec![(
+        "oneOf",
+        list(vec![
+            obj(vec![("type", s("string"))]),
+            obj(vec![
+                ("type", s("object")),
+                ("additionalProperties", DocValue::Bool(false)),
+                (
+                    "properties",
+                    obj(vec![
+                        ("field", obj(vec![("type", s("string"))])),
+                        ("expr", obj(vec![("type", s("string"))])),
+                        ("as", obj(vec![("type", s("string"))])),
+                    ]),
+                ),
+            ]),
+        ]),
+    )]);
+    let order_item = obj(vec![
+        ("type", s("object")),
+        ("additionalProperties", DocValue::Bool(false)),
+        (
+            "properties",
+            obj(vec![
+                ("field", obj(vec![("type", s("string"))])),
+                ("expr", obj(vec![("type", s("string"))])),
+                ("dir", str_enum(&["asc", "desc"])),
+                ("nulls", str_enum(&["first", "last"])),
+            ]),
+        ),
+    ]);
+    classic_doc_object(
+        join_item,
+        computed_item,
+        aggregate_item,
+        select_item,
+        order_item,
+    )
+}
+
+fn classic_doc_object(
+    join_item: DocValue,
+    computed_item: DocValue,
+    aggregate_item: DocValue,
+    select_item: DocValue,
+    order_item: DocValue,
+) -> DocValue {
     obj(vec![
         ("type", s("object")),
         ("required", list(vec![s("from")])),
+        ("additionalProperties", DocValue::Bool(false)),
         (
             "properties",
             obj(vec![
@@ -327,14 +438,35 @@ fn classic_doc_schema() -> DocValue {
                 ("withFormulas", obj(vec![])),
                 ("withFunctions", obj(vec![])),
                 ("omit_pipe_stats", obj(vec![("type", s("boolean"))])),
-                ("join", obj(vec![("type", s("array"))])),
+                (
+                    "join",
+                    obj(vec![("type", s("array")), ("items", join_item)]),
+                ),
                 ("where", obj(vec![("$ref", s("#/$defs/condition"))])),
                 ("having", obj(vec![("$ref", s("#/$defs/condition"))])),
-                ("computed", obj(vec![("type", s("array"))])),
-                ("groupBy", obj(vec![("type", s("array"))])),
-                ("aggregate", obj(vec![("type", s("array"))])),
-                ("select", obj(vec![("type", s("array"))])),
-                ("orderBy", obj(vec![("type", s("array"))])),
+                (
+                    "computed",
+                    obj(vec![("type", s("array")), ("items", computed_item)]),
+                ),
+                (
+                    "groupBy",
+                    obj(vec![
+                        ("type", s("array")),
+                        ("items", obj(vec![("type", s("string"))])),
+                    ]),
+                ),
+                (
+                    "aggregate",
+                    obj(vec![("type", s("array")), ("items", aggregate_item)]),
+                ),
+                (
+                    "select",
+                    obj(vec![("type", s("array")), ("items", select_item)]),
+                ),
+                (
+                    "orderBy",
+                    obj(vec![("type", s("array")), ("items", order_item)]),
+                ),
                 ("limit", obj(vec![("type", s("integer"))])),
                 ("offset", obj(vec![("type", s("integer"))])),
             ]),
@@ -419,7 +551,16 @@ fn condition_schema() -> DocValue {
                     obj(vec![
                         ("field", obj(vec![("type", s("string"))])),
                         ("op", str_enum(&ops)),
-                        ("value", obj(vec![])),
+                        (
+                            "value",
+                            obj(vec![(
+                                "anyOf",
+                                list(vec![
+                                    obj(vec![("$ref", s("#/$defs/wrappers"))]),
+                                    obj(vec![]),
+                                ]),
+                            )]),
+                        ),
                     ]),
                 ),
             ]),
@@ -464,14 +605,18 @@ fn wrappers_schema() -> DocValue {
         obj(vec![
             ("type", s("object")),
             ("required", list(vec![s(key)])),
+            ("additionalProperties", DocValue::Bool(false)),
             ("properties", obj(vec![(key, prop)])),
         ])
     };
-    obj(vec![
-        ("$text", wrap("$text", obj(vec![("type", s("string"))]))),
-        ("$param", wrap("$param", obj(vec![("type", s("string"))]))),
-        ("$json", wrap("$json", obj(vec![]))),
-    ])
+    obj(vec![(
+        "oneOf",
+        list(vec![
+            wrap("$text", obj(vec![("type", s("string"))])),
+            wrap("$param", obj(vec![("type", s("string"))])),
+            wrap("$json", obj(vec![])),
+        ]),
+    )])
 }
 
 /// Generates the JSON Schema (draft 2020-12) describing pipe and classic DQL documents.

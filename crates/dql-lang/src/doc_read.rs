@@ -455,11 +455,23 @@ impl Reader {
 
     pub(crate) fn parse_operand(&mut self, val: &DocValue, ptr: &str) -> Result<Operand, ()> {
         if let Some(fields) = val.as_object()
-            && fields.len() == 1
-            && fields[0].0 == "$text"
+            && fields
+                .iter()
+                .any(|(k, _)| matches!(k.as_str(), "$text" | "$json"))
         {
-            let s = self.req_str(Some(&fields[0].1), &join_pointer(ptr, "$text"))?;
-            return Ok(Operand::Literal(Literal::Text(s)));
+            if fields.len() != 1 {
+                self.push_err(
+                    ErrorKind::BadShape,
+                    ptr,
+                    "wrapper object cannot have extra keys",
+                );
+                return Err(());
+            }
+            if fields[0].0 == "$text" {
+                let s = self.req_str(Some(&fields[0].1), &join_pointer(ptr, "$text"))?;
+                return Ok(Operand::Literal(Literal::Text(s)));
+            }
+            return Ok(Operand::Literal(doc_to_literal(&fields[0].1)));
         }
         if let DocValue::Text(s) = val
             && let Some(name) = parse_param_name(s)
@@ -971,6 +983,26 @@ impl Reader {
                 }
             };
             return Ok(Head::Write(wh));
+        }
+        let mut bad_write_flag = false;
+        if root.get("on").is_some() {
+            self.push_err(
+                ErrorKind::BadShape,
+                "/on",
+                "on is only allowed on write queries",
+            );
+            bad_write_flag = true;
+        }
+        if root.get("all").is_some() {
+            self.push_err(
+                ErrorKind::BadShape,
+                "/all",
+                "all is only allowed on write queries",
+            );
+            bad_write_flag = true;
+        }
+        if bad_write_flag {
+            return Err(());
         }
         let Some(from) = root.get("from") else {
             self.push_err(ErrorKind::MissingSource, "/from", "query is missing from");
@@ -1669,7 +1701,7 @@ impl Reader {
             self.push_err(ErrorKind::BadShape, &tp, "branch then pipe cannot be empty");
             return false;
         }
-        let else_val = val.get("else");
+        let else_val = val.get("else").filter(|v| !matches!(v, DocValue::Null));
         work.push(PipeWork::FinishBranch {
             id,
             from,
@@ -2823,6 +2855,14 @@ impl Reader {
         let start = self.opt_param_or_str(val.get("start"), &join_pointer(ptr, "start"))?;
         let end = self.opt_param_or_str(val.get("end"), &join_pointer(ptr, "end"))?;
         let to = self.opt_param_or_str(val.get("to"), &join_pointer(ptr, "to"))?;
+        if end.is_some() && to.is_some() {
+            self.push_err(
+                ErrorKind::BadShape,
+                ptr,
+                "gapfill cannot specify both end and to",
+            );
+            return Err(());
+        }
         let mp = join_pointer(ptr, "method");
         let method = match self.opt_str(val.get("method"), &mp)?.as_deref() {
             None => None,
@@ -3129,27 +3169,43 @@ impl Reader {
                 let mut out = Vec::with_capacity(af.len());
                 for (k, av) in af {
                     let arg_ptr = join_pointer(&ap, k);
-                    let arg = if let Some(obj) = av.as_object() {
-                        if obj.len() == 1 && obj[0].0 == "$param" {
-                            CallArg::Param(
-                                self.req_str(Some(&obj[0].1), &join_pointer(&arg_ptr, "$param"))?,
-                            )
-                        } else if obj.len() == 1 && obj[0].0 == "$text" {
-                            CallArg::Literal(Literal::Text(
-                                self.req_str(Some(&obj[0].1), &join_pointer(&arg_ptr, "$text"))?,
-                            ))
+                    let arg =
+                        if let Some(obj) = av.as_object() {
+                            if obj
+                                .iter()
+                                .any(|(k, _)| matches!(k.as_str(), "$param" | "$text" | "$json"))
+                            {
+                                if obj.len() != 1 {
+                                    self.push_err(
+                                        ErrorKind::BadShape,
+                                        &arg_ptr,
+                                        "wrapper object cannot have extra keys",
+                                    );
+                                    return Err(());
+                                }
+                                match obj[0].0.as_str() {
+                                    "$param" => CallArg::Param(self.req_str(
+                                        Some(&obj[0].1),
+                                        &join_pointer(&arg_ptr, "$param"),
+                                    )?),
+                                    "$text" => CallArg::Literal(Literal::Text(self.req_str(
+                                        Some(&obj[0].1),
+                                        &join_pointer(&arg_ptr, "$text"),
+                                    )?)),
+                                    _ => CallArg::Literal(doc_to_literal(&obj[0].1)),
+                                }
+                            } else {
+                                CallArg::Literal(doc_to_literal(av))
+                            }
+                        } else if let DocValue::Text(s) = av {
+                            if !literal_args && let Some(col) = parse_param_name(s) {
+                                CallArg::Column(col.to_string())
+                            } else {
+                                CallArg::Literal(Literal::Text(s.clone()))
+                            }
                         } else {
                             CallArg::Literal(doc_to_literal(av))
-                        }
-                    } else if let DocValue::Text(s) = av {
-                        if !literal_args && let Some(col) = parse_param_name(s) {
-                            CallArg::Column(col.to_string())
-                        } else {
-                            CallArg::Literal(Literal::Text(s.clone()))
-                        }
-                    } else {
-                        CallArg::Literal(doc_to_literal(av))
-                    };
+                        };
                     out.push((k.clone(), arg));
                 }
                 out
@@ -3198,16 +3254,28 @@ impl Reader {
                 NearTarget::Vector(vec)
             }
             DocValue::Object(obj) => {
-                self.check_unknown_keys(obj, &["lat", "lon"], &tp);
-                let lat = self.parse_param_or_f64(
-                    to_val.get("lat").unwrap_or(&DocValue::Null),
-                    &join_pointer(&tp, "lat"),
-                )?;
-                let lon = self.parse_param_or_f64(
-                    to_val.get("lon").unwrap_or(&DocValue::Null),
-                    &join_pointer(&tp, "lon"),
-                )?;
-                NearTarget::Point(Point { lat, lon })
+                if obj.iter().any(|(k, _)| k == "$text") {
+                    if obj.len() != 1 {
+                        self.push_err(
+                            ErrorKind::BadShape,
+                            &tp,
+                            "$text wrapper cannot have extra keys",
+                        );
+                        return Err(());
+                    }
+                    NearTarget::Text(self.req_str(Some(&obj[0].1), &join_pointer(&tp, "$text"))?)
+                } else {
+                    self.check_unknown_keys(obj, &["lat", "lon"], &tp);
+                    let lat = self.parse_param_or_f64(
+                        to_val.get("lat").unwrap_or(&DocValue::Null),
+                        &join_pointer(&tp, "lat"),
+                    )?;
+                    let lon = self.parse_param_or_f64(
+                        to_val.get("lon").unwrap_or(&DocValue::Null),
+                        &join_pointer(&tp, "lon"),
+                    )?;
+                    NearTarget::Point(Point { lat, lon })
+                }
             }
             _ => {
                 self.push_err(ErrorKind::BadShape, &tp, "invalid near target");

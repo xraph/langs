@@ -50,6 +50,14 @@ pub(crate) fn lower_classic(
     doc: &DocValue,
     fields: &[(String, DocValue)],
 ) -> Result<ReadDocument, Vec<DqlError>> {
+    if doc.get("write").is_some() {
+        reader.push_err(
+            ErrorKind::BadShape,
+            "/write",
+            "write key requires mode to be \"pipe\"",
+        );
+        return Err(std::mem::take(&mut reader.errors));
+    }
     reader.check_unknown_keys(fields, CLASSIC_TOP_KEYS, "");
     let (params, given, options, head) = reader.parse_common_header(doc, false);
     let mut parts = parse_classic_parts(reader, doc);
@@ -73,12 +81,16 @@ pub(crate) fn lower_classic(
     })
 }
 
+fn is_present(doc: &DocValue, key: &str) -> bool {
+    doc.get(key).is_some_and(|v| !matches!(v, DocValue::Null))
+}
+
 fn parse_classic_parts(reader: &mut Reader, doc: &DocValue) -> ClassicParts {
-    let has_agg = doc.get("aggregate").is_some();
-    if doc.get("having").is_some() && !has_agg {
+    let has_agg = is_present(doc, "aggregate");
+    if is_present(doc, "having") && !has_agg {
         reader.push_err(ErrorKind::BadShape, "/having", "having requires aggregate");
     }
-    if doc.get("groupBy").is_some() && !has_agg {
+    if is_present(doc, "groupBy") && !has_agg {
         reader.push_err(
             ErrorKind::BadShape,
             "/groupBy",
@@ -119,6 +131,11 @@ fn parse_classic_parts(reader: &mut Reader, doc: &DocValue) -> ClassicParts {
     let limit = reader
         .opt_param_or_i64(doc.get("limit"), "/limit")
         .unwrap_or(None);
+    if let Some(ParamOr::Value(n)) = limit
+        && n < 0
+    {
+        reader.push_err(ErrorKind::BadValue, "/limit", "limit cannot be negative");
+    }
     let select_items = doc
         .get("select")
         .and_then(|sel| reader.parse_select_items(sel, "/select", false).ok());
@@ -161,7 +178,9 @@ fn rewrite_all_aliases(parts: &mut ClassicParts) -> Vec<(String, String)> {
     }
     rewrite_order_aliases(&mut parts.order_by, &aliases, &mut used);
     if let Some(items) = &mut parts.select_items {
-        rewrite_select_aliases(items, &aliases, &mut used, &mut renames);
+        let computed_names: BTreeSet<String> =
+            parts.computed.iter().map(|(n, _)| n.clone()).collect();
+        rewrite_select_aliases(items, &aliases, &computed_names, &mut used, &mut renames);
     }
     for j in &mut parts.joins {
         if let Some(ref a) = j.alias
@@ -254,16 +273,21 @@ fn append_missing_computed(items: &mut Vec<SelectItem>, computed: Vec<(String, E
     if items.iter().any(|it| matches!(it, SelectItem::All { .. })) {
         return;
     }
-    let present: BTreeSet<String> = items
-        .iter()
-        .filter_map(|it| match it {
+    let mut present = BTreeSet::new();
+    for it in items.iter() {
+        match it {
             SelectItem::Field { field, alias } => {
-                Some(alias.clone().unwrap_or_else(|| field.clone()))
+                present.insert(field.clone());
+                if let Some(a) = alias {
+                    present.insert(a.clone());
+                }
             }
-            SelectItem::Expr { alias, .. } => Some(alias.clone()),
-            SelectItem::All { .. } => None,
-        })
-        .collect();
+            SelectItem::Expr { alias, .. } => {
+                present.insert(alias.clone());
+            }
+            SelectItem::All { .. } => {}
+        }
+    }
     for (name, _) in computed {
         if !present.contains(&name) {
             items.push(SelectItem::Field {
@@ -370,66 +394,107 @@ fn rewrite_field_alias(
     }
 }
 
-fn is_ident_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+fn is_ident_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+fn scan_ident_end(s: &str, start: usize) -> usize {
+    let mut end = start;
+    for ch in s[start..].chars() {
+        if is_ident_char(ch) {
+            end += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    end
+}
+
+fn rewrite_expr_tokens(
+    expr: &mut Expr,
+    mut on_ident: impl FnMut(&str, usize, usize, &mut String) -> Option<usize>,
+) {
+    let src = expr.source.as_str();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    let mut quote: Option<char> = None;
+    let mut prev_char: Option<char> = None;
+    while let Some(ch) = src[i..].chars().next() {
+        if let Some(q) = quote {
+            if ch == '\\' {
+                out.push(ch);
+                i += ch.len_utf8();
+                if let Some(next_ch) = src[i..].chars().next() {
+                    out.push(next_ch);
+                    i += next_ch.len_utf8();
+                    prev_char = Some(next_ch);
+                } else {
+                    prev_char = Some(ch);
+                }
+                continue;
+            }
+            if ch == q {
+                quote = None;
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+            prev_char = Some(ch);
+            continue;
+        }
+        if matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+            out.push(ch);
+            i += ch.len_utf8();
+            prev_char = Some(ch);
+            continue;
+        }
+        if is_ident_char(ch) && prev_char.is_none_or(|p| !(is_ident_char(p) || p == '.')) {
+            let end = scan_ident_end(src, i);
+            if let Some(new_i) = on_ident(src, i, end, &mut out) {
+                prev_char = out.chars().next_back();
+                i = new_i;
+                continue;
+            }
+            let ident = &src[i..end];
+            out.push_str(ident);
+            prev_char = ident.chars().next_back();
+            i = end;
+            continue;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+        prev_char = Some(ch);
+    }
+    expr.source = out;
 }
 
 fn rewrite_expr_aliases(expr: &mut Expr, aliases: &BTreeSet<String>, used: &mut BTreeSet<String>) {
-    let src = expr.source.as_bytes();
-    let mut out = String::with_capacity(expr.source.len());
-    let mut i = 0usize;
-    let mut quote: Option<u8> = None;
-    while i < src.len() {
-        let b = src[i];
-        if let Some(q) = quote {
-            if b == b'\\' && i + 1 < src.len() {
-                out.push(b as char);
-                out.push(src[i + 1] as char);
-                i += 2;
-                continue;
+    rewrite_expr_tokens(expr, |src, start, end, out| {
+        let ident = &src[start..end];
+        if src.as_bytes().get(end) == Some(&b'.') && aliases.contains(ident) {
+            let col_start = end + 1;
+            let col_end = scan_ident_end(src, col_start);
+            if col_end > col_start {
+                used.insert(ident.to_string());
+                out.push_str(ident);
+                out.push('_');
+                out.push_str(&src[col_start..col_end]);
+                return Some(col_end);
             }
-            if b == q {
-                quote = None;
-            }
-            out.push(b as char);
-            i += 1;
-            continue;
         }
-        if matches!(b, b'\'' | b'"') {
-            quote = Some(b);
-            out.push(b as char);
-            i += 1;
-            continue;
+        None
+    });
+}
+
+fn rewrite_expr_renames(expr: &mut Expr, renames: &[(String, String)]) {
+    rewrite_expr_tokens(expr, |src, start, end, out| {
+        let ident = &src[start..end];
+        if let Some((_, new_name)) = renames.iter().find(|(old, _)| old == ident) {
+            out.push_str(new_name);
+            return Some(end);
         }
-        if is_ident_char(b) && (i == 0 || !(is_ident_char(src[i - 1]) || src[i - 1] == b'.')) {
-            let start = i;
-            while i < src.len() && is_ident_char(src[i]) {
-                i += 1;
-            }
-            let ident = &expr.source[start..i];
-            if src.get(i) == Some(&b'.') && aliases.contains(ident) {
-                let col_start = i + 1;
-                let mut j = col_start;
-                while j < src.len() && is_ident_char(src[j]) {
-                    j += 1;
-                }
-                if j > col_start {
-                    used.insert(ident.to_string());
-                    out.push_str(ident);
-                    out.push('_');
-                    out.push_str(&expr.source[col_start..j]);
-                    i = j;
-                    continue;
-                }
-            }
-            out.push_str(ident);
-            continue;
-        }
-        let ch = expr.source[i..].chars().next().unwrap_or(' ');
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    expr.source = out;
+        None
+    });
 }
 
 fn rewrite_condition_aliases(
@@ -493,27 +558,56 @@ fn rewrite_order_aliases(
 fn rewrite_select_aliases(
     items: &mut [SelectItem],
     aliases: &BTreeSet<String>,
+    computed_names: &BTreeSet<String>,
     used: &mut BTreeSet<String>,
     renames: &mut Vec<(String, String)>,
 ) {
-    for item in items {
+    let mut reserved = computed_names.clone();
+    for item in items.iter() {
+        if let SelectItem::Field { field, .. } = item {
+            let is_join_ref = field
+                .split_once('.')
+                .is_some_and(|(p, c)| !c.is_empty() && aliases.contains(p));
+            if !is_join_ref {
+                reserved.insert(field.clone());
+            }
+        }
+    }
+    for item in items.iter_mut() {
+        if let SelectItem::Field { field, alias } = item
+            && let Some((prefix, col)) = field.split_once('.')
+            && !col.is_empty()
+            && aliases.contains(prefix)
+        {
+            used.insert(prefix.to_string());
+            let flattened = format!("{prefix}_{col}");
+            if alias.is_none()
+                && !reserved.contains(col)
+                && !renames.iter().any(|(old, _)| old == &flattened)
+                && !renames.iter().any(|(_, target)| target == col)
+            {
+                renames.push((flattened, col.to_string()));
+                *field = col.to_string();
+            } else {
+                let out_name = alias.clone().unwrap_or_else(|| col.to_string());
+                *field = flattened;
+                *alias = Some(out_name);
+            }
+        }
+    }
+    for item in items.iter_mut() {
         match item {
-            SelectItem::Field { field, alias } => {
-                if let Some((prefix, col)) = field.split_once('.')
-                    && !col.is_empty()
-                    && aliases.contains(prefix)
-                {
-                    used.insert(prefix.to_string());
-                    let flattened = format!("{prefix}_{col}");
-                    let out_name = alias.clone().unwrap_or_else(|| col.to_string());
-                    if !renames.iter().any(|(old, _)| old == &flattened) {
-                        renames.push((flattened, out_name.clone()));
-                    }
-                    *field = out_name;
-                    *alias = None;
+            SelectItem::Field { field, .. } => {
+                if let Some((_, target)) = renames.iter().find(|(old, _)| old == field) {
+                    *field = target.clone();
                 }
             }
-            SelectItem::Expr { expr, .. } => rewrite_expr_aliases(expr, aliases, used),
+            SelectItem::Expr { expr, .. } => {
+                rewrite_expr_aliases(expr, aliases, used);
+                if !renames.is_empty() {
+                    rewrite_expr_renames(expr, renames);
+                }
+            }
             SelectItem::All { .. } => {}
         }
     }
