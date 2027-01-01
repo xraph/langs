@@ -1,0 +1,73 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"bufio"
+	"strings"
+
+	"github.com/xraph/dql/dsl"
+	"github.com/xraph/dql/pipe"
+)
+
+func toQ(line string) (*dsl.QueryDSL, error) {
+	if strings.HasPrefix(line, "{") {
+		var q dsl.QueryDSL
+		if err := json.Unmarshal([]byte(line), &q); err != nil {
+			return nil, err
+		}
+		return &q, nil
+	}
+	return pipe.ParseText(line)
+}
+
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "gen" { gen(os.Args[2], os.Args[3]); return }
+	if len(os.Args) > 1 && os.Args[1] == "ops" {
+		reg := map[string]bool{}
+		for _, o := range pipe.RegisteredOps() { reg[o] = true }
+		cat := pipe.Catalog()
+		fmt.Println(len(reg), len(cat))
+		for _, c := range cat { fmt.Print(c.Name, " "); delete(reg, c.Name) }
+		fmt.Println("\nnot in catalog:", reg)
+		return
+	}
+	// stdin: lines; "T <json>" sets tables, "#" comment, other = query
+	if len(os.Args) > 1 && os.Args[1] == "text" { texts(); return }
+	if len(os.Args) > 1 && os.Args[1] == "lim" { limits(); return }
+	if len(os.Args) > 1 && os.Args[1] == "cat" { cat(); return }
+	if len(os.Args) > 1 && os.Args[1] == "textjson" { textjson(); return }
+	var env *Env
+	sc := bufio.NewScanner(os.Stdin)
+	sc.Buffer(make([]byte, 1<<20), 1<<24)
+	for sc.Scan() {
+		l := strings.TrimSpace(sc.Text())
+		if l == "" { continue }
+		if l[0] == '#' { fmt.Println(l); continue }
+		if strings.HasPrefix(l, "T ") {
+			var t map[string]Table
+			if err := json.Unmarshal([]byte(l[2:]), &t); err != nil { panic(err) }
+			var err error
+			env, err = newEnv(t)
+			if err != nil { panic(err) }
+			continue
+		}
+		fmt.Println(">>", l)
+		q, err := toQ(l)
+		if err != nil { fmt.Println("   parse:", err); continue }
+		if strings.HasPrefix(l, "source") { fmt.Println("   doc:", js(q)) }
+		o := env.run(q)
+		p := func(n string, o Out) {
+			if o.Err != "" { fmt.Println("  ", n, "ERR", o.Err); } else { fmt.Println("  ", n, len(o.Rows), js(o.Rows)) }
+		}
+		if js(o.Rows) == "null" && o.Err == "" { o.Rows = nil }
+		if q.Mode == "pipe" { q2, _ := toQ(l); m := env.run(mem(q2)); if js(m.Rows) == js(o.Rows) && (m.Err == "") == (o.Err == "") { p("both", o); continue } }
+		p("sql", o)
+		for _, s := range o.SQL { fmt.Println("      ", s) }
+		if q.Mode == "pipe" {
+			q2, _ := toQ(l)
+			p("mem", env.run(mem(q2)))
+		}
+	}
+}

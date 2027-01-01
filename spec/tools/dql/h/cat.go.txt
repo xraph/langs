@@ -1,0 +1,3 @@
+package main
+import ("fmt";"encoding/json";"sort";"github.com/xraph/dql/pipe")
+func cat(){ for _,m:=range pipe.Catalog(){ props,_:=m.ConfigSchema["properties"].(map[string]any); ks:=[]string{}; for k,v:=range props{ vm,_:=v.(map[string]any); d:=""; if vm!=nil{ if t,ok:=vm["type"];ok{d+=fmt.Sprint(t)}; if e,ok:=vm["enum"];ok{b,_:=json.Marshal(e);d+=string(b)}; if e,ok:=vm["default"];ok{b,_:=json.Marshal(e);d+="="+string(b)}; if e,ok:=vm["maximum"];ok{d+=fmt.Sprint(" max ",e)}}; ks=append(ks,k+":"+d)}; sort.Strings(ks); fmt.Println(m.Name,"live",m.LiveSafeDefault,"push",m.Pushable,"req",m.Requires,"required",m.ConfigSchema["required"],ks)}}

@@ -1,0 +1,75 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"time"
+
+	"github.com/xraph/dtl/executor"
+	"github.com/xraph/dtl/registry"
+)
+
+type S struct{ A int }
+
+func main() {
+	r := registry.New(registry.Config{})
+	ctx := context.Background()
+	ev := func(src string, in map[string]any) {
+		c, err := r.CompileExpr(src)
+		if err != nil {
+			fmt.Println(src, "COMPILE", err)
+			return
+		}
+		v, err := c.Eval(ctx, in)
+		fmt.Printf("%-32s %T(%v) err=%v\n", src, v, v, err)
+	}
+	for _, v := range []any{int(1), int8(1), uint8(1), uint64(math.MaxUint64), float32(0.1), []string{"a"}, map[string]string{"a": "b"}, S{1}, &S{1}, []byte("ab"), time.Duration(5), errors.New("x"), []map[string]any{{"a": 1}}} {
+		fmt.Printf("== %T\n", v)
+		in := map[string]any{"x": v}
+		ev("type_of(x)", in)
+		ev("x == 1", in)
+		ev("x + 1", in)
+		ev("len(x)", in)
+		ev("x[0]", in)
+	}
+	r.RegisterBuiltin("h::fail", &executor.BuiltinFunc{Name: "h::fail", MinArgs: 0, MaxArgs: 0, Fn: func([]any) (any, error) { return nil, errors.New("secret detail") }})
+	r.RegisterBuiltin("h::panic", &executor.BuiltinFunc{Name: "h::panic", MinArgs: 0, MaxArgs: 0, Fn: func([]any) (any, error) { panic("p") }})
+	ev("h::fail()", nil)
+	ev("try h::fail() catch 1", nil)
+	func() {
+		defer func() { fmt.Println("recovered in host:", recover()) }()
+		ev("h::panic()", nil)
+	}()
+	r.Register("t::d", "fn d() -> any => range(0, 3000) | map(x => DEBUG(x)) | len")
+	res, err := r.Execute(ctx, "t::d", nil)
+	fmt.Println("debug entries", len(res.Logs), res.Value, err)
+	r.Register("t::e", "fn e() -> any:\n  DEBUG(\"x\", 1)\n  1 / 0")
+	res, err = r.Execute(ctx, "t::e", nil)
+	fmt.Println("result on error", res, err)
+	r.Register("t::a", "fn a(p: int, q: int = 3) -> any => [p, q]")
+	res, err = r.Execute(ctx, "t::a", map[string]any{"p": 1, "zzz": 5})
+	fmt.Println("unknown argument name", res, err)
+	_, err = r.Execute(ctx, "t::nope", nil)
+	fmt.Println("missing fn", err)
+	cc, cancel := context.WithCancel(ctx)
+	cancel()
+	res, err = r.Execute(cc, "t::a", nil)
+	fmt.Println("cancelled before", res, err)
+	c, _ := r.CompileExpr("query(\"orders\") | filter(r => r.a > low) | f2($rate)")
+	if c != nil {
+		fmt.Println(c.FreeIdentifiers(), c.Dependencies())
+	}
+	c, err = r.CompileExpr("query(name) | len")
+	if c != nil {
+		fmt.Println(c.FreeIdentifiers(), c.Dependencies())
+	}
+	fmt.Println(err)
+	c, err = r.CompileExpr("a.b + $rate + len(xs) + (let z = 1 in z + global.env.A)")
+	fmt.Println(c.FreeIdentifiers(), c.Dependencies(), err)
+	a := []any{int64(1), int64(2)}
+	c, _ = r.CompileExpr("append(a, 3) | sort")
+	v, _ := c.Eval(ctx, map[string]any{"a": a})
+	fmt.Println(v, a)
+}

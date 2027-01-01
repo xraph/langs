@@ -1,0 +1,19 @@
+package main
+import ("fmt";"strings";"github.com/xraph/dql/pipe")
+func limits(){
+ mk:=func(n int) *Env { rows:=[]map[string]any{}; for i:=0;i<n;i++{rows=append(rows,map[string]any{"v":float64(i)})}
+  t:=map[string]Table{"b":{Columns:[]Col{{"v","int"}},Rows:nil}}; e,_:=newEnv(t); tx,_:=e.db.DB.Begin(); for i:=0;i<n;i++{tx.Exec("INSERT INTO ds_b VALUES (?1)",i)}; tx.Commit(); return e}
+ e:=mk(150)
+ for _,s:=range []string{"source b | where v >= 0","source b | where v >= 0 | tap","source b | sort v","source b | limit 120","source b | aggregate count(*) as c","source b | groupBy v | aggregate count(*) as c","source b | tap | groupBy v | aggregate count(*) as c"}{
+  q,_:=pipe.ParseText(s); o:=e.run(q); if len(o.Rows)==1{fmt.Println(s,js(o.Rows))}else{fmt.Println(s,len(o.Rows),o.Err, o.Res!=nil&&o.Res.HasMore, o.Res!=nil&&o.Res.Stats.Truncated)}}
+ e=mk(100005)
+ for _,s:=range []string{"source b | tap","source b | tap | aggregate count(*) as c","source b | limit 20000"}{
+  q,_:=pipe.ParseText(s); o:=e.run(q); if len(o.Rows)==1{fmt.Println(s,js(o.Rows),o.Res.Stats.Truncated)}else{fmt.Println(s,len(o.Rows),o.Err,o.Res!=nil&&o.Res.Stats.Truncated)}}
+ q,_:=toQ(`{"from":"b","limit":20000}`); o:=e.run(q); fmt.Println("classic 20000",len(o.Rows),o.Err,o.Res!=nil&&o.Res.HasMore)
+ e,_=newEnv(map[string]Table{"b":{Columns:[]Col{{"x","int"},{"y","int"}},Rows:[]map[string]any{{"x":1.0,"y":2.0}}}})
+ m:=map[string]int{}; for i:=0;i<200;i++{q,_:=toQ(`{"mode":"pipe","from":"b","pipe":[{"op":"rename","map":{"x":"y","y":"x"}}]}`); m[js(e.run(q).Rows)]++}; fmt.Println("rename swap",m)
+ q,_=pipe.ParseText("source b"+strings.Repeat(" | tap",33)); fmt.Println(e.run(q).Err)
+ q,_=pipe.ParseText("source b | where "+strings.Repeat("(",70)+"x == 1"+strings.Repeat(")",70)); fmt.Println(q)
+ _,er:=pipe.ParseText("source b | where "+strings.Repeat("(",70)+"x == 1"+strings.Repeat(")",70)); fmt.Println(er)
+ in:=`{"op":"tap"}`; for i:=0;i<9;i++{in=`{"op":"merge","sources":[{"pipe":[`+in+`]}]}`}; q,_=toQ(`{"mode":"pipe","from":"b","pipe":[`+in+`]}`); fmt.Println(e.run(q).Err)
+}

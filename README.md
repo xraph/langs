@@ -13,6 +13,7 @@ DTL and DQL in Rust, as crates you can use on their own. There is no language co
 | `go/dtl` | Go module for DTL (and `go/dtl/cmd/dtl-lsp`) |
 | `go/dql` | Go module for DQL (and `go/dql/cmd/dql-lsp`) |
 | `go/langserver` | Go adapter for language servers |
+| `spec` | DTL, DQL and access specs, test cases and tools |
 
 ## Check your work
 

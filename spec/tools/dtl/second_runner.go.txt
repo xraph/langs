@@ -1,0 +1,50 @@
+package main
+
+import (
+	"context"; "encoding/json"; "fmt"; "math"; "os"; "reflect"; "strconv"; "strings"; "time"
+	"github.com/xraph/dtl/registry"
+	_ "github.com/xraph/dtl/stdlib"
+)
+type C struct { Name, Source, Call string; Input map[string]any; Functions, Datasets, Globals, Free, Output any; Timeout_ms, Max_depth any; Go map[string]any; Close any }
+var skip bool
+func dec(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		if f, ok := x["$float"]; ok && len(x) == 1 { s := f.(string); r, e := strconv.ParseFloat(s, 64); if e != nil { skip = true }; return r }
+		if f, ok := x["$int"]; ok && len(x) == 1 { r, _ := strconv.ParseInt(f.(string), 10, 64); return r }
+		if f, ok := x["$datetime"]; ok && len(x) == 1 { t, e := time.Parse(time.RFC3339Nano, f.(string)); if e != nil { skip = true }; return t.UTC() }
+		for k := range x { if strings.HasPrefix(k, "$") { skip = true } }
+		o := map[string]any{}; for k, y := range x { o[k] = dec(y) }; return o
+	case []any: o := make([]any, len(x)); for i, y := range x { o[i] = dec(y) }; return o
+	case json.Number: if i, e := x.Int64(); e == nil { return i }; f, _ := x.Float64(); return f
+	}
+	return v
+}
+func same(a, b any, eps float64) bool {
+	if ta, ok := a.(time.Time); ok { tb, ok := b.(time.Time); return ok && ta.Equal(tb) }
+	ra, rb := reflect.ValueOf(a), reflect.ValueOf(b)
+	if a == nil || b == nil { return a == nil && b == nil }
+	if ra.CanInt() && rb.CanInt() { return ra.Int() == rb.Int() }
+	if ra.CanFloat() && rb.CanFloat() { x, y := ra.Float(), rb.Float(); return x == y || math.IsNaN(x) && math.IsNaN(y) || math.Abs(x-y) <= eps*math.Max(math.Abs(x), math.Abs(y)) }
+	if ra.Kind() == reflect.Slice && rb.Kind() == reflect.Slice { if ra.Len() != rb.Len() { return false }; for i := 0; i < ra.Len(); i++ { if !same(ra.Index(i).Interface(), rb.Index(i).Interface(), eps) { return false } }; return true }
+	if ra.Kind() == reflect.Map && rb.Kind() == reflect.Map { if ra.Len() != rb.Len() { return false }; for _, k := range ra.MapKeys() { v := rb.MapIndex(k); if !v.IsValid() || !same(ra.MapIndex(k).Interface(), v.Interface(), eps) { return false } }; return true }
+	return ra.Kind() == rb.Kind() && reflect.DeepEqual(a, b)
+}
+func main() {
+	time.Local = time.UTC
+	for _, f := range os.Args[1:] {
+		b, _ := os.ReadFile(f); var d struct{ Cases []json.RawMessage }; if e := json.Unmarshal(b, &d); e != nil { panic(e) }
+		ok, bad, sk := 0, 0, 0
+		for _, raw := range d.Cases {
+			var c C; j := json.NewDecoder(strings.NewReader(string(raw))); j.UseNumber(); if e := j.Decode(&c); e != nil { panic(e) }
+			_, u := c.Go["unstable"]; skip = false
+			if c.Go == nil || u || c.Call != "" || c.Functions != nil || c.Datasets != nil || c.Globals != nil || c.Timeout_ms != nil || c.Max_depth != nil { sk++; continue }
+			in, _ := dec(c.Input).(map[string]any); if c.Input == nil { in = map[string]any{} }
+			want, wantV := dec(c.Go["value"]), c.Go["error"] == nil
+			if skip { sk++; continue }
+			got, err := func() (v any, e error) { defer func() { if r := recover(); r != nil { e = fmt.Errorf("panic %v", r) } }(); r := registry.New(registry.Config{}); p, e := r.CompileExpr(c.Source); if e != nil { return nil, e }; return p.Eval(context.Background(), in) }()
+			if (err == nil) == wantV && (!wantV || same(got, want, 1e-12)) { ok++ } else { bad++; if bad < 6 { fmt.Printf("   %q src %q want %v got %v %T err %v\n", c.Name, c.Source, c.Go, got, got, err) } }
+		}
+		fmt.Printf("%-28s same %d, different %d, not tried %d\n", f[strings.LastIndex(f, "/")+1:], ok, bad, sk)
+	}
+}

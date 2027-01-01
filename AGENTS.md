@@ -6,7 +6,7 @@ DTL and DQL in Rust, as crates that work on their own, and the `rules` program t
 
 1. [README.md](README.md): the folders, the checks, where tests go, and how a commit approves a change to a guarded file.
 2. [../lotaki/docs/building.md](../lotaki/docs/building.md): the pieces, what each one needs first, and who does what. The languages are phase 2, and `rules` is piece 0.11. Its top says which pieces may start today.
-3. The exact rules of the languages: [DTL](../lotaki/docs/spec/dtl.md), [DQL](../lotaki/docs/spec/dql.md) and [the words for access](../lotaki/docs/spec/access.md). The test cases are in [../lotaki/docs/spec/cases](../lotaki/docs/spec/cases).
+3. The exact rules of the languages: [DTL](spec/dtl.md), [DQL](spec/dql.md) and [the words for access](spec/access.md). The test cases are in [spec/cases](spec/cases).
 4. The brief of your piece in [../lotaki/docs/briefs](../lotaki/docs/briefs). Don't begin without one.
 
 The plan is in the Lotaki repository, so both folders have to lie next to each other. If two documents disagree, stop and say so. Don't pick one.

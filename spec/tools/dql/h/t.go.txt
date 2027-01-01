@@ -1,0 +1,19 @@
+package main
+import ("bufio";"fmt";"os";"encoding/json";"github.com/xraph/dql/pipe")
+func texts(){ s:=bufio.NewScanner(os.Stdin); for s.Scan(){ q,err:=pipe.ParseText(s.Text()); if err!=nil{fmt.Println(s.Text(),"\n    ERR",err);continue}
+ var a []string; for _,p:=range q.Pipe{a=append(a,string(p.Config))}; b,_:=json.Marshal(q.From); fmt.Println(s.Text(),"\n    ",string(b),a)}}
+
+func textjson() {
+	s := bufio.NewScanner(os.Stdin)
+	for s.Scan() {
+		q, err := pipe.ParseText(s.Text())
+		o := map[string]any{}
+		if err != nil {
+			o["err"] = err.Error()
+		} else {
+			o["doc"] = q
+		}
+		b, _ := json.Marshal(o)
+		fmt.Println(string(b))
+	}
+}

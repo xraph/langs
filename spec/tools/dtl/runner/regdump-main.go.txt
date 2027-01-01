@@ -1,0 +1,33 @@
+// regdump prints every built-in function as JSON.
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"reflect"
+	"sort"
+
+	"github.com/xraph/dtl/stdlib"
+)
+
+func main() {
+	m := stdlib.Shared()
+	type E struct {
+		Name, Doc string
+		Min, Max  int
+		Ptr       uintptr
+		Special   bool
+	}
+	var out []E
+	for n, b := range m {
+		e := E{Name: n, Doc: b.Doc, Min: b.MinArgs, Max: b.MaxArgs}
+		if b.Fn != nil {
+			e.Ptr = reflect.ValueOf(b.Fn).Pointer()
+		} else {
+			e.Special = true
+		}
+		out = append(out, e)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	json.NewEncoder(os.Stdout).Encode(out)
+}

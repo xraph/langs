@@ -1,0 +1,45 @@
+package main
+
+import (
+	"encoding/json"
+	"os"
+
+	"github.com/xraph/dql/dsl"
+	"github.com/xraph/dql/pipe"
+)
+
+type spec struct {
+	Text   string          `json:"text"`
+	Doc    json.RawMessage `json:"doc"`
+	Tables map[string]Table `json:"tables"`
+}
+
+func gen(a, b string) {
+	raw, _ := os.ReadFile(a)
+	var in []spec
+	if err := json.Unmarshal(raw, &in); err != nil { panic(err) }
+	out := []map[string]any{}
+	one := func(o Out) map[string]any {
+		if o.Err != "" { return map[string]any{"err": o.Err} }
+		if o.Rows == nil { o.Rows = []map[string]any{} }
+		return map[string]any{"rows": o.Rows}
+	}
+	for _, s := range in {
+		r := map[string]any{}
+		get := func() (*dsl.QueryDSL, error) {
+			if len(s.Doc) > 0 { var q dsl.QueryDSL; e := json.Unmarshal(s.Doc, &q); return &q, e }
+			return pipe.ParseText(s.Text)
+		}
+		q, err := get()
+		if s.Text != "" { if tq, e := pipe.ParseText(s.Text); e != nil { r["text_err"] = e.Error() } else { r["text_doc"] = tq } }
+		if err != nil { r["sql"] = map[string]any{"err": err.Error()}; r["mem"] = r["sql"]; out = append(out, r); continue }
+		env, e := newEnv(s.Tables)
+		if e != nil { panic(e) }
+		r["sql"] = one(env.run(q))
+		if q.Mode == "pipe" { q2, _ := get(); r["mem"] = one(env.run(mem(q2))) } else { r["mem"] = r["sql"] }
+		env.db.DB.Close()
+		out = append(out, r)
+	}
+	bs, _ := json.Marshal(out)
+	os.WriteFile(b, bs, 0o644)
+}

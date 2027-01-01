@@ -1,0 +1,277 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"sort"
+	"strings"
+
+	"github.com/xraph/dql/dsl"
+	"github.com/xraph/dql/exec"
+	"github.com/xraph/dql/expand"
+	"github.com/xraph/dql/parser"
+	"github.com/xraph/dql/scope"
+	"github.com/xraph/dql/sheet"
+	dreg "github.com/xraph/dtl/registry"
+	_ "modernc.org/sqlite"
+)
+
+type Col struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
+}
+type Table struct {
+	Columns []Col            `json:"columns"`
+	Rows    []map[string]any `json:"rows"`
+}
+type ev struct {
+	r *dreg.Registry
+	c map[string]*dreg.CompiledExpr
+}
+
+func newEv() *ev { return &ev{dreg.New(dreg.Config{}), map[string]*dreg.CompiledExpr{}} }
+func (e *ev) Eval(ctx context.Context, x string, row map[string]any) (any, error) {
+	ce, ok := e.c[x]
+	if !ok {
+		var err error
+		ce, err = e.r.CompileExpr(x)
+		if err != nil {
+			return nil, err
+		}
+		e.c[x] = ce
+	}
+	return ce.Eval(ctx, row)
+}
+func (e *ev) FreeIdentifiers(x string) ([]string, error) { return e.r.FreeIdentifiers(x) }
+func (e *ev) Compile(x string) (sheet.CompiledExpr, error) {
+	return e.r.CompileExpr(x)
+}
+
+type DB struct {
+	*sql.DB
+	last []string
+}
+
+var il = regexp.MustCompile(`("[^"]+") (NOT )?ILIKE (\?\d+)`)
+var ph = regexp.MustCompile(`\$(\d+)`)
+
+func (d *DB) Query(ctx context.Context, q string, a ...any) (exec.SQLRows, error) {
+	d.last = append(d.last, fmt.Sprintf("%s  -- %v", q, a))
+	q = ph.ReplaceAllString(q, "?$1")
+	q = il.ReplaceAllString(q, `LOWER($1) ${2}LIKE LOWER($3)`)
+	r, err := d.DB.QueryContext(ctx, q, a...)
+	if err != nil {
+		return nil, err
+	}
+	return &brows{Rows: r}, nil
+}
+
+type schema map[string]*dsl.DatasetInfo
+
+func (s schema) ResolveDataset(_ context.Context, _, _, n string) (*dsl.DatasetInfo, error) {
+	if d, ok := s[n]; ok {
+		return d, nil
+	}
+	return nil, errors.New("dataset not found: " + n)
+}
+
+type fnreg struct{}
+
+func (fnreg) Execute(_ context.Context, n string, a map[string]any) (any, error) {
+	switch n {
+	case "demo::double":
+		f, ok := num(a["x"])
+		if !ok {
+			return nil, nil
+		}
+		return f * 2, nil
+	case "demo::echo":
+		return a, nil
+	case "demo::split":
+		return map[string]any{"a": 1, "b": 2}, nil
+	case "demo::rows":
+		return a["rows"], nil
+	}
+	return nil, errors.New("unknown function " + n)
+}
+func num(v any) (float64, bool) {
+	switch t := v.(type) {
+	case int64:
+		return float64(t), true
+	case float64:
+		return t, true
+	case int:
+		return float64(t), true
+	}
+	return 0, false
+}
+
+type app struct{}
+
+func (app) CallApp(_ context.Context, id, m string, p map[string]any) (map[string]any, error) {
+	if id == "none" {
+		return map[string]any{"ok": true}, nil
+	}
+	if id == "bad" {
+		return nil, errors.New("app failed")
+	}
+	return map[string]any{"rows": []any{map[string]any{"app": id, "method": m}}}, nil
+}
+
+type algos struct{}
+
+func (algos) LiveSafe(n string) (bool, bool) { return true, n == "first" }
+func (algos) Execute(_ context.Context, n string, p map[string]any, rows []dsl.Row) ([]dsl.Row, error) {
+	if len(rows) == 0 {
+		return rows, nil
+	}
+	return rows[:1], nil
+}
+
+type Env struct {
+	eng *exec.Engine
+	db  *DB
+}
+
+func sqlType(t string) string {
+	switch t {
+	case "int":
+		return "INTEGER"
+	case "float":
+		return "REAL"
+	case "bool":
+		return "BOOLEAN"
+	case "json":
+		return "BLOB"
+	}
+	return "TEXT"
+}
+func newEnv(tables map[string]Table) (*Env, error) {
+	d, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		return nil, err
+	}
+	d.SetMaxOpenConns(1)
+	if _, err := d.Exec("PRAGMA case_sensitive_like=ON"); err != nil {
+		return nil, err
+	}
+	db := &DB{DB: d}
+	sc := schema{}
+	names := []string{}
+	for n := range tables {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		t := tables[n]
+		var cs, qs []string
+		info := &dsl.DatasetInfo{ID: n, Name: n, TableName: "ds_" + n}
+		for i, c := range t.Columns {
+			cs = append(cs, fmt.Sprintf("%q %s", c.Name, sqlType(c.Type)))
+			qs = append(qs, fmt.Sprintf("?%d", i+1))
+			info.Columns = append(info.Columns, dsl.ColumnMeta{Name: c.Name, Type: c.Type, Source: "raw"})
+		}
+		sc[n] = info
+		if _, err := d.Exec(fmt.Sprintf("CREATE TABLE %q (%s)", "ds_"+n, strings.Join(cs, ","))); err != nil {
+			return nil, err
+		}
+		for _, r := range t.Rows {
+			var vs []any
+			for _, c := range t.Columns {
+				v := r[c.Name]
+				if v != nil {
+					switch c.Type {
+					case "json":
+						b, _ := json.Marshal(v)
+						v = b
+					case "int":
+						if f, ok := v.(float64); ok {
+							v = int64(f)
+						}
+					}
+				}
+				vs = append(vs, v)
+			}
+			if _, err := d.Exec(fmt.Sprintf("INSERT INTO %q VALUES (%s)", "ds_"+n, strings.Join(qs, ",")), vs...); err != nil {
+				return nil, err
+			}
+		}
+	}
+	e := newEv()
+	eng := exec.NewEngine(db, sc, e, exec.EngineConfig{ScopeFor: func(a, b string) scope.Scope { return scope.Scope{} }})
+	eng.SetFunctionRegistry(fnreg{})
+	eng.SetAppCaller(app{})
+	eng.SetAlgorithmRegistry(algos{})
+	eng.SetExpander(expand.NewExpander(nil, nil))
+	return &Env{eng, db}, nil
+}
+
+type Out struct {
+	Rows []map[string]any
+	Cols []dsl.ColumnInfo
+	Err  string
+	SQL  []string
+	Res  *dsl.QueryResult
+}
+
+func (e *Env) run(q *dsl.QueryDSL) (o Out) {
+	e.db.last = nil
+	defer func() {
+		if r := recover(); r != nil {
+			o.Err = fmt.Sprint("PANIC ", r)
+		}
+		o.SQL = e.db.last
+	}()
+	if errs := parser.Validate(q); len(errs) > 0 && !strings.Contains(parser.FormatParseErrors(errs), "requires exprCompiler") {
+		o.Err = "validate: " + parser.FormatParseErrors(errs)
+		return
+	}
+	r, err := e.eng.Execute(context.Background(), q, "w", "p")
+	if err != nil {
+		o.Err = err.Error()
+		return
+	}
+	o.Res = r
+	for _, x := range r.Rows {
+		o.Rows = append(o.Rows, x)
+	}
+	o.Cols = r.Columns
+	return
+}
+
+// mem forces every stage into memory by putting a tap in front.
+func mem(q *dsl.QueryDSL) *dsl.QueryDSL {
+	c := *q
+	c.Pipe = append([]dsl.PipeStage{{Op: "tap", Config: json.RawMessage(`{"op":"tap"}`)}}, q.Pipe...)
+	return &c
+}
+func js(v any) string { b, _ := json.Marshal(v); return string(b) }
+
+type brows struct {
+	*sql.Rows
+	isb []bool
+}
+
+func (b *brows) Scan(d ...any) error {
+	if b.isb == nil {
+		ct, _ := b.Rows.ColumnTypes()
+		for _, c := range ct {
+			b.isb = append(b.isb, c.DatabaseTypeName() == "BOOLEAN")
+		}
+	}
+	if err := b.Rows.Scan(d...); err != nil {
+		return err
+	}
+	for i, x := range d {
+		if p, ok := x.(*any); ok && i < len(b.isb) && b.isb[i] {
+			if n, ok := (*p).(int64); ok {
+				*p = n != 0
+			}
+		}
+	}
+	return nil
+}

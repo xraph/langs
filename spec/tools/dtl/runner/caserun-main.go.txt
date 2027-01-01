@@ -1,0 +1,314 @@
+// caserun reads cases as JSON lines and prints what the Go library does.
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"os"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/xraph/dtl/executor"
+	"github.com/xraph/dtl/registry"
+	_ "time/tzdata"
+)
+
+type Case struct {
+	Source    string                     `json:"source"`
+	Input     map[string]json.RawMessage `json:"input"`
+	Call      string                     `json:"call"`
+	Functions map[string]string          `json:"functions"`
+	Datasets  map[string]json.RawMessage `json:"datasets"`
+	Globals   json.RawMessage            `json:"globals"`
+	Free      bool                       `json:"free"`
+	MaxDepth  int                        `json:"max_depth"`
+	TimeoutMS int                        `json:"timeout_ms"`
+}
+
+type ErrOut struct {
+	Stage   string `json:"stage"`
+	Kind    string `json:"kind"`
+	Line    int    `json:"line,omitempty"`
+	Column  int    `json:"column,omitempty"`
+	Message string `json:"message"`
+}
+
+type Out struct {
+	Value  any      `json:"value"`
+	Error  *ErrOut  `json:"error,omitempty"`
+	Output []any    `json:"output,omitempty"`
+	Free   []string `json:"free,omitempty"`
+	Bad    string   `json:"bad,omitempty"`
+}
+
+func dec(raw json.RawMessage) any {
+	d := json.NewDecoder(strings.NewReader(string(raw)))
+	d.UseNumber()
+	var v any
+	if err := d.Decode(&v); err != nil {
+		panic(fmt.Sprint(err, string(raw)))
+	}
+	return conv(v)
+}
+
+func conv(v any) any {
+	switch x := v.(type) {
+	case json.Number:
+		i, err := x.Int64()
+		if err != nil {
+			panic("untagged float " + x.String())
+		}
+		return i
+	case []any:
+		out := make([]any, len(x))
+		for i := range x {
+			out[i] = conv(x[i])
+		}
+		return out
+	case map[string]any:
+		if len(x) == 1 {
+			for k, val := range x {
+				s, _ := val.(string)
+				switch k {
+				case "$int":
+					i, _ := strconv.ParseInt(s, 10, 64)
+					return i
+				case "$float":
+					f, err := strconv.ParseFloat(s, 64)
+					if err != nil {
+						panic(err)
+					}
+					return f
+				case "$datetime":
+					t, err := time.Parse(time.RFC3339Nano, s)
+					if err != nil {
+						panic(err)
+					}
+					return t
+				}
+			}
+		}
+		out := map[string]any{}
+		for k, val := range x {
+			out[k] = conv(val)
+		}
+		return out
+	}
+	return v
+}
+
+func enc(v any) any {
+	switch x := v.(type) {
+	case nil, bool:
+		return x
+	case string:
+		if !utf8.ValidString(x) {
+			return map[string]any{"$bytes": fmt.Sprintf("%x", x)}
+		}
+		return x
+	case int64:
+		if x > 1<<53 || x < -(1<<53) {
+			return map[string]any{"$int": strconv.FormatInt(x, 10)}
+		}
+		return x
+	case float64:
+		s := strconv.FormatFloat(x, 'g', -1, 64)
+		if math.IsNaN(x) {
+			s = "NaN"
+		}
+		if !strings.ContainsAny(s, ".eNI") {
+			s += ".0"
+		}
+		return map[string]any{"$float": s}
+	case time.Time:
+		return map[string]any{"$datetime": x.Format(time.RFC3339Nano)}
+	case []any:
+		out := make([]any, len(x))
+		for i := range x {
+			out[i] = enc(x[i])
+		}
+		return out
+	case map[string]any:
+		out := map[string]any{}
+		for k, val := range x {
+			if strings.HasPrefix(k, "$") {
+				panic("key with $")
+			}
+			out[k] = enc(val)
+		}
+		return out
+	}
+	t := fmt.Sprintf("%T", v)
+	if strings.Contains(t, "lambda") {
+		return map[string]any{"$function": true}
+	}
+	return map[string]any{"$go": t}
+}
+
+var posRe = regexp.MustCompile(`line (\d+), col (\d+): (?:\[(\w+)\] )?`)
+
+func classify(err error) *ErrOut {
+	m := err.Error()
+	e := &ErrOut{Message: m, Stage: "run"}
+	if strings.HasPrefix(m, "parse error") {
+		e.Stage, e.Kind = "parse", "syntax"
+	} else if strings.HasPrefix(m, "compile error") {
+		e.Stage = "check"
+	}
+	if e.Stage != "run" {
+		p := posRe.FindStringSubmatch(m)
+		if p == nil {
+			panic(m)
+		}
+		e.Line, _ = strconv.Atoi(p[1])
+		e.Column, _ = strconv.Atoi(p[2])
+		if p[3] != "" {
+			e.Kind = p[3]
+		}
+		if e.Kind == "syntax" && strings.Contains(m, "nesting depth") {
+			e.Kind = "too_deep"
+		}
+		if e.Kind == "max_depth" {
+			e.Kind = "too_deep"
+		}
+		return e
+	}
+	for _, r := range rules {
+		if r.re.MatchString(m) {
+			e.Kind = r.kind
+			return e
+		}
+	}
+	e.Kind = "UNCLASSIFIED"
+	return e
+}
+
+type rule struct {
+	re   *regexp.Regexp
+	kind string
+}
+
+var rules = func() []rule {
+	var out []rule
+	for _, r := range [][2]string{
+		{`(^|: )raise: `, "raised"},
+		{`execution timeout exceeded|deadline exceeded`, "limit_time"},
+		{`maximum call depth exceeded`, "limit_depth"},
+		{`maximum execution steps`, "limit_steps"},
+		{`exceeds maximum|refusing to build|nesting deeper than`, "limit_size"},
+		{`division by zero`, "divide_by_zero"},
+		{`cannot compare`, "not_comparable"},
+		{`undefined variable`, "undefined_var"},
+		{`is not defined`, "unknown_function"},
+		{`expected at (least|most) \d+ arguments`, "wrong_arity"},
+		{`cannot index into`, "not_indexable"},
+		{`cannot access field`, "no_field"},
+		{`cannot spread|for\.\.in: expected array`, "wrong_type"},
+		{`expected lambda|pipe target must be`, "not_a_function"},
+		{`expected a record|missing required field|: expected (an array|string|int|float|bool|object), got`, "wrong_record"},
+		{`must be an? (array|object)|must be (arrays|objects)|expected array|unsupported type|expected datetime|expected string argument`, "wrong_type"},
+		{`cannot parse|cannot convert|does not match format|invalid pattern|unknown unit|cannot load zone|negative input|non-positive input|illegal base64|encoding/hex|invalid URL escape|json::parse|overflows int64|unsupported value`, "bad_value"},
+	} {
+		out = append(out, rule{regexp.MustCompile(r[0]), r[1]})
+	}
+	return out
+}()
+
+func run(c Case) (out Out) {
+	defer func() {
+		if r := recover(); r != nil {
+			out.Bad = fmt.Sprint("panic: ", r)
+		}
+	}()
+	reg := registry.New(registry.Config{MaxCallDepth: c.MaxDepth, DefaultTimeout: time.Duration(c.TimeoutMS) * time.Millisecond})
+	if c.Datasets != nil {
+		ds := map[string]any{}
+		for k, v := range c.Datasets {
+			ds[k] = dec(v)
+		}
+		reg.RegisterBuiltin("dataset::query", &executor.BuiltinFunc{Name: "dataset::query", MinArgs: 1, MaxArgs: 2,
+			Fn: func(a []any) (any, error) { return ds[executor.ToString(a[0])], nil }})
+	}
+	names := make([]string, 0)
+	for n := range c.Functions {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		if err := reg.Register(n, c.Functions[n]); err != nil {
+			out.Bad = "registering " + n + ": " + err.Error()
+			return
+		}
+	}
+	in := map[string]any{}
+	for k, v := range c.Input {
+		in[k] = dec(v)
+	}
+	ctx := context.Background()
+	if c.Globals != nil {
+		g, _ := dec(c.Globals).(map[string]any)
+		in["global"] = g
+	}
+	if c.Call != "" {
+		if err := reg.Register(c.Call, c.Source); err != nil {
+			out.Error = classify(err)
+			return
+		}
+		res, err := reg.Execute(ctx, c.Call, in)
+		if res != nil {
+			for _, l := range res.Logs {
+				o := map[string]any{"values": enc(l.Values)}
+				if l.Label != "" {
+					o["label"] = l.Label
+				}
+				out.Output = append(out.Output, o)
+			}
+		}
+		if err != nil {
+			out.Error = classify(err)
+			return
+		}
+		out.Value = enc(res.Value)
+		return
+	}
+	ce, err := reg.CompileExpr(c.Source)
+	if err != nil {
+		out.Error = classify(err)
+		return
+	}
+	if c.Free {
+		out.Free = ce.FreeIdentifiers()
+	}
+	v, err := ce.Eval(ctx, in)
+	if err != nil {
+		out.Error = classify(err)
+		return
+	}
+	out.Value = enc(v)
+	return
+}
+
+func main() {
+	sc := bufio.NewScanner(os.Stdin)
+	sc.Buffer(make([]byte, 1<<26), 1<<26)
+	w := bufio.NewWriter(os.Stdout)
+	defer w.Flush()
+	je := json.NewEncoder(w)
+	je.SetEscapeHTML(false)
+	for sc.Scan() {
+		var c Case
+		if err := json.Unmarshal(sc.Bytes(), &c); err != nil {
+			panic(err)
+		}
+		if err := je.Encode(run(c)); err != nil {
+			panic(err)
+		}
+	}
+}
