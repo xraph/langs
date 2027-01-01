@@ -65,7 +65,7 @@ with the language rather than being left to the host: the operator set *is*
 the language, and a query that runs against one host should mean the same
 thing against another.
 
-**[Operator reference →](docs/OPERATORS.md)** — every operator with its config
+**[Operator reference →](../../spec/dql-operators.md)** — every operator with its config
 schema, examples, and requirements. Generated from the catalog, so it cannot
 drift from the code.
 

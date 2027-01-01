@@ -800,7 +800,7 @@ func assertSingleError(t *testing.T, errs []ParseError, line, col int, contains 
 	}
 }
 
-// SPEC.md documents this layout for a pipeline split over several lines.
+// spec/dtl-go.md documents this layout for a pipeline split over several lines.
 func TestParseExpression_ContinuesAfterATrailingOperator(t *testing.T) {
 	src := "query(\"r\") |\nfilter(r => r.at > $start && r.id == \"s1\") |\nhead(100)\n"
 	expr, errs := ParseExpression(src)
@@ -815,7 +815,7 @@ func TestParseExpression_ContinuesAfterATrailingOperator(t *testing.T) {
 }
 
 // These forms end by taking the line break, so an operator on the next line
-// still joins them. SPEC.md names them as the exceptions.
+// still joins them. spec/dtl-go.md names them as the exceptions.
 func TestParseExpression_LeadingOperatorAfterIfMatchForAndBlocks(t *testing.T) {
 	for _, src := range []string{
 		"for x in xs:\n  x\nand c",
@@ -841,7 +841,7 @@ func TestParseExpression_LeadingOperatorAfterIfMatchForAndBlocks(t *testing.T) {
 	})
 }
 
-// Lines below a return are unreachable but allowed, as SPEC.md says.
+// Lines below a return are unreachable but allowed, as spec/dtl-go.md says.
 func TestBlock_AllowsLinesAfterReturn(t *testing.T) {
 	_, errs := Parse("fn f(a: any, b: any) -> any:\n  return a\n  b")
 	assertNoErrors(t, errs)
@@ -859,10 +859,10 @@ func TestBlock_AllowsLinesAfterReturn(t *testing.T) {
 	assertSingleError(t, errs, 3, 1, `"y"`)
 }
 
-// Section 14 of SPEC.md shows how to write each form and what is an error.
+// Section 14 of spec/dtl-go.md shows how to write each form and what is an error.
 // Its examples are run as they stand; a blank line separates longer ones.
 func TestSpecExamplesOnWhereAnExpressionEnds(t *testing.T) {
-	spec, err := os.ReadFile("../SPEC.md")
+	spec, err := os.ReadFile("../../../spec/dtl-go.md")
 	if err != nil {
 		t.Fatal(err)
 	}

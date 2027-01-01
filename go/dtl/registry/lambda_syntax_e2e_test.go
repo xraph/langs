@@ -21,7 +21,7 @@ func run(t *testing.T, src string, args map[string]any) any {
 	return res.Value
 }
 
-// The collection examples in SPEC.md, executed. They are the language's
+// The collection examples in spec/dtl-go.md, executed. They are the language's
 // headline ergonomics, and every one of them failed to parse before the bare
 // lambda and the implicit-argument shorthand existed — this is what keeps the
 // documentation and the parser from drifting apart again.

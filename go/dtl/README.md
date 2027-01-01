@@ -17,7 +17,7 @@ fn classify_temperature(temp: float, unit: string = "celsius") -> string:
         when >= 35  => "hot"
 ```
 
-See [SPEC.md](SPEC.md) for the full language definition.
+See [spec/dtl.md](../../spec/dtl.md) and [spec/dtl-go.md](../../spec/dtl-go.md) for the full language definition.
 
 > **On the name.** DTL is *Data Transformation Language*. It transforms data
 > the host hands it and assumes no domain of its own — the companion to DQL,

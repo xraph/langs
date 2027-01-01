@@ -19,7 +19,7 @@ const (
 
 // TestReferenceMDX_write emits the site's operator page when -update-website-docs
 // names a destination, and does nothing otherwise. It mirrors how
-// docs/OPERATORS.md is produced, so both come from one catalog.
+// spec/dql-operators.md is produced, so both come from one catalog.
 //
 // Unlike OPERATORS.md there is no staleness test for the site copy: it lives in
 // another repository, which this module's CI cannot see. Regenerating is a step

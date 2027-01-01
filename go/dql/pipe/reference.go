@@ -15,7 +15,7 @@ import (
 // hand in two places drift apart within a release; generated, they cannot.
 //
 // Hosts can call this to publish their own operator page. The repository's
-// docs/OPERATORS.md is this function's output, held in sync by a test.
+// spec/dql-operators.md is this function's output, held in sync by a test.
 //
 //go:generate go test -run TestReference_committedFileIsCurrent -args -update-docs
 func Reference() string {
@@ -35,7 +35,7 @@ func Reference() string {
 // consumes MDX rather than plain Markdown.
 //
 // It exists so the published operator page is generated from the catalog like
-// docs/OPERATORS.md is, rather than copied. A copy of thirty-nine operators
+// spec/dql-operators.md is, rather than copied. A copy of thirty-nine operators
 // maintained by hand in a second repository drifts within a release.
 //
 // The body is escaped for MDX, which reads `{` as the start of an expression

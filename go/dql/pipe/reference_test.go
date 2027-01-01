@@ -8,9 +8,9 @@ import (
 	"testing"
 )
 
-var updateDocs = flag.Bool("update-docs", false, "rewrite docs/OPERATORS.md from the catalog")
+var updateDocs = flag.Bool("update-docs", false, "rewrite ../../../spec/dql-operators.md from the catalog")
 
-const referencePath = "../docs/OPERATORS.md"
+const referencePath = "../../../spec/dql-operators.md"
 
 // The committed reference must match what the catalog produces. Adding an
 // operator or editing a description without regenerating leaves the published
