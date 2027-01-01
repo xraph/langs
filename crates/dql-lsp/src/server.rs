@@ -122,6 +122,9 @@ impl Server {
         if is_known_notification(method) {
             return vec![rpc_error(id, -32600, "notification must not include id")];
         }
+        if self.exit_code.is_some() {
+            return vec![rpc_error(id, -32600, "server has exited")];
+        }
         if self.shutdown {
             return vec![rpc_error(id, -32600, "server is shutting down")];
         }
@@ -177,6 +180,9 @@ impl Server {
     }
 
     fn handle_notification(&mut self, method: &str, params: Option<&JsonValue>) -> Vec<String> {
+        if self.exit_code.is_some() {
+            return Vec::new();
+        }
         if method == "exit" {
             self.exit_code = Some(u8::from(!self.shutdown));
             return Vec::new();

@@ -1,5 +1,6 @@
 //! LSP `Content-Length` framing, pure-std JSON codec, and stdio transport loop.
 
+use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
 use std::io::{self, BufRead, ErrorKind, Write};
@@ -169,6 +170,14 @@ pub fn read_frame<R: BufRead>(
     read_frame_dyn(reader, max_bytes)
 }
 
+fn is_http_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+fn is_header_value_byte(b: u8) -> bool {
+    b == b'\t' || (0x20..=0x7E).contains(&b)
+}
+
 fn read_frame_dyn(reader: &mut dyn BufRead, max_bytes: usize) -> Result<Option<String>, RpcError> {
     let mut content_length: Option<usize> = None;
     let mut seen_content_type = false;
@@ -197,10 +206,13 @@ fn read_frame_dyn(reader: &mut dyn BufRead, max_bytes: usize) -> Result<Option<S
         let Some((name, raw_value)) = text.split_once(':') else {
             return Err(rpc_err(RpcErrorKind::InvalidHeader, "header missing colon"));
         };
-        if name.is_empty() || name.chars().any(char::is_whitespace) {
+        if name.is_empty() || !name.bytes().all(is_http_token_byte) {
             return Err(rpc_err(RpcErrorKind::InvalidHeader, "invalid header name"));
         }
         let value = raw_value.trim_matches([' ', '\t']);
+        if !value.bytes().all(is_header_value_byte) {
+            return Err(rpc_err(RpcErrorKind::InvalidHeader, "invalid header value"));
+        }
         if name.eq_ignore_ascii_case("content-length") {
             if content_length.is_some() {
                 return Err(rpc_err(
@@ -263,6 +275,12 @@ pub fn write_frame<W: Write>(writer: &mut W, payload: &str) -> Result<(), RpcErr
 }
 
 fn write_frame_dyn(writer: &mut dyn Write, payload: &str) -> Result<(), RpcError> {
+    if payload.is_empty() {
+        return Err(rpc_err(
+            RpcErrorKind::Protocol,
+            "cannot write empty LSP frame",
+        ));
+    }
     let frame = format!("Content-Length: {}\r\n\r\n{payload}", payload.len());
     writer.write_all(frame.as_bytes()).map_err(|e| io_err(&e))?;
     writer.flush().map_err(|e| io_err(&e))
@@ -306,7 +324,7 @@ impl JsonValue {
         let Self::Object(entries) = self else {
             return None;
         };
-        entries.iter().rfind(|(k, _)| k == key).map(|(_, val)| val)
+        entries.iter().find(|(k, _)| k == key).map(|(_, val)| val)
     }
 
     pub(crate) fn as_str(&self) -> Option<&str> {
@@ -364,6 +382,7 @@ enum ParseFrame {
     Array(Vec<JsonValue>),
     Object {
         entries: Vec<(String, JsonValue)>,
+        seen: HashSet<String>,
         key: String,
     },
 }
@@ -415,9 +434,18 @@ impl<'a> JsonParser<'a> {
     fn parse_hex4(&mut self) -> Result<u16, ()> {
         let end = self.pos.saturating_add(4);
         let slice = self.bytes.get(self.pos..end).ok_or(())?;
-        let text = std::str::from_utf8(slice).map_err(|_| ())?;
+        let mut value = 0u16;
+        for &b in slice {
+            let digit = match b {
+                b'0'..=b'9' => b - b'0',
+                b'a'..=b'f' => b - b'a' + 10,
+                b'A'..=b'F' => b - b'A' + 10,
+                _ => return Err(()),
+            };
+            value = (value << 4) | u16::from(digit);
+        }
         self.pos = end;
-        u16::from_str_radix(text, 16).map_err(|_| ())
+        Ok(value)
     }
 
     fn parse_string(&mut self) -> Result<String, ()> {
@@ -526,8 +554,19 @@ impl<'a> JsonParser<'a> {
                 .map(|_| JsonValue::Float)
                 .ok_or(())
         } else {
-            text.parse::<i64>().map(JsonValue::Int).map_err(|_| ())
+            Ok(text.parse::<i64>().map_or(JsonValue::Float, JsonValue::Int))
         }
+    }
+
+    fn parse_object_key(&mut self, seen: &mut HashSet<String>) -> Result<String, ()> {
+        self.skip_ws();
+        let key = self.parse_string()?;
+        if !seen.insert(key.clone()) {
+            return Err(());
+        }
+        self.skip_ws();
+        self.expect_byte(b':')?;
+        Ok(key)
     }
 }
 
@@ -555,11 +594,11 @@ pub(crate) fn parse_json(input: &str) -> Result<JsonValue, ()> {
                     parser.pos += 1;
                     JsonValue::Object(Vec::new())
                 } else {
-                    let key = parser.parse_string()?;
-                    parser.skip_ws();
-                    parser.expect_byte(b':')?;
+                    let mut seen = HashSet::new();
+                    let key = parser.parse_object_key(&mut seen)?;
                     stack.push(ParseFrame::Object {
                         entries: Vec::new(),
+                        seen,
                         key,
                     });
                     continue;
@@ -599,17 +638,19 @@ pub(crate) fn parse_json(input: &str) -> Result<JsonValue, ()> {
                         _ => return Err(()),
                     }
                 }
-                ParseFrame::Object { mut entries, key } => {
+                ParseFrame::Object {
+                    mut entries,
+                    mut seen,
+                    key,
+                } => {
                     entries.push((key, val));
                     match parser.peek() {
                         Some(b',') => {
                             parser.pos += 1;
-                            parser.skip_ws();
-                            let next_key = parser.parse_string()?;
-                            parser.skip_ws();
-                            parser.expect_byte(b':')?;
+                            let next_key = parser.parse_object_key(&mut seen)?;
                             stack.push(ParseFrame::Object {
                                 entries,
+                                seen,
                                 key: next_key,
                             });
                             break;

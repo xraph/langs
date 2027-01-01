@@ -136,7 +136,7 @@ fn first_dtl_ident(text: &str) -> Option<&str> {
             i += ch.len_utf8();
         } else if bytes.get(i..i + 2) == Some(b"--") {
             i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
+            while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
                 i += 1;
             }
         } else if bytes.get(i..i + 2) == Some(b"{-") {
@@ -154,12 +154,12 @@ fn first_dtl_ident(text: &str) -> Option<&str> {
                     i += 1;
                 }
             }
-        } else if ch.is_ascii_alphabetic() || ch == '_' {
+        } else if ch.is_alphabetic() || ch == '_' {
             let start = i;
-            i += 1;
-            while let Some(&b) = bytes.get(i) {
-                if b.is_ascii_alphanumeric() || b == b'_' {
-                    i += 1;
+            i += ch.len_utf8();
+            while let Some(c) = text[i..].chars().next() {
+                if c.is_alphanumeric() || c == '_' {
+                    i += c.len_utf8();
                 } else {
                     break;
                 }
