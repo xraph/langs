@@ -33,6 +33,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - id: changes
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -50,11 +51,11 @@ jobs:
             langserver=true
             spec=true
           else
-            files=$(git diff --name-only "$BASE_SHA" HEAD)
+            files=$(git -c core.quotepath=false diff --name-only "$BASE_SHA...HEAD")
             while IFS= read -r file; do
               [ -z "$file" ] && continue
               case "$file" in
-                go/go.work | .github/workflows/go.yml)
+                go/go.work | go/go.work.sum | .github/workflows/go.yml)
                   dtl=true
                   dql=true
                   langserver=true
