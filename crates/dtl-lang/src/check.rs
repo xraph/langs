@@ -5,13 +5,14 @@ use std::error::Error;
 use std::fmt;
 
 use crate::builtins_sig::{
-    BUILTINS, BuiltinSig, RetKind, has_decimal_float_mix, is_deprecated, lambda_param_tys,
-    lookup_builtin, resolve_return,
+    BUILTINS, BuiltinSig, RetKind, builtin_allows_nested_json, has_decimal_float_mix,
+    is_deprecated, lambda_param_tys, lookup_builtin, resolve_return,
 };
 use crate::types::{
-    DataDep, DtlType, Stability, UseSite, coalesce_strict_compatible, coalesce_types,
-    decimal_compatible, elem_type_of, eq_compatible, extract_plain_string, is_decimal_float_pair,
-    merge_types, ord_compatible, resolve_type_expr,
+    DataDep, DtlType, MAX_RECORD_DEPTH, MAX_RECORD_NODES, Stability, UseSite,
+    coalesce_strict_compatible, decimal_compatible, elem_type_of, eq_compatible,
+    extract_plain_string, is_decimal_float_pair, ord_compatible, record_budget_stats,
+    record_field_insert, resolve_type_expr, try_coalesce_types, try_merge_types,
 };
 use crate::{
     Ast, BinOp, CallArg, CmpOp, ExprId, ExprKind, File, FuncName, Function, Ident, LambdaBody,
@@ -389,13 +390,19 @@ enum OpFrame {
     },
 }
 
+enum ObjItem {
+    KeyValue(String),
+    Spread,
+    Shorthand(String, DtlType),
+}
+
 enum MidFrame {
     ListDone {
         spread_flags: Vec<bool>,
         id: ExprId,
     },
     ObjectDone {
-        keys: Vec<(String, Option<DtlType>)>,
+        entries: Vec<ObjItem>,
         expr_count: usize,
         id: ExprId,
     },
@@ -864,7 +871,8 @@ impl<'a> Checker<'a> {
                             None,
                         ));
                     }
-                    self.record_and_push(id, merge_types(a, b), vals);
+                    let merged = self.merge_two_checked(a, b, span.start)?;
+                    self.record_and_push(id, merged, vals);
                 }
                 Frame::PopPushConst(id, ty) => {
                     vals.pop();
@@ -992,12 +1000,21 @@ impl<'a> Checker<'a> {
         match mid {
             MidFrame::ListDone { spread_flags, id } => {
                 let start = vals.len().saturating_sub(spread_flags.len());
+                let pos = self.ast.expr_span(id).start;
                 let mut elem: Option<DtlType> = None;
                 for (ty, spread) in vals.drain(start..).zip(spread_flags) {
+                    if spread && self.mode.site().is_some() && ty.is_nullable() {
+                        return Err(self.err(
+                            CheckErrorKind::MayBeEmpty,
+                            pos,
+                            "list spread may be empty".to_owned(),
+                            None,
+                        ));
+                    }
                     let next = if spread { elem_type_of(&ty) } else { ty };
                     elem = Some(match elem {
                         None => next,
-                        Some(prev) => merge_types(prev, next),
+                        Some(prev) => self.merge_two_checked(prev, next, pos)?,
                     });
                 }
                 self.record_and_push(
@@ -1007,25 +1024,10 @@ impl<'a> Checker<'a> {
                 );
             }
             MidFrame::ObjectDone {
-                keys,
+                entries,
                 expr_count,
                 id,
-            } => {
-                let start = vals.len().saturating_sub(expr_count);
-                let drained: Vec<DtlType> = vals.drain(start..).collect();
-                let mut iter = drained.into_iter();
-                let fields = keys
-                    .into_iter()
-                    .map(|(k, opt)| {
-                        (
-                            k,
-                            false,
-                            opt.unwrap_or_else(|| iter.next().unwrap_or(DtlType::Any)),
-                        )
-                    })
-                    .collect();
-                self.record_and_push(id, DtlType::Record(fields), vals);
-            }
+            } => self.step_object_done(entries, expr_count, id, vals)?,
             MidFrame::TextDone { count, id, span } => {
                 let start = vals.len().saturating_sub(count);
                 for ty in vals.drain(start..) {
@@ -1079,6 +1081,50 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
+    fn step_object_done(
+        &mut self,
+        entries: Vec<ObjItem>,
+        expr_count: usize,
+        id: ExprId,
+        vals: &mut Vec<DtlType>,
+    ) -> Result<(), CheckError> {
+        let pos = self.ast.expr_span(id).start;
+        let start = vals.len().saturating_sub(expr_count);
+        let drained: Vec<DtlType> = vals.drain(start..).collect();
+        let mut iter = drained.into_iter();
+        let mut fields = Vec::new();
+        let mut counts = Vec::new();
+        let mut total_nodes = 1usize;
+        for entry in entries {
+            let (k, opt, ty) = match entry {
+                ObjItem::KeyValue(k) => (k, false, iter.next().unwrap_or(DtlType::Any)),
+                ObjItem::Shorthand(k, ty) => (k, false, ty),
+                ObjItem::Spread => {
+                    if let DtlType::Record(sf) = iter.next().unwrap_or(DtlType::Any) {
+                        for (k, opt, fty) in sf {
+                            if !record_field_insert(
+                                &mut fields,
+                                &mut counts,
+                                &mut total_nodes,
+                                k,
+                                opt,
+                                fty,
+                            ) {
+                                return Err(self.record_too_deep(pos));
+                            }
+                        }
+                    }
+                    continue;
+                }
+            };
+            if !record_field_insert(&mut fields, &mut counts, &mut total_nodes, k, opt, ty) {
+                return Err(self.record_too_deep(pos));
+            }
+        }
+        self.record_and_push(id, DtlType::Record(fields), vals);
+        Ok(())
+    }
+
     fn step_tail_frame(
         &mut self,
         tail: TailFrame<'a>,
@@ -1102,7 +1148,7 @@ impl<'a> Checker<'a> {
                                     None,
                                 ));
                             }
-                            merge_types(prev, ty)
+                            self.merge_two_checked(prev, ty, span.start)?
                         }
                     });
                 }
@@ -1262,6 +1308,18 @@ impl<'a> Checker<'a> {
                     self.expr_types[stage_expr.0 as usize] = DtlType::Function;
                     self.invoke_local_lambda(&lam, &[input_ty], id, frames, vals)?;
                 } else {
+                    if self.mode.site().is_some() {
+                        let pos = self.ast.expr_span(stage_expr).start;
+                        self.check_value_escape(&input_ty, pos, "pipe stage")?;
+                        if input_ty.is_nullable() {
+                            return Err(self.err(
+                                CheckErrorKind::MayBeEmpty,
+                                pos,
+                                "piped value may be empty".to_owned(),
+                                None,
+                            ));
+                        }
+                    }
                     frames.push(Frame::PopPushAny(id));
                     frames.push(Frame::Expr(stage_expr));
                 }
@@ -1447,25 +1505,27 @@ impl<'a> Checker<'a> {
         entries: &[ObjectEntry],
         frames: &mut Vec<Frame<'a>>,
     ) -> Result<(), CheckError> {
-        let has_spread = entries.iter().any(|e| matches!(e, ObjectEntry::Spread(_)));
         let mut exprs = Vec::new();
-        let mut keys = Vec::new();
+        let mut items = Vec::new();
         for entry in entries {
             match entry {
                 ObjectEntry::KeyValue { key, value, .. } => {
-                    keys.push((key.clone(), None));
+                    items.push(ObjItem::KeyValue(key.clone()));
                     exprs.push(*value);
                 }
-                ObjectEntry::Spread(value) => exprs.push(*value),
+                ObjectEntry::Spread(value) => {
+                    items.push(ObjItem::Spread);
+                    exprs.push(*value);
+                }
                 ObjectEntry::Shorthand(ident) => {
                     let ty = self.read_short_name(&ident.name, ident.span.start)?;
-                    keys.push((ident.name.clone(), Some(ty)));
+                    items.push(ObjItem::Shorthand(ident.name.clone(), ty));
                 }
             }
         }
-        if !has_spread && self.mode.site().is_some() {
+        if self.mode.site().is_some() {
             frames.push(Frame::Mid(MidFrame::ObjectDone {
-                keys,
+                entries: items,
                 expr_count: exprs.len(),
                 id,
             }));
@@ -1606,6 +1666,10 @@ impl<'a> Checker<'a> {
             self.record_and_push(id, DtlType::Any, vals);
             return Ok(());
         }
+        let pos = self.ast.expr_span(id).start;
+        for arg_ty in arg_tys {
+            self.ensure_record_budget(arg_ty, pos)?;
+        }
         let memo_key = (lam.captured_scope, lam.body_id, arg_tys.to_vec());
         if let Some(cached) = self.lambda_memo.get(&memo_key).cloned() {
             self.record_and_push(id, cached, vals);
@@ -1683,13 +1747,13 @@ impl<'a> Checker<'a> {
                 self.record_and_push(id, s.ret, vals);
             }
             ResolvedCall::HelperFile(s) => {
-                self.check_call_restrictions(arg_tys, false, false, span.start)?;
+                self.check_call_restrictions(arg_tys, false, false, false, span.start)?;
                 self.apply_summary(&s, span.start)?;
                 self.used_functions.insert(s.name);
                 self.record_and_push(id, s.ret, vals);
             }
             ResolvedCall::Host(hf) => {
-                self.check_call_restrictions(arg_tys, false, false, span.start)?;
+                self.check_call_restrictions(arg_tys, false, false, false, span.start)?;
                 if self.mode.site().is_some() {
                     for (got, want) in arg_tys.iter().zip(&hf.takes) {
                         self.check_param_compat(got, want, span.start)?;
@@ -1706,6 +1770,7 @@ impl<'a> Checker<'a> {
                 self.check_call_restrictions(
                     arg_tys,
                     sig.json_allowed,
+                    builtin_allows_nested_json(sig.name),
                     sig.name == "len",
                     span.start,
                 )?;
@@ -1725,12 +1790,13 @@ impl<'a> Checker<'a> {
                     self.effects.data_deps.insert(dep);
                 }
                 self.used_functions.insert(sig.name.to_owned());
-                let ret = resolve_return(sig, arg_tys, self.empty_totals_null);
+                let ret = resolve_return(sig, arg_tys, self.empty_totals_null)
+                    .ok_or_else(|| self.record_too_deep(span.start))?;
                 self.record_and_push(id, ret, vals);
             }
             ResolvedCall::Query => {
                 self.record_query(span.start)?;
-                self.check_call_restrictions(arg_tys, false, false, span.start)?;
+                self.check_call_restrictions(arg_tys, false, false, false, span.start)?;
                 self.record_and_push(id, DtlType::Array(Box::new(DtlType::Object)), vals);
             }
         }
@@ -1849,16 +1915,54 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
+    fn record_too_deep(&self, pos: Pos) -> CheckError {
+        self.err(
+            CheckErrorKind::TooDeep,
+            pos,
+            "record type exceeds maximum size".to_owned(),
+            None,
+        )
+    }
+
+    fn ensure_record_budget(&self, ty: &DtlType, pos: Pos) -> Result<(), CheckError> {
+        if record_budget_stats(ty, MAX_RECORD_DEPTH, MAX_RECORD_NODES).is_some() {
+            Ok(())
+        } else {
+            Err(self.record_too_deep(pos))
+        }
+    }
+
+    fn merge_two_checked(
+        &self,
+        left: DtlType,
+        right: DtlType,
+        pos: Pos,
+    ) -> Result<DtlType, CheckError> {
+        try_merge_types(left, right).ok_or_else(|| self.record_too_deep(pos))
+    }
+
+    fn coalesce_checked(
+        &self,
+        left: DtlType,
+        right: DtlType,
+        pos: Pos,
+    ) -> Result<DtlType, CheckError> {
+        try_coalesce_types(left, right).ok_or_else(|| self.record_too_deep(pos))
+    }
+
     fn check_call_restrictions(
         &self,
         arg_tys: &[DtlType],
         allow_json: bool,
+        allow_nested_json: bool,
         allow_bytes: bool,
         pos: Pos,
     ) -> Result<(), CheckError> {
-        if !allow_json
-            && self.mode.site() == Some(UseSite::AccessRule)
-            && arg_tys.iter().any(DtlType::contains_json)
+        if self.mode.site() == Some(UseSite::AccessRule)
+            && arg_tys.iter().any(|t| {
+                t.contains_json()
+                    && (!allow_json || (!allow_nested_json && !t.unwrap_nullable().is_json()))
+            })
         {
             return Err(self.err(
                 CheckErrorKind::TypeMismatch,
@@ -2332,7 +2436,7 @@ impl<'a> Checker<'a> {
         }
         match op {
             BinOp::Coalesce => {
-                if !coalesce_strict_compatible(&lhs, &rhs) {
+                if !coalesce_strict_compatible(self.ast, lhs_id, rhs_id, &lhs, &rhs) {
                     return Err(self.err(
                         CheckErrorKind::TypeMismatch,
                         pos,
@@ -2340,7 +2444,20 @@ impl<'a> Checker<'a> {
                         None,
                     ));
                 }
-                Ok(coalesce_types(lhs, rhs))
+                let dec_lit_pair = matches!(
+                    (lhs.unwrap_nullable(), rhs.unwrap_nullable()),
+                    (DtlType::Decimal, DtlType::Float) | (DtlType::Float, DtlType::Decimal)
+                );
+                let merged = self.coalesce_checked(lhs, rhs, pos)?;
+                Ok(if dec_lit_pair {
+                    if merged.is_nullable() {
+                        DtlType::Decimal.make_nullable()
+                    } else {
+                        DtlType::Decimal
+                    }
+                } else {
+                    merged
+                })
             }
             BinOp::And | BinOp::Or => {
                 self.require_condition(&rhs, self.ast.expr_span(rhs_id).start)?;
@@ -2429,7 +2546,7 @@ impl<'a> Checker<'a> {
         pos: Pos,
     ) -> Result<DtlType, CheckError> {
         match op {
-            BinOp::Coalesce => Ok(coalesce_types(lhs.clone(), rhs.clone())),
+            BinOp::Coalesce => self.coalesce_checked(lhs.clone(), rhs.clone(), pos),
             BinOp::And | BinOp::Or => Ok(DtlType::Bool),
             BinOp::Concat => Ok(DtlType::String),
             BinOp::Add
@@ -2535,6 +2652,18 @@ impl<'a> Checker<'a> {
         match rhs {
             DtlType::Array(elem) => {
                 let ok = if let ExprKind::List(items) = self.ast.expr_at(rhs_id).0 {
+                    for item in items {
+                        if let ListItem::Spread(sid) = item
+                            && elem_type_of(&self.expr_types[sid.0 as usize]).is_nullable()
+                        {
+                            return Err(self.err(
+                                CheckErrorKind::MayBeEmpty,
+                                pos,
+                                "list spread element may be empty".to_owned(),
+                                None,
+                            ));
+                        }
+                    }
                     items.iter().all(|item| match item {
                         ListItem::Expr(eid) => eq_compatible(
                             self.ast,
@@ -2631,6 +2760,7 @@ impl<'a> Checker<'a> {
             DtlType::Object | DtlType::Any => DtlType::Any,
             DtlType::Record(fields) => fields
                 .iter()
+                .rev()
                 .find(|(n, _, _)| n == name)
                 .map(|(_, _, t)| t.clone())
                 .ok_or_else(|| {
@@ -2704,14 +2834,29 @@ impl<'a> Checker<'a> {
                 }
                 elem.as_ref().clone()
             }
-            DtlType::Record(fields) => extract_plain_string(self.ast, idx_id)
-                .and_then(|key| {
+            DtlType::Record(fields) => {
+                if let Some(key) = extract_plain_string(self.ast, idx_id) {
                     fields
                         .iter()
+                        .rev()
                         .find(|(n, _, _)| n == &key)
-                        .map(|(_, _, t)| t.clone())
-                })
-                .unwrap_or(DtlType::Any),
+                        .map_or(DtlType::Any, |(_, _, t)| t.clone())
+                } else {
+                    let mut acc: Option<DtlType> = None;
+                    for (_, opt, fty) in fields {
+                        let next = if *opt {
+                            fty.clone().make_nullable()
+                        } else {
+                            fty.clone()
+                        };
+                        acc = Some(match acc {
+                            None => next,
+                            Some(prev) => self.merge_two_checked(prev, next, pos)?,
+                        });
+                    }
+                    acc.unwrap_or(DtlType::Null)
+                }
+            }
             DtlType::Object | DtlType::Any => DtlType::Any,
             DtlType::Json => DtlType::Json,
             _ => {

@@ -1,6 +1,6 @@
 //! Signatures and metadata for built-in DTL functions and aliases.
 
-use crate::types::{DataDep, DtlType, Stability, coalesce_types, elem_type_of};
+use crate::types::{DataDep, DtlType, Stability, elem_type_of, try_coalesce_types};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RetKind {
@@ -2193,12 +2193,29 @@ pub(crate) fn has_decimal_float_mix(args: &[DtlType]) -> bool {
     has_dec && has_flt
 }
 
+pub(crate) fn builtin_allows_nested_json(canonical: &str) -> bool {
+    matches!(
+        canonical,
+        "coalesce"
+            | "default"
+            | "is_null"
+            | "is_blank"
+            | "type_of"
+            | "len"
+            | "some"
+            | "every"
+            | "includes"
+            | "count_where"
+            | "has_key"
+    )
+}
+
 pub(crate) fn resolve_return(
     sig: &BuiltinSig,
     args: &[DtlType],
     empty_totals_null: bool,
-) -> DtlType {
-    match sig.ret {
+) -> Option<DtlType> {
+    Some(match sig.ret {
         RetKind::Any => DtlType::Any,
         RetKind::Bool => DtlType::Bool,
         RetKind::Int => DtlType::Int,
@@ -2229,10 +2246,15 @@ pub(crate) fn resolve_return(
             _ => DtlType::Float,
         },
         RetKind::LastArg => args.last().cloned().unwrap_or(DtlType::Null),
-        RetKind::Coalesce => args
-            .iter()
-            .cloned()
-            .reduce(coalesce_types)
-            .unwrap_or(DtlType::Null),
-    }
+        RetKind::Coalesce => {
+            let mut acc: Option<DtlType> = None;
+            for ty in args.iter().cloned() {
+                acc = Some(match acc {
+                    None => ty,
+                    Some(prev) => try_coalesce_types(prev, ty)?,
+                });
+            }
+            acc.unwrap_or(DtlType::Null)
+        }
+    })
 }
