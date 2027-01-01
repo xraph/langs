@@ -11,7 +11,7 @@ mod types;
 
 pub use check::{
     CheckError, CheckErrorKind, CheckOptions, CheckStage, CheckedInfo, ColumnSpec, FreeName,
-    HostFunctionSpec, check_file, check_standalone, check_with_schema,
+    HostFunctionSpec, check_file, check_file_as, check_standalone, check_with_schema,
 };
 pub use types::{DataDep, DtlType, Stability, UseSite};
 
