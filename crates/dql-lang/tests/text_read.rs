@@ -2379,3 +2379,104 @@ fn text_read_exhaustive_error_paths_and_option_cap() {
         ErrorKind::BadShape,
     );
 }
+
+#[test]
+fn m2_aggregate_expr_unclosed_backtick_reports_open_text() {
+    for input in [
+        "source a | aggregate sum(a, expr `unclosed) as x",
+        "source a | aggregate expr `unclosed as x",
+        "source a | aggregate sum(expr `unclosed) as x",
+    ] {
+        expect_err_kind(input, ErrorKind::OpenText);
+    }
+    expect_err_kind(
+        "source a | aggregate sum(a, expr) as x",
+        ErrorKind::BareWord,
+    );
+}
+
+#[test]
+fn m3_stray_top_level_closing_paren_reports_unexpected() {
+    for input in [
+        "source a)",
+        "source a | limit 1 )",
+        "source a | where x == 1 )",
+        "source a | sort a )",
+        "source a | merge (limit 1))",
+    ] {
+        expect_err_kind(input, ErrorKind::Unexpected);
+    }
+}
+
+#[test]
+fn m4_compute_empty_or_whitespace_quoted_expr_reports_missing() {
+    expect_err_kind(r#"source a | compute x = """#, ErrorKind::Missing);
+    expect_err_kind("source a | compute x = '   '", ErrorKind::Missing);
+}
+
+#[test]
+fn m5_gapfill_rejects_method_combined_with_with() {
+    expect_err_kind(
+        r#"source a | gapfill t by "1h" method zero with 5"#,
+        ErrorKind::BadShape,
+    );
+    expect_err_kind(
+        r#"source a | gapfill t by "1h" with 5 method zero"#,
+        ErrorKind::BadShape,
+    );
+}
+
+#[test]
+fn m6_duplicate_sub_clauses_and_named_args_report_bad_shape() {
+    for input in [
+        "source a | walk links budget rows 1 rows 2",
+        "source a | walk links budget bytes 1 bytes 2",
+        "source a | walk links budget ms 1 ms 2",
+        "source a | window lag(x, offset 1, offset 2) as w",
+        "source a | window lag(x, default 1, default 2) as w",
+        "source a | aggregate sum(expr `a`, expr `b`) as s",
+        "source f(a: 1, a: 2)",
+    ] {
+        expect_err_kind(input, ErrorKind::BadShape);
+    }
+}
+
+#[test]
+fn m7_inner_pipe_unknown_step_span_and_recovery() {
+    let single = "source a | merge (badstep)";
+    let errs = expect_err_kind(single, ErrorKind::UnknownStep);
+    assert_eq!(errs.len(), 1);
+    assert_eq!(
+        errs[0].at,
+        Some(Place::Text(dql_lang::Span {
+            line: 1,
+            column: 19,
+            length: 7,
+            offset: 18,
+        }))
+    );
+
+    let both = "source a | merge (limit 1 | badstep) | bad2";
+    let errs2 = expect_err_kind(both, ErrorKind::UnknownStep);
+    assert_eq!(errs2.len(), 2, "got {errs2:?}");
+    assert_eq!(errs2[0].kind, ErrorKind::UnknownStep);
+    assert_eq!(errs2[1].kind, ErrorKind::UnknownStep);
+    assert_eq!(
+        errs2[0].at,
+        Some(Place::Text(dql_lang::Span {
+            line: 1,
+            column: 29,
+            length: 7,
+            offset: 28,
+        }))
+    );
+    assert_eq!(
+        errs2[1].at,
+        Some(Place::Text(dql_lang::Span {
+            line: 1,
+            column: 40,
+            length: 4,
+            offset: 39,
+        }))
+    );
+}

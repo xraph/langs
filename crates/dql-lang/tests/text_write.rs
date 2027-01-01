@@ -1267,12 +1267,55 @@ fn write_remaining_enum_and_formatting_branches() {
     assert!(written.contains("| join right site on s == s\n"));
     assert!(written.contains("| asofJoin q on t == t backward\n"));
     assert!(written.contains("| asofJoin q on t == t forward\n"));
-    assert!(written.contains("| select *\n| select *\n"));
+    assert!(written.contains("| select *\n| select \"*\"\n"));
     assert!(written.contains("| aggregate percentile(x, 50, 90) as p\n"));
     assert!(written.contains("| walk l out from folder(1, 2) budget rows 1 bytes 2 ms 3\n"));
 
     let reread = read_text(&written, &TextLimits::CRATE).unwrap();
     assert_eq!(write_text(&reread.plan).unwrap(), written);
+}
+
+#[test]
+fn m1_quoted_star_field_stays_distinct_from_wildcard() {
+    for input in [
+        r#"source a | select "*" as x"#,
+        "source a | select '*' as x",
+        "source a | select `*` as x",
+    ] {
+        let parsed = read_text(input, &TextLimits::CRATE).unwrap();
+        let want_step = Step::Project {
+            spec: dql_lang::ProjectSpec::Select(vec![dql_lang::SelectItem::Field {
+                field: "*".to_string(),
+                alias: Some("x".to_string()),
+            }]),
+        };
+        assert_eq!(parsed.plan.pipe[0].step, want_step, "input: {input}");
+        let written = write_text(&parsed.plan).unwrap();
+        assert_eq!(written, "source a\n| select \"*\" as x\n", "input: {input}");
+        let reread = read_text(&written, &TextLimits::CRATE).unwrap();
+        assert_eq!(reread.plan.pipe[0].step, want_step, "input: {input}");
+    }
+
+    let bare_field = read_text(r#"source a | select "*""#, &TextLimits::CRATE).unwrap();
+    let want_field = Step::Project {
+        spec: dql_lang::ProjectSpec::Select(vec![dql_lang::SelectItem::Field {
+            field: "*".to_string(),
+            alias: None,
+        }]),
+    };
+    assert_eq!(bare_field.plan.pipe[0].step, want_field);
+    let field_written = write_text(&bare_field.plan).unwrap();
+    assert_eq!(field_written, "source a\n| select \"*\"\n");
+    let field_reread = read_text(&field_written, &TextLimits::CRATE).unwrap();
+    assert_eq!(field_reread.plan.pipe[0].step, want_field);
+
+    let wildcard_plan = simple_plan(Step::Project {
+        spec: dql_lang::ProjectSpec::Select(vec![dql_lang::SelectItem::All { alias: None }]),
+    });
+    assert_eq!(
+        write_text(&wildcard_plan).unwrap(),
+        "source a\n| select *\n"
+    );
 }
 
 #[test]
