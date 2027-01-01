@@ -1,9 +1,10 @@
 //! Runtime values, exact decimals, moments, errors, and comparisons for DTL.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, btree_map};
 use std::error::Error;
 use std::fmt;
+use std::iter;
 use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -681,49 +682,71 @@ fn canonical_pair(pa: usize, pb: usize) -> (usize, usize) {
     if pa <= pb { (pa, pb) } else { (pb, pa) }
 }
 
-enum MatchedContainer<'a> {
-    Array(&'a [Value], &'a [Value], usize, usize),
-    Object(
-        &'a BTreeMap<Arc<str>, Value>,
-        &'a BTreeMap<Arc<str>, Value>,
-        usize,
-        usize,
-    ),
+enum CursorStep<'a> {
+    Matched(PairCursor<'a>, &'a Value, &'a Value),
+    KeyMismatch {
+        vx: &'a Value,
+        ix: btree_map::Iter<'a, Arc<str>, Value>,
+        vy: &'a Value,
+        iy: btree_map::Iter<'a, Arc<str>, Value>,
+    },
 }
 
-impl<'a> MatchedContainer<'a> {
-    fn of(a: &'a Value, b: &'a Value) -> Option<Self> {
+enum PairCursor<'a> {
+    Array {
+        ax: &'a [Value],
+        ay: &'a [Value],
+        idx: usize,
+    },
+    Object {
+        ix: btree_map::Iter<'a, Arc<str>, Value>,
+        iy: btree_map::Iter<'a, Arc<str>, Value>,
+    },
+}
+
+impl<'a> PairCursor<'a> {
+    fn open(a: &'a Value, b: &'a Value) -> Option<(Self, (usize, usize))> {
         match (a, b) {
-            (Value::Array(ax), Value::Array(ay)) if ax.len() == ay.len() => Some(Self::Array(
-                ax,
-                ay,
-                Arc::as_ptr(ax).addr(),
-                Arc::as_ptr(ay).addr(),
+            (Value::Array(ax), Value::Array(ay)) if ax.len() == ay.len() => Some((
+                Self::Array { ax, ay, idx: 0 },
+                (Arc::as_ptr(ax).addr(), Arc::as_ptr(ay).addr()),
             )),
-            (Value::Object(ox), Value::Object(oy))
-                if ox.len() == oy.len() && ox.keys().eq(oy.keys()) =>
-            {
-                Some(Self::Object(
-                    ox,
-                    oy,
-                    Arc::as_ptr(ox).addr(),
-                    Arc::as_ptr(oy).addr(),
-                ))
-            }
+            (Value::Object(ox), Value::Object(oy)) if ox.len() == oy.len() => Some((
+                Self::Object {
+                    ix: ox.iter(),
+                    iy: oy.iter(),
+                },
+                (Arc::as_ptr(ox).addr(), Arc::as_ptr(oy).addr()),
+            )),
             _ => None,
         }
     }
 
-    const fn addrs(&self) -> (usize, usize) {
+    fn next_step(self) -> Option<CursorStep<'a>> {
         match self {
-            Self::Array(_, _, pa, pb) | Self::Object(_, _, pa, pb) => (*pa, *pb),
-        }
-    }
-
-    fn push_children(self, stack: &mut Vec<(&'a Value, &'a Value)>) {
-        match self {
-            Self::Array(ax, ay, _, _) => stack.extend(ax.iter().zip(ay.iter()).rev()),
-            Self::Object(ox, oy, _, _) => stack.extend(ox.values().zip(oy.values()).rev()),
+            Self::Array { ax, ay, mut idx } => {
+                if idx >= ax.len() {
+                    None
+                } else {
+                    let i = idx;
+                    idx += 1;
+                    Some(CursorStep::Matched(
+                        Self::Array { ax, ay, idx },
+                        &ax[i],
+                        &ay[i],
+                    ))
+                }
+            }
+            Self::Object { mut ix, mut iy } => match (ix.next(), iy.next()) {
+                (Some((kx, vx)), Some((ky, vy))) => {
+                    if kx == ky {
+                        Some(CursorStep::Matched(Self::Object { ix, iy }, vx, vy))
+                    } else {
+                        Some(CursorStep::KeyMismatch { vx, ix, vy, iy })
+                    }
+                }
+                _ => None,
+            },
         }
     }
 }
@@ -773,39 +796,83 @@ fn structural_eq_scalar(a: &Value, b: &Value) -> bool {
 
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
-        let mut stack = vec![(self, other)];
+        enum EqItem<'a> {
+            Compare(&'a Value, &'a Value),
+            Cursor(PairCursor<'a>),
+        }
+
+        let mut stack = vec![EqItem::Compare(self, other)];
         let mut visited = HashSet::new();
-        while let Some((a, b)) = stack.pop() {
-            if let Some(matched) = MatchedContainer::of(a, b) {
-                let (pa, pb) = matched.addrs();
-                if pa == pb || !visited.insert(canonical_pair(pa, pb)) {
-                    continue;
+        while let Some(item) = stack.pop() {
+            match item {
+                EqItem::Compare(a, b) => {
+                    if let Some((cursor, (pa, pb))) = PairCursor::open(a, b) {
+                        if pa == pb || !visited.insert(canonical_pair(pa, pb)) {
+                            continue;
+                        }
+                        stack.push(EqItem::Cursor(cursor));
+                    } else if !structural_eq_scalar(a, b) {
+                        return false;
+                    }
                 }
-                matched.push_children(&mut stack);
-            } else if !structural_eq_scalar(a, b) {
-                return false;
+                EqItem::Cursor(cursor) => match cursor.next_step() {
+                    None => {}
+                    Some(CursorStep::Matched(rest, vx, vy)) => {
+                        stack.push(EqItem::Cursor(rest));
+                        stack.push(EqItem::Compare(vx, vy));
+                    }
+                    Some(CursorStep::KeyMismatch { .. }) => return false,
+                },
             }
         }
         true
     }
 }
 
-enum DebugTask<'a> {
+enum DebugFrame<'a> {
     Val(&'a Value),
-    Text(&'static str),
-    Key(&'a str),
+    Array {
+        items: &'a [Value],
+        idx: usize,
+    },
+    Object {
+        iter: btree_map::Iter<'a, Arc<str>, Value>,
+        need_sep: bool,
+    },
 }
 
 impl fmt::Debug for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut stack = vec![DebugTask::Val(self)];
+        let mut stack = vec![DebugFrame::Val(self)];
         let mut visited = HashSet::new();
-        let mut res = Ok(());
-        while let Some(task) = stack.pop() {
-            res = res.and_then(|()| match task {
-                DebugTask::Text(text) => f.write_str(text),
-                DebugTask::Key(key) => write!(f, "{key:?}"),
-                DebugTask::Val(val) => match val {
+        while let Some(frame) = stack.pop() {
+            let step_res = match frame {
+                DebugFrame::Array { items, mut idx } => {
+                    if idx == items.len() {
+                        f.write_str("])")
+                    } else {
+                        let sep = idx > 0;
+                        let item = &items[idx];
+                        idx += 1;
+                        stack.push(DebugFrame::Array { items, idx });
+                        stack.push(DebugFrame::Val(item));
+                        if sep { f.write_str(", ") } else { Ok(()) }
+                    }
+                }
+                DebugFrame::Object { mut iter, need_sep } => {
+                    if let Some((k, v)) = iter.next() {
+                        stack.push(DebugFrame::Object {
+                            iter,
+                            need_sep: true,
+                        });
+                        stack.push(DebugFrame::Val(v));
+                        let sep_res = if need_sep { f.write_str(", ") } else { Ok(()) };
+                        sep_res.and_then(|()| write!(f, "{k:?}: "))
+                    } else {
+                        f.write_str("})")
+                    }
+                }
+                DebugFrame::Val(val) => match val {
                     Self::Null => f.write_str("Null"),
                     Self::Bool(b) => write!(f, "Bool({b})"),
                     Self::Int(n) => write!(f, "Int({n})"),
@@ -816,37 +883,29 @@ impl fmt::Debug for Value {
                     Self::Function(fr) => write!(f, "Function({fr:?})"),
                     Self::Unknown(r) => write!(f, "Unknown({r:?})"),
                     Self::Array(items) => {
-                        if !visited.insert(Arc::as_ptr(items).addr()) {
-                            return f.write_str("Array(<shared>)");
+                        if visited.insert(Arc::as_ptr(items).addr()) {
+                            stack.push(DebugFrame::Array { items, idx: 0 });
+                            f.write_str("Array([")
+                        } else {
+                            f.write_str("Array(<shared>)")
                         }
-                        stack.push(DebugTask::Text("])"));
-                        for (i, item) in items.iter().enumerate().rev() {
-                            stack.push(DebugTask::Val(item));
-                            if i > 0 {
-                                stack.push(DebugTask::Text(", "));
-                            }
-                        }
-                        f.write_str("Array([")
                     }
                     Self::Object(map) => {
-                        if !visited.insert(Arc::as_ptr(map).addr()) {
-                            return f.write_str("Object(<shared>)");
+                        if visited.insert(Arc::as_ptr(map).addr()) {
+                            stack.push(DebugFrame::Object {
+                                iter: map.iter(),
+                                need_sep: false,
+                            });
+                            f.write_str("Object({")
+                        } else {
+                            f.write_str("Object(<shared>)")
                         }
-                        stack.push(DebugTask::Text("})"));
-                        for (i, (k, v)) in map.iter().enumerate().rev() {
-                            stack.push(DebugTask::Val(v));
-                            stack.push(DebugTask::Text(": "));
-                            stack.push(DebugTask::Key(k));
-                            if i > 0 {
-                                stack.push(DebugTask::Text(", "));
-                            }
-                        }
-                        f.write_str("Object({")
                     }
                 },
-            });
+            };
+            step_res?;
         }
-        res
+        Ok(())
     }
 }
 
@@ -1053,34 +1112,38 @@ pub fn dtl_eq_with_budget(
 ) -> Result<bool, RuntimeError> {
     enum EqFrame<'a> {
         Compare(&'a Value, &'a Value),
-        MarkEqual((usize, usize)),
+        Cursor {
+            cursor: PairCursor<'a>,
+            key: (usize, usize),
+        },
     }
 
     let mut stack = vec![EqFrame::Compare(a, b)];
     let mut proven_eq = HashSet::new();
-    let mut child_buf = Vec::new();
     while let Some(frame) = stack.pop() {
+        step(1)?;
         match frame {
-            EqFrame::MarkEqual(key) => {
-                proven_eq.insert(key);
-            }
             EqFrame::Compare(x, y) => {
-                step(1)?;
-                if let Some(matched) = MatchedContainer::of(x, y) {
-                    let (pa, pb) = matched.addrs();
+                if let Some((cursor, (pa, pb))) = PairCursor::open(x, y) {
                     let key = canonical_pair(pa, pb);
                     if proven_eq.contains(&key) {
                         continue;
                     }
-                    stack.push(EqFrame::MarkEqual(key));
-                    matched.push_children(&mut child_buf);
-                    for (cx, cy) in child_buf.drain(..) {
-                        stack.push(EqFrame::Compare(cx, cy));
-                    }
+                    stack.push(EqFrame::Cursor { cursor, key });
                 } else if !dtl_eq_scalar(x, y) {
                     return Ok(false);
                 }
             }
+            EqFrame::Cursor { cursor, key } => match cursor.next_step() {
+                None => {
+                    proven_eq.insert(key);
+                }
+                Some(CursorStep::Matched(rest, vx, vy)) => {
+                    stack.push(EqFrame::Cursor { cursor: rest, key });
+                    stack.push(EqFrame::Compare(vx, vy));
+                }
+                Some(CursorStep::KeyMismatch { .. }) => return Ok(false),
+            },
         }
     }
     Ok(true)
@@ -1098,22 +1161,54 @@ pub fn dtl_eq_access_with_budget(
     b: &Value,
     step: &mut dyn FnMut(u64) -> Result<(), RuntimeError>,
 ) -> Result<EqAccess, RuntimeError> {
-    let mut stack = vec![(a, b)];
+    enum AccessFrame<'a> {
+        Compare(&'a Value, &'a Value),
+        Cursor(PairCursor<'a>),
+    }
+
+    let mut stack = vec![AccessFrame::Compare(a, b)];
     let mut visited_pairs = HashSet::new();
     let mut scan_visited = HashSet::new();
     let mut reasons = Vec::new();
     let mut seen_reasons = HashSet::new();
     let mut all_yes = true;
-    while let Some((x, y)) = stack.pop() {
+    while let Some(frame) = stack.pop() {
         step(1)?;
-        if let Some(matched) = MatchedContainer::of(x, y) {
-            if visited_pairs.insert(matched.addrs()) {
-                matched.push_children(&mut stack);
+        match frame {
+            AccessFrame::Compare(x, y) => {
+                if let Some((cursor, addrs)) = PairCursor::open(x, y) {
+                    if visited_pairs.insert(addrs) {
+                        stack.push(AccessFrame::Cursor(cursor));
+                    }
+                } else if !dtl_eq_scalar(x, y) {
+                    all_yes = false;
+                    scan_unknown_into(x, &mut scan_visited, &mut reasons, &mut seen_reasons, step)?;
+                    scan_unknown_into(y, &mut scan_visited, &mut reasons, &mut seen_reasons, step)?;
+                }
             }
-        } else if !dtl_eq_scalar(x, y) {
-            all_yes = false;
-            scan_unknown_into(x, &mut scan_visited, &mut reasons, &mut seen_reasons, step)?;
-            scan_unknown_into(y, &mut scan_visited, &mut reasons, &mut seen_reasons, step)?;
+            AccessFrame::Cursor(cursor) => match cursor.next_step() {
+                None => {}
+                Some(CursorStep::Matched(rest, vx, vy)) => {
+                    stack.push(AccessFrame::Cursor(rest));
+                    stack.push(AccessFrame::Compare(vx, vy));
+                }
+                Some(CursorStep::KeyMismatch { vx, ix, vy, iy }) => {
+                    all_yes = false;
+                    for v in iter::once(vx)
+                        .chain(ix.map(|(_, v)| v))
+                        .chain(iter::once(vy))
+                        .chain(iy.map(|(_, v)| v))
+                    {
+                        scan_unknown_into(
+                            v,
+                            &mut scan_visited,
+                            &mut reasons,
+                            &mut seen_reasons,
+                            step,
+                        )?;
+                    }
+                }
+            },
         }
     }
     if !reasons.is_empty() {

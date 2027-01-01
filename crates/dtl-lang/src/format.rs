@@ -1,8 +1,10 @@
 //! Go-exact text formatting for DTL values, decimals, and moments.
 
 use std::cmp::Ordering;
+use std::collections::btree_map;
 use std::fmt::Write;
 use std::iter;
+use std::sync::Arc;
 
 use crate::value::{DateTimeValue, DtlDecimal, RuntimeError, RuntimeErrorKind, Value, err_at};
 
@@ -497,7 +499,14 @@ fn format_float(
 
 enum FmtFrame<'a> {
     Val(&'a Value, bool),
-    Text(&'a str),
+    Array {
+        items: &'a [Value],
+        idx: usize,
+    },
+    Object {
+        iter: btree_map::Iter<'a, Arc<str>, Value>,
+        need_sep: bool,
+    },
 }
 
 fn format_impl(
@@ -508,60 +517,98 @@ fn format_impl(
     let mut stack = vec![FmtFrame::Val(root, top_level)];
     let mut out = String::new();
     while let Some(frame) = stack.pop() {
-        let step_res = match frame {
-            FmtFrame::Text(text) => check_append(&mut out, text, max_string_bytes),
-            FmtFrame::Val(val, is_top) => match val {
-                Value::Null => check_append(
-                    &mut out,
-                    if is_top { "" } else { "<nil>" },
-                    max_string_bytes,
-                ),
-                Value::Bool(b) => check_append(
-                    &mut out,
-                    if *b { "true" } else { "false" },
-                    max_string_bytes,
-                ),
-                Value::Int(n) => check_append(&mut out, &n.to_string(), max_string_bytes),
-                Value::Float(x) => format_float(*x, is_top, max_string_bytes, &mut out),
-                Value::Decimal(d) => {
-                    format_decimal(*d, max_string_bytes - out.len()).map(|t| out.push_str(&t))
-                }
-                Value::String(s) => check_append(&mut out, s, max_string_bytes),
-                Value::DateTime(dt) => {
-                    format_datetime(dt, max_string_bytes - out.len()).map(|t| out.push_str(&t))
-                }
-                Value::Function(_) => Err(err_at(
-                    RuntimeErrorKind::WrongType,
-                    "cannot format function value",
-                )),
-                Value::Unknown(_) => Err(err_at(
-                    RuntimeErrorKind::BadValue,
-                    "cannot format unknown value",
-                )),
-                Value::Array(items) => {
-                    stack.push(FmtFrame::Text("]"));
-                    for (i, item) in items.iter().enumerate().rev() {
+        let step_res =
+            match frame {
+                FmtFrame::Array { items, mut idx } => {
+                    if idx == items.len() {
+                        check_append(&mut out, "]", max_string_bytes)
+                    } else {
+                        let item = &items[idx];
+                        let sep = idx > 0;
+                        idx += 1;
+                        stack.push(FmtFrame::Array { items, idx });
                         stack.push(FmtFrame::Val(item, false));
-                        if i > 0 {
-                            stack.push(FmtFrame::Text(" "));
+                        if sep {
+                            check_append(&mut out, " ", max_string_bytes)
+                        } else {
+                            Ok(())
                         }
                     }
-                    check_append(&mut out, "[", max_string_bytes)
                 }
-                Value::Object(map) => {
-                    stack.push(FmtFrame::Text("]"));
-                    for (i, (k, v)) in map.iter().enumerate().rev() {
+                FmtFrame::Object { mut iter, need_sep } => {
+                    if let Some((k, v)) = iter.next() {
+                        stack.push(FmtFrame::Object {
+                            iter,
+                            need_sep: true,
+                        });
                         stack.push(FmtFrame::Val(v, false));
-                        stack.push(FmtFrame::Text(":"));
-                        stack.push(FmtFrame::Text(k));
-                        if i > 0 {
-                            stack.push(FmtFrame::Text(" "));
-                        }
+                        let sep_res = if need_sep {
+                            check_append(&mut out, " ", max_string_bytes)
+                        } else {
+                            Ok(())
+                        };
+                        sep_res
+                            .and_then(|()| check_append(&mut out, k, max_string_bytes))
+                            .and_then(|()| check_append(&mut out, ":", max_string_bytes))
+                    } else {
+                        check_append(&mut out, "]", max_string_bytes)
                     }
-                    check_append(&mut out, "map[", max_string_bytes)
                 }
-            },
-        };
+                FmtFrame::Val(val, is_top) => {
+                    match val {
+                        Value::Null => check_append(
+                            &mut out,
+                            if is_top { "" } else { "<nil>" },
+                            max_string_bytes,
+                        ),
+                        Value::Bool(b) => check_append(
+                            &mut out,
+                            if *b { "true" } else { "false" },
+                            max_string_bytes,
+                        ),
+                        Value::Int(n) => check_append(&mut out, &n.to_string(), max_string_bytes),
+                        Value::Float(x) => format_float(*x, is_top, max_string_bytes, &mut out),
+                        Value::Decimal(d) => format_decimal(*d, max_string_bytes - out.len())
+                            .map(|t| out.push_str(&t)),
+                        Value::String(s) => check_append(&mut out, s, max_string_bytes),
+                        Value::DateTime(dt) => format_datetime(dt, max_string_bytes - out.len())
+                            .map(|t| out.push_str(&t)),
+                        Value::Function(_) => Err(err_at(
+                            RuntimeErrorKind::WrongType,
+                            "cannot format function value",
+                        )),
+                        Value::Unknown(_) => Err(err_at(
+                            RuntimeErrorKind::BadValue,
+                            "cannot format unknown value",
+                        )),
+                        Value::Array(items) => check_append(&mut out, "[", max_string_bytes)
+                            .and_then(|()| {
+                                if items.is_empty() {
+                                    check_append(&mut out, "]", max_string_bytes)
+                                } else if max_string_bytes - out.len() < items.len() {
+                                    Err(limit_err())
+                                } else {
+                                    stack.push(FmtFrame::Array { items, idx: 0 });
+                                    Ok(())
+                                }
+                            }),
+                        Value::Object(map) => check_append(&mut out, "map[", max_string_bytes)
+                            .and_then(|()| {
+                                if map.is_empty() {
+                                    check_append(&mut out, "]", max_string_bytes)
+                                } else if (max_string_bytes - out.len()) / 2 < map.len() {
+                                    Err(limit_err())
+                                } else {
+                                    stack.push(FmtFrame::Object {
+                                        iter: map.iter(),
+                                        need_sep: false,
+                                    });
+                                    Ok(())
+                                }
+                            }),
+                    }
+                }
+            };
         step_res?;
     }
     Ok(out)
