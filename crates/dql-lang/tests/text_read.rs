@@ -2480,3 +2480,176 @@ fn m7_inner_pipe_unknown_step_span_and_recovery() {
         }))
     );
 }
+
+#[test]
+fn mutation_killers_lexer() {
+    // lex_number dot col tracking, lex_raw col tracking, lex_param col tracking.
+    for (input, needle) in [
+        ("source a | where x == 1.5 foo", "foo"),
+        ("source a | where `x` foo", "foo"),
+        ("source a | where x == $param foo", "foo"),
+    ] {
+        let errs = expect_err_kind(input, ErrorKind::Unexpected);
+        let off = input.find(needle).unwrap();
+        let (line, column) = line_col_at(input, off);
+        assert_eq!(
+            errs[0].at,
+            Some(Place::Text(dql_lang::Span {
+                line,
+                column,
+                length: u32::try_from(needle.chars().count()).unwrap(),
+                offset: off,
+            })),
+            "input: {input}"
+        );
+    }
+
+    // lex_sq_string CRLF guard must not trigger on bare '\n' or bare '\r'.
+    let lf = expect_ok("source a | where x == 'a\nb'");
+    assert_eq!(
+        first_filter_value(&lf.plan),
+        &Operand::Literal(Literal::Text("a\nb".to_string()))
+    );
+    let cr = expect_ok("source a | where x == 'a\rc'");
+    assert_eq!(
+        first_filter_value(&cr.plan),
+        &Operand::Literal(Literal::Text("a\rc".to_string()))
+    );
+
+    // lex_sq_escape length limit and closing brace check.
+    expect_err_kind(r"source a | where x == '\u{0000041}'", ErrorKind::BadEscape);
+    expect_err_kind(r"source a | where x == '\u{41x}'", ErrorKind::BadEscape);
+
+    // lex_raw multi-backtick fence requires non-empty interior between single padding spaces.
+    expect_err_kind("source a | compute x = `` ``", ErrorKind::OpenText);
+
+    // skip_json_like skips escaped quotes, escaped backslashes, nested containers, and pipes in strings.
+    for input in [
+        r#"source a | where x == json {"a": "x\\\"y|z", "b": [1, {"c": "d|e"}], "a": 1} | badstep"#,
+        r#"source a | where x == json {"a": "end\\", "b": "|", "c": {"d": "|"}, "a": 1} | badstep"#,
+        r#"source a | where x == json [{"a": "x|y", "a": 1}] | badstep"#,
+    ] {
+        let errs = read_text(input, &TextLimits::CRATE).unwrap_err();
+        assert_eq!(errs.len(), 2, "input: {input}, got {errs:?}");
+        assert_eq!(errs[0].kind, ErrorKind::BadDocument);
+        assert_eq!(errs[1].kind, ErrorKind::UnknownStep);
+        let off = input.rfind("badstep").unwrap();
+        let (line, column) = line_col_at(input, off);
+        assert_eq!(
+            errs[1].at,
+            Some(Place::Text(dql_lang::Span {
+                line,
+                column,
+                length: 7,
+                offset: off,
+            })),
+            "input: {input}"
+        );
+    }
+}
+
+#[test]
+fn mutation_killers_parser() {
+    // reset_after_colon exact offset/column after colon.
+    let colon_errs = expect_err_kind("param xy:bad\nsource a", ErrorKind::UnknownWord);
+    assert_eq!(
+        colon_errs[0].at,
+        Some(Place::Text(dql_lang::Span {
+            line: 1,
+            column: 10,
+            length: 3,
+            offset: 9,
+        }))
+    );
+
+    // recover_to_pipe tracks nested parens so inner pipes do not end outer step recovery.
+    for input in [
+        "source a | bad1 (limit 1 | where x == 1) | bad2",
+        "source a | bad1 ((limit 1 | limit 2) | limit 3) | bad2",
+    ] {
+        let errs = read_text(input, &TextLimits::CRATE).unwrap_err();
+        assert_eq!(errs.len(), 2, "input: {input}, got {errs:?}");
+        assert_eq!(errs[0].kind, ErrorKind::UnknownStep);
+        assert_eq!(errs[1].kind, ErrorKind::UnknownStep);
+        let off1 = input.find("bad1").unwrap();
+        let off2 = input.rfind("bad2").unwrap();
+        assert_eq!(
+            errs[0].at,
+            Some(Place::Text(dql_lang::Span {
+                line: 1,
+                column: u32::try_from(off1 + 1).unwrap(),
+                length: 4,
+                offset: off1,
+            }))
+        );
+        assert_eq!(
+            errs[1].at,
+            Some(Place::Text(dql_lang::Span {
+                line: 1,
+                column: u32::try_from(off2 + 1).unwrap(),
+                length: 4,
+                offset: off2,
+            }))
+        );
+    }
+
+    // json keyword checks require following '{' or '[' in bare-operand, strict-value, and set paths.
+    let bare_obj_after_word = expect_err_kind(
+        r#"source a | where x == site {"a": 1}"#,
+        ErrorKind::Unexpected,
+    );
+    assert_eq!(
+        bare_obj_after_word[0].at.as_ref().map(|p| match p {
+            Place::Text(s) => s.offset,
+            Place::Pointer(_) => usize::MAX,
+        }),
+        r#"source a | where x == site {"a": 1}"#.find('{')
+    );
+
+    let set_word_obj = expect_err_kind(r#"source a | set x = foo {"a": 1}"#, ErrorKind::BareWord);
+    assert_eq!(
+        set_word_obj[0].at.as_ref().map(|p| match p {
+            Place::Text(s) => s.offset,
+            Place::Pointer(_) => usize::MAX,
+        }),
+        r#"source a | set x = foo {"a": 1}"#.find("foo")
+    );
+
+    let set_json_word = expect_err_kind("source a | set x = json", ErrorKind::BareWord);
+    assert_eq!(
+        set_json_word[0].at.as_ref().map(|p| match p {
+            Place::Text(s) => s.offset,
+            Place::Pointer(_) => usize::MAX,
+        }),
+        "source a | set x = json".find("json")
+    );
+
+    // parse_order treats backticked `col` without `expr` keyword as a field name.
+    let sort_bt = expect_ok("source a | sort `col`");
+    assert!(matches!(
+        &sort_bt.plan.pipe[0].step,
+        Step::Sort { by }
+            if matches!(&by[0].target, dql_lang::OrderTarget::Field(f) if f == "col")
+    ));
+
+    // parse_condition decrements depth on exiting `not` and `(...)` frames.
+    let seq_nots = format!(
+        "source a | where {}",
+        vec!["not not a == 1"; 35].join(" and ")
+    );
+    expect_ok(&seq_nots);
+    let seq_parens = format!("source a | where {}", vec!["((a == 1))"; 35].join(" and "));
+    expect_ok(&seq_parens);
+
+    // parse_unpivot_step distinguishes column named `to` from `to (k, v)` clause.
+    let unpivot_to = expect_ok("source a | unpivot to to (k, v)");
+    assert!(matches!(
+        &unpivot_to.plan.pipe[0].step,
+        Step::Unpivot {
+            value_cols,
+            name_as,
+            value_as,
+            ..
+        } if value_cols == &["to"] && name_as == "k" && value_as == "v"
+    ));
+}
