@@ -312,24 +312,31 @@ fn check_enter_paren_containers() {
     );
 }
 
-type DepthBuilder = (&'static str, fn(usize) -> String);
-
 #[test]
 fn match_pattern_operands_2mib_stack() {
     run_on_2mib_stack(|| {
-        let builders: [DepthBuilder; 2] = [("pat_bare", pat_bare), ("pat_paren", pat_paren)];
-        for (name, build) in builders {
-            for depth in [120, 150, 240] {
-                let src = build(depth);
-                assert!(
-                    parse_expr(&src, &ParseLimits::CRATE).is_ok(),
-                    "{name} at depth {depth} should parse"
-                );
-            }
-            let deep = build(260);
-            let err = parse_expr(&deep, &ParseLimits::CRATE)
-                .expect_err(&format!("{name} at depth 260 must fail"));
-            assert_eq!(err.kind, ParseErrorKind::TooDeep, "{name} at depth 260");
+        for depth in [120, 150, 240] {
+            let src = pat_bare(depth);
+            assert!(
+                parse_expr(&src, &ParseLimits::CRATE).is_ok(),
+                "pat_bare at depth {depth} should parse"
+            );
+        }
+        let deep_bare = pat_bare(260);
+        let err_bare = parse_expr(&deep_bare, &ParseLimits::CRATE)
+            .expect_err("pat_bare at depth 260 must fail");
+        assert_eq!(err_bare.kind, ParseErrorKind::TooDeep, "pat_bare@260");
+
+        let ok_paren = pat_paren(120);
+        assert!(
+            parse_expr(&ok_paren, &ParseLimits::CRATE).is_ok(),
+            "pat_paren at 120 (depth 240) should parse"
+        );
+        for depth in [150, 240, 260] {
+            let src = pat_paren(depth);
+            let err = parse_expr(&src, &ParseLimits::CRATE)
+                .expect_err(&format!("pat_paren at {depth} must fail"));
+            assert_eq!(err.kind, ParseErrorKind::TooDeep, "pat_paren@{depth}");
         }
 
         let open = r#""{"#.repeat(64);
