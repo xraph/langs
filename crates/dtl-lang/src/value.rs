@@ -1,15 +1,19 @@
 //! Runtime values, exact decimals, moments, errors, and comparisons for DTL.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
 use std::fmt;
+use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use crate::Pos;
 
 static NEXT_RUN_ID: AtomicU64 = AtomicU64::new(1);
+
+const TEN_POW_38: u128 = 10_u128.pow(38);
+const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
 
 /// Machine-readable category of a DTL runtime error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -62,15 +66,44 @@ impl RuntimeErrorKind {
     /// Returns the lowercase wire name of this error kind.
     #[must_use]
     pub const fn name(self) -> &'static str {
-        let _ = self;
-        ""
+        match self {
+            Self::UndefinedVar => "undefined_var",
+            Self::UnknownFunction => "unknown_function",
+            Self::NotComparable => "not_comparable",
+            Self::DivideByZero => "divide_by_zero",
+            Self::Overflow => "overflow",
+            Self::NoField => "no_field",
+            Self::NotIndexable => "not_indexable",
+            Self::WrongIndex => "wrong_index",
+            Self::WrongType => "wrong_type",
+            Self::NotAFunction => "not_a_function",
+            Self::WrongRecord => "wrong_record",
+            Self::BadValue => "bad_value",
+            Self::Raised => "raised",
+            Self::LimitTime => "limit_time",
+            Self::LimitDepth => "limit_depth",
+            Self::LimitSteps => "limit_steps",
+            Self::LimitMemory => "limit_memory",
+            Self::LimitSize => "limit_size",
+            Self::Cancelled => "cancelled",
+            Self::AsyncRequired => "async_required",
+            Self::Denied => "denied",
+        }
     }
 
     /// Returns whether `try`/`catch` may intercept this error kind.
     #[must_use]
     pub const fn is_catchable(self) -> bool {
-        let _ = self;
-        false
+        !matches!(
+            self,
+            Self::LimitTime
+                | Self::LimitDepth
+                | Self::LimitSteps
+                | Self::LimitMemory
+                | Self::Cancelled
+                | Self::AsyncRequired
+                | Self::Denied
+        )
     }
 }
 
@@ -121,6 +154,143 @@ pub(crate) fn err_at(kind: RuntimeErrorKind, message: &str) -> RuntimeError {
     }
 }
 
+/// Fixed-width unsigned 384-bit integer (little-endian limbs) for overflow-free decimal math.
+#[derive(Clone, Copy)]
+struct U384([u64; 6]);
+
+impl U384 {
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "extracts low and high 64-bit limbs from u128"
+    )]
+    const fn from_u128(value: u128) -> Self {
+        Self([value as u64, (value >> 64) as u64, 0, 0, 0, 0])
+    }
+
+    fn cmp_limbs(self, rhs: Self) -> Ordering {
+        for i in (0..6).rev() {
+            match self.0[i].cmp(&rhs.0[i]) {
+                Ordering::Equal => {}
+                ord => return ord,
+            }
+        }
+        Ordering::Equal
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "sum is masked into the lower 64-bit limb and carry shifted right"
+    )]
+    fn add_limbs(mut self, rhs: Self) -> Self {
+        let mut carry = 0_u128;
+        for i in 0..6 {
+            let sum = u128::from(self.0[i]) + u128::from(rhs.0[i]) + carry;
+            self.0[i] = sum as u64;
+            carry = sum >> 64;
+        }
+        self
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "result in each limb is normalized into 0..2^64 before conversion"
+    )]
+    fn sub_limbs(mut self, rhs: Self) -> Self {
+        let mut borrow = 0_i128;
+        for i in 0..6 {
+            let diff = i128::from(self.0[i]) - i128::from(rhs.0[i]) - borrow;
+            if diff < 0 {
+                self.0[i] = (diff + (1_i128 << 64)) as u64;
+                borrow = 1;
+            } else {
+                self.0[i] = diff as u64;
+                borrow = 0;
+            }
+        }
+        self
+    }
+
+    fn shl_bits(mut self, mut bits: u32) -> Self {
+        while bits >= 64 {
+            self.0.rotate_right(1);
+            self.0[0] = 0;
+            bits -= 64;
+        }
+        if bits > 0 {
+            let mut carry = 0_u64;
+            for limb in &mut self.0 {
+                let next_carry = *limb >> (64 - bits);
+                *limb = (*limb << bits) | carry;
+                carry = next_carry;
+            }
+        }
+        self
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "product is split into lower 64-bit limb and upper 64-bit carry"
+    )]
+    fn mul_u64(mut self, rhs: u64) -> Self {
+        let mut carry = 0_u128;
+        let rhs = u128::from(rhs);
+        for limb in &mut self.0 {
+            let prod = u128::from(*limb) * rhs + carry;
+            *limb = prod as u64;
+            carry = prod >> 64;
+        }
+        self
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "extracts low and high 64-bit halves of u128"
+    )]
+    fn mul_u128(self, rhs: u128) -> Self {
+        let p_lo = self.mul_u64(rhs as u64);
+        let hi = (rhs >> 64) as u64;
+        if hi == 0 {
+            p_lo
+        } else {
+            p_lo.add_limbs(self.mul_u64(hi).shl_bits(64))
+        }
+    }
+
+    fn mul_pow(mut self, base: u64, mut exp: u32, chunk: u32) -> Self {
+        while exp > 0 {
+            let step = exp.min(chunk);
+            self = self.mul_u64(base.pow(step));
+            exp -= step;
+        }
+        self
+    }
+
+    fn div_mod(self, den: Self) -> (Self, Self) {
+        let mut q = Self::from_u128(0);
+        let mut r = Self::from_u128(0);
+        for bit in (0..384_usize).rev() {
+            r = r.shl_bits(1);
+            if (self.0[bit / 64] >> (bit % 64)) & 1 != 0 {
+                r.0[0] |= 1;
+            }
+            if r.cmp_limbs(den) != Ordering::Less {
+                r = r.sub_limbs(den);
+                q.0[bit / 64] |= 1_u64 << (bit % 64);
+            }
+        }
+        (q, r)
+    }
+
+    fn to_u128_if_lt_pow38(self) -> Option<u128> {
+        if self.0[2] != 0 || self.0[3] != 0 || self.0[4] != 0 || self.0[5] != 0 {
+            return None;
+        }
+        let val = u128::from(self.0[0]) | (u128::from(self.0[1]) << 64);
+        (val < TEN_POW_38).then_some(val)
+    }
+}
+
 /// Fixed-scale base-10 decimal (`unscaled * 10^-scale`) with at most 38 digits and scale 38.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DtlDecimal {
@@ -135,20 +305,84 @@ impl DtlDecimal {
     pub const MAX_SCALE: u8 = 38;
 
     /// Constructs a validated decimal value.
-    pub fn new(_unscaled: i128, _scale: u8) -> Result<Self, RuntimeError> {
-        Err(err_at(RuntimeErrorKind::BadValue, "not implemented"))
+    pub fn new(unscaled: i128, scale: u8) -> Result<Self, RuntimeError> {
+        if scale > Self::MAX_SCALE {
+            return Err(err_at(
+                RuntimeErrorKind::BadValue,
+                "decimal scale exceeds 38",
+            ));
+        }
+        if unscaled.unsigned_abs() >= TEN_POW_38 {
+            return Err(err_at(
+                RuntimeErrorKind::Overflow,
+                "decimal exceeds 38 digits",
+            ));
+        }
+        Ok(Self { unscaled, scale })
     }
 
     /// Parses a plain decimal string without exponents, underscores, or whitespace.
-    pub fn parse(_text: &str) -> Result<Self, RuntimeError> {
-        Err(err_at(RuntimeErrorKind::BadValue, "not implemented"))
+    pub fn parse(text: &str) -> Result<Self, RuntimeError> {
+        let bytes = text.as_bytes();
+        let (neg, rest) = match bytes.first() {
+            Some(b'-') => (true, &bytes[1..]),
+            Some(b'+') => (false, &bytes[1..]),
+            Some(_) => (false, bytes),
+            None => return Err(err_at(RuntimeErrorKind::BadValue, "empty decimal text")),
+        };
+        let mut seen_dot = false;
+        let mut digits = 0_usize;
+        let mut scale = 0_usize;
+        let mut mag = 0_u128;
+        let mut overflow = false;
+        for &b in rest {
+            match b {
+                b'.' if !seen_dot => seen_dot = true,
+                b'0'..=b'9' => {
+                    digits += 1;
+                    if seen_dot {
+                        scale += 1;
+                    }
+                    if !overflow {
+                        match mag
+                            .checked_mul(10)
+                            .and_then(|v| v.checked_add(u128::from(b - b'0')))
+                        {
+                            Some(next) if next < TEN_POW_38 => mag = next,
+                            _ => overflow = true,
+                        }
+                    }
+                }
+                _ => return Err(err_at(RuntimeErrorKind::BadValue, "invalid decimal syntax")),
+            }
+        }
+        if digits == 0 {
+            return Err(err_at(RuntimeErrorKind::BadValue, "decimal has no digits"));
+        }
+        if scale > usize::from(Self::MAX_SCALE) {
+            return Err(err_at(
+                RuntimeErrorKind::BadValue,
+                "decimal scale exceeds 38",
+            ));
+        }
+        if overflow {
+            return Err(err_at(
+                RuntimeErrorKind::Overflow,
+                "decimal exceeds 38 digits",
+            ));
+        }
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "scale was checked to be at most 38"
+        )]
+        Ok(Self::from_signed_u128(mag, neg, scale as u8))
     }
 
     /// Converts a signed 64-bit integer into a scale-0 decimal.
     #[must_use]
-    pub const fn from_i64(_n: i64) -> Self {
+    pub const fn from_i64(n: i64) -> Self {
         Self {
-            unscaled: 0,
+            unscaled: n as i128,
             scale: 0,
         }
     }
@@ -166,39 +400,138 @@ impl DtlDecimal {
     }
 
     /// Negates this decimal while preserving its scale.
+    #[allow(
+        clippy::unnecessary_wraps,
+        reason = "public signature returns Result to match checked decimal operations"
+    )]
     pub fn checked_neg(self) -> Result<Self, RuntimeError> {
-        let _ = self;
-        Err(err_at(RuntimeErrorKind::BadValue, "not implemented"))
+        Ok(Self {
+            unscaled: -self.unscaled,
+            scale: self.scale,
+        })
     }
 
     /// Adds two decimals, rescaling to `max(self.scale, rhs.scale)`.
-    pub fn checked_add(self, _rhs: Self) -> Result<Self, RuntimeError> {
-        let _ = self;
-        Err(err_at(RuntimeErrorKind::BadValue, "not implemented"))
+    pub fn checked_add(self, rhs: Self) -> Result<Self, RuntimeError> {
+        self.signed_add_sub(rhs, false)
     }
 
     /// Subtracts `rhs` from `self`, rescaling to `max(self.scale, rhs.scale)`.
-    pub fn checked_sub(self, _rhs: Self) -> Result<Self, RuntimeError> {
-        let _ = self;
-        Err(err_at(RuntimeErrorKind::BadValue, "not implemented"))
+    pub fn checked_sub(self, rhs: Self) -> Result<Self, RuntimeError> {
+        self.signed_add_sub(rhs, true)
     }
 
     /// Multiplies two decimals with `scale = self.scale + rhs.scale`.
-    pub fn checked_mul(self, _rhs: Self) -> Result<Self, RuntimeError> {
-        let _ = self;
-        Err(err_at(RuntimeErrorKind::BadValue, "not implemented"))
+    pub fn checked_mul(self, rhs: Self) -> Result<Self, RuntimeError> {
+        let scale = self.scale + rhs.scale;
+        if scale > Self::MAX_SCALE {
+            return Err(err_at(
+                RuntimeErrorKind::Overflow,
+                "decimal scale exceeds 38",
+            ));
+        }
+        let mag =
+            U384::from_u128(self.unscaled.unsigned_abs()).mul_u128(rhs.unscaled.unsigned_abs());
+        let neg = (self.unscaled < 0) ^ (rhs.unscaled < 0);
+        Self::from_magnitude(mag, neg, scale)
     }
 
     /// Divides `self` by `rhs` at `div_scale`, rounding half away from zero.
-    pub fn checked_div(self, _rhs: Self, _div_scale: u8) -> Result<Self, RuntimeError> {
-        let _ = self;
-        Err(err_at(RuntimeErrorKind::BadValue, "not implemented"))
+    pub fn checked_div(self, rhs: Self, div_scale: u8) -> Result<Self, RuntimeError> {
+        if div_scale > Self::MAX_SCALE {
+            return Err(err_at(
+                RuntimeErrorKind::BadValue,
+                "decimal scale exceeds 38",
+            ));
+        }
+        if rhs.unscaled == 0 {
+            return Err(err_at(RuntimeErrorKind::DivideByZero, "division by zero"));
+        }
+        let num = U384::from_u128(self.unscaled.unsigned_abs()).mul_pow(
+            10,
+            u32::from(div_scale) + u32::from(rhs.scale),
+            19,
+        );
+        let den =
+            U384::from_u128(rhs.unscaled.unsigned_abs()).mul_pow(10, u32::from(self.scale), 19);
+        let (q, r) = num.div_mod(den);
+        // Proof that rounding cannot overflow: let k = div_scale + rhs.scale - self.scale.
+        // Having |rhs|*10^38 - |self|*10^k <= |rhs|/2 with positive integer operands forces
+        // |self| >= 10^38 when k <= 38, and forces an integer in (0, 0.5) when k > 38.
+        let val = q
+            .to_u128_if_lt_pow38()
+            .ok_or_else(|| err_at(RuntimeErrorKind::Overflow, "decimal exceeds 38 digits"))?;
+        let round_up = r.shl_bits(1).cmp_limbs(den) != Ordering::Less;
+        let neg = (self.unscaled < 0) ^ (rhs.unscaled < 0);
+        Ok(Self::from_signed_u128(
+            val + u128::from(round_up),
+            neg,
+            div_scale,
+        ))
     }
 
     /// Computes the exact remainder at `max(self.scale, rhs.scale)`.
-    pub fn checked_rem(self, _rhs: Self) -> Result<Self, RuntimeError> {
-        let _ = self;
-        Err(err_at(RuntimeErrorKind::BadValue, "not implemented"))
+    pub fn checked_rem(self, rhs: Self) -> Result<Self, RuntimeError> {
+        if rhs.unscaled == 0 {
+            return Err(err_at(RuntimeErrorKind::DivideByZero, "remainder by zero"));
+        }
+        let scale = self.scale.max(rhs.scale);
+        let num = U384::from_u128(self.unscaled.unsigned_abs()).mul_pow(
+            10,
+            u32::from(scale - self.scale),
+            19,
+        );
+        let den = U384::from_u128(rhs.unscaled.unsigned_abs()).mul_pow(
+            10,
+            u32::from(scale - rhs.scale),
+            19,
+        );
+        let (_, r) = num.div_mod(den);
+        Self::from_magnitude(r, self.unscaled < 0, scale)
+    }
+
+    fn signed_add_sub(self, rhs: Self, sub_rhs: bool) -> Result<Self, RuntimeError> {
+        let scale = self.scale.max(rhs.scale);
+        let a = U384::from_u128(self.unscaled.unsigned_abs()).mul_pow(
+            10,
+            u32::from(scale - self.scale),
+            19,
+        );
+        let b = U384::from_u128(rhs.unscaled.unsigned_abs()).mul_pow(
+            10,
+            u32::from(scale - rhs.scale),
+            19,
+        );
+        let a_neg = self.unscaled < 0;
+        let b_neg = (rhs.unscaled < 0) ^ sub_rhs;
+        let (mag, neg) = if a_neg == b_neg {
+            (a.add_limbs(b), a_neg)
+        } else if a.cmp_limbs(b) == Ordering::Less {
+            (b.sub_limbs(a), b_neg)
+        } else {
+            (a.sub_limbs(b), a_neg)
+        };
+        Self::from_magnitude(mag, neg, scale)
+    }
+
+    #[allow(
+        clippy::cast_possible_wrap,
+        reason = "mag is strictly less than 10^38, which fits in positive i128"
+    )]
+    const fn from_signed_u128(mag: u128, neg: bool, scale: u8) -> Self {
+        let unscaled = if neg && mag != 0 {
+            -(mag as i128)
+        } else {
+            mag as i128
+        };
+        Self { unscaled, scale }
+    }
+
+    fn from_magnitude(mag: U384, neg: bool, scale: u8) -> Result<Self, RuntimeError> {
+        let val = mag
+            .to_u128_if_lt_pow38()
+            .ok_or_else(|| err_at(RuntimeErrorKind::Overflow, "decimal exceeds 38 digits"))?;
+        Ok(Self::from_signed_u128(val, neg, scale))
     }
 }
 
@@ -276,33 +609,244 @@ pub enum Value {
     Unknown(UnknownReason),
 }
 
-impl PartialEq for Value {
-    fn eq(&self, _other: &Self) -> bool {
-        let _ = self;
-        false
-    }
-}
-
-impl fmt::Debug for Value {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let _ = self;
-        f.write_str("Value")
+impl Drop for Value {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        self.drain_unique_children(&mut stack);
+        while let Some(mut child) = stack.pop() {
+            child.drain_unique_children(&mut stack);
+        }
     }
 }
 
 impl Value {
+    fn drain_unique_children(&mut self, stack: &mut Vec<Self>) {
+        match self {
+            Self::Array(arc) => {
+                if let Some(items) = Arc::get_mut(arc) {
+                    for item in items {
+                        if matches!(item, Self::Array(_) | Self::Object(_)) {
+                            stack.push(mem::replace(item, Self::Null));
+                        }
+                    }
+                }
+            }
+            Self::Object(arc) => {
+                if let Some(map) = Arc::get_mut(arc) {
+                    for val in map.values_mut() {
+                        if matches!(val, Self::Array(_) | Self::Object(_)) {
+                            stack.push(mem::replace(val, Self::Null));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Returns the DTL type name, or `None` for `Value::Unknown`.
     #[must_use]
-    pub fn type_name(&self) -> Option<&'static str> {
-        let _ = self;
-        None
+    pub const fn type_name(&self) -> Option<&'static str> {
+        match self {
+            Self::Null => Some("null"),
+            Self::Bool(_) => Some("bool"),
+            Self::Int(_) => Some("int"),
+            Self::Float(_) => Some("float"),
+            Self::Decimal(_) => Some("decimal"),
+            Self::String(_) => Some("string"),
+            Self::Array(_) => Some("array"),
+            Self::Object(_) => Some("object"),
+            Self::DateTime(_) => Some("datetime"),
+            Self::Function(_) => Some("unknown"),
+            Self::Unknown(_) => None,
+        }
     }
 
     /// Returns whether this value counts as true in standard DTL evaluation.
     #[must_use]
     pub fn is_truthy(&self) -> bool {
-        let _ = self;
-        false
+        match self {
+            Self::Null | Self::Bool(false) | Self::Unknown(_) => false,
+            Self::Int(n) => *n != 0,
+            Self::Float(x) => *x != 0.0,
+            Self::Decimal(d) => d.unscaled != 0,
+            Self::String(s) => !s.is_empty(),
+            Self::Array(items) => !items.is_empty(),
+            Self::Bool(true) | Self::Object(_) | Self::DateTime(_) | Self::Function(_) => true,
+        }
+    }
+}
+
+fn canonical_pair(pa: usize, pb: usize) -> (usize, usize) {
+    if pa <= pb { (pa, pb) } else { (pb, pa) }
+}
+
+enum MatchedContainer<'a> {
+    Array(&'a [Value], &'a [Value], usize, usize),
+    Object(
+        &'a BTreeMap<Arc<str>, Value>,
+        &'a BTreeMap<Arc<str>, Value>,
+        usize,
+        usize,
+    ),
+}
+
+impl<'a> MatchedContainer<'a> {
+    fn of(a: &'a Value, b: &'a Value) -> Option<Self> {
+        match (a, b) {
+            (Value::Array(ax), Value::Array(ay)) if ax.len() == ay.len() => Some(Self::Array(
+                ax,
+                ay,
+                Arc::as_ptr(ax).addr(),
+                Arc::as_ptr(ay).addr(),
+            )),
+            (Value::Object(ox), Value::Object(oy))
+                if ox.len() == oy.len() && ox.keys().eq(oy.keys()) =>
+            {
+                Some(Self::Object(
+                    ox,
+                    oy,
+                    Arc::as_ptr(ox).addr(),
+                    Arc::as_ptr(oy).addr(),
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    const fn addrs(&self) -> (usize, usize) {
+        match self {
+            Self::Array(_, _, pa, pb) | Self::Object(_, _, pa, pb) => (*pa, *pb),
+        }
+    }
+
+    fn push_children(self, stack: &mut Vec<(&'a Value, &'a Value)>) {
+        match self {
+            Self::Array(ax, ay, _, _) => stack.extend(ax.iter().zip(ay.iter()).rev()),
+            Self::Object(ox, oy, _, _) => stack.extend(ox.values().zip(oy.values()).rev()),
+        }
+    }
+}
+
+enum ContainerRef<'a> {
+    Array(&'a [Value], usize),
+    Object(&'a BTreeMap<Arc<str>, Value>, usize),
+}
+
+impl<'a> ContainerRef<'a> {
+    fn of(value: &'a Value) -> Option<Self> {
+        match value {
+            Value::Array(items) => Some(Self::Array(items, Arc::as_ptr(items).addr())),
+            Value::Object(map) => Some(Self::Object(map, Arc::as_ptr(map).addr())),
+            _ => None,
+        }
+    }
+
+    const fn addr(&self) -> usize {
+        match self {
+            Self::Array(_, addr) | Self::Object(_, addr) => *addr,
+        }
+    }
+
+    fn push_rev(self, stack: &mut Vec<&'a Value>) {
+        match self {
+            Self::Array(items, _) => stack.extend(items.iter().rev()),
+            Self::Object(map, _) => stack.extend(map.values().rev()),
+        }
+    }
+}
+
+fn structural_eq_scalar(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Int(x), Value::Int(y)) => x == y,
+        (Value::Float(x), Value::Float(y)) => x.to_bits() == y.to_bits(),
+        (Value::Decimal(x), Value::Decimal(y)) => x == y,
+        (Value::String(x), Value::String(y)) => x == y,
+        (Value::DateTime(x), Value::DateTime(y)) => x == y,
+        (Value::Function(x), Value::Function(y)) => x == y,
+        (Value::Unknown(x), Value::Unknown(y)) => x == y,
+        _ => false,
+    }
+}
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        let mut stack = vec![(self, other)];
+        let mut visited = HashSet::new();
+        while let Some((a, b)) = stack.pop() {
+            if let Some(matched) = MatchedContainer::of(a, b) {
+                let (pa, pb) = matched.addrs();
+                if pa == pb || !visited.insert(canonical_pair(pa, pb)) {
+                    continue;
+                }
+                matched.push_children(&mut stack);
+            } else if !structural_eq_scalar(a, b) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+enum DebugTask<'a> {
+    Val(&'a Value),
+    Text(&'static str),
+    Key(&'a str),
+}
+
+impl fmt::Debug for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut stack = vec![DebugTask::Val(self)];
+        let mut visited = HashSet::new();
+        let mut res = Ok(());
+        while let Some(task) = stack.pop() {
+            res = res.and_then(|()| match task {
+                DebugTask::Text(text) => f.write_str(text),
+                DebugTask::Key(key) => write!(f, "{key:?}"),
+                DebugTask::Val(val) => match val {
+                    Self::Null => f.write_str("Null"),
+                    Self::Bool(b) => write!(f, "Bool({b})"),
+                    Self::Int(n) => write!(f, "Int({n})"),
+                    Self::Float(x) => write!(f, "Float({x:?})"),
+                    Self::Decimal(d) => write!(f, "Decimal({d:?})"),
+                    Self::String(s) => write!(f, "String({s:?})"),
+                    Self::DateTime(dt) => write!(f, "DateTime({dt:?})"),
+                    Self::Function(fr) => write!(f, "Function({fr:?})"),
+                    Self::Unknown(r) => write!(f, "Unknown({r:?})"),
+                    Self::Array(items) => {
+                        if !visited.insert(Arc::as_ptr(items).addr()) {
+                            return f.write_str("Array(<shared>)");
+                        }
+                        stack.push(DebugTask::Text("])"));
+                        for (i, item) in items.iter().enumerate().rev() {
+                            stack.push(DebugTask::Val(item));
+                            if i > 0 {
+                                stack.push(DebugTask::Text(", "));
+                            }
+                        }
+                        f.write_str("Array([")
+                    }
+                    Self::Object(map) => {
+                        if !visited.insert(Arc::as_ptr(map).addr()) {
+                            return f.write_str("Object(<shared>)");
+                        }
+                        stack.push(DebugTask::Text("})"));
+                        for (i, (k, v)) in map.iter().enumerate().rev() {
+                            stack.push(DebugTask::Val(v));
+                            stack.push(DebugTask::Text(": "));
+                            stack.push(DebugTask::Key(k));
+                            if i > 0 {
+                                stack.push(DebugTask::Text(", "));
+                            }
+                        }
+                        f.write_str("Object({")
+                    }
+                },
+            });
+        }
+        res
     }
 }
 
@@ -328,66 +872,344 @@ pub enum EqAccess {
     Unknown(Vec<UnknownReason>),
 }
 
+#[derive(Clone, Copy)]
+enum NumVal {
+    Int(i64),
+    Float(f64),
+    Dec(DtlDecimal),
+}
+
+fn split_decimal(d: DtlDecimal) -> (u128, u128) {
+    let mag = d.unscaled.unsigned_abs();
+    let p = 10_u128.pow(u32::from(d.scale));
+    let frac_factor = 10_u128.pow(u32::from(DtlDecimal::MAX_SCALE - d.scale));
+    (mag / p, (mag % p) * frac_factor)
+}
+
+fn cmp_decimal(a: DtlDecimal, b: DtlDecimal) -> Ordering {
+    match (a.unscaled.cmp(&0), b.unscaled.cmp(&0)) {
+        (Ordering::Less, Ordering::Less) => split_decimal(b).cmp(&split_decimal(a)),
+        (Ordering::Greater, Ordering::Greater) => split_decimal(a).cmp(&split_decimal(b)),
+        (sa, sb) => sa.cmp(&sb),
+    }
+}
+
+fn cmp_decimal_f64(d: DtlDecimal, f: f64) -> Option<Ordering> {
+    if f.is_nan() {
+        return None;
+    }
+    if f == f64::INFINITY {
+        return Some(Ordering::Less);
+    }
+    if f == f64::NEG_INFINITY {
+        return Some(Ordering::Greater);
+    }
+    let f_sign = if f == 0.0 {
+        Ordering::Equal
+    } else if f < 0.0 {
+        Ordering::Less
+    } else {
+        Ordering::Greater
+    };
+    match (d.unscaled.cmp(&0), f_sign) {
+        (Ordering::Equal, Ordering::Equal) => return Some(Ordering::Equal),
+        (Ordering::Less, Ordering::Equal | Ordering::Greater)
+        | (Ordering::Equal, Ordering::Greater) => return Some(Ordering::Less),
+        (Ordering::Greater, Ordering::Equal | Ordering::Less)
+        | (Ordering::Equal, Ordering::Less) => return Some(Ordering::Greater),
+        (Ordering::Less, Ordering::Less) | (Ordering::Greater, Ordering::Greater) => {}
+    }
+    let abs_f = f.abs();
+    let mag_ord = if abs_f > 1e38_f64 {
+        Ordering::Less
+    } else if abs_f <= 1e-38_f64 {
+        Ordering::Greater
+    } else {
+        let bits = abs_f.to_bits();
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "exponent field is masked to 11 bits (0..=2047)"
+        )]
+        let exp2 = (((bits >> 52) & 0x7ff) as i32) - 1023 - 52;
+        let mantissa = (bits & ((1_u64 << 52) - 1)) | (1_u64 << 52);
+        let lhs = U384::from_u128(u128::from(mantissa)).mul_pow(5, u32::from(d.scale), 27);
+        let rhs = U384::from_u128(d.unscaled.unsigned_abs());
+        let k = exp2 + i32::from(d.scale);
+        if k >= 0 {
+            rhs.cmp_limbs(lhs.shl_bits(k.unsigned_abs()))
+        } else {
+            rhs.shl_bits(k.unsigned_abs()).cmp_limbs(lhs)
+        }
+    };
+    Some(if d.unscaled < 0 {
+        mag_ord.reverse()
+    } else {
+        mag_ord
+    })
+}
+
+#[allow(
+    clippy::float_cmp,
+    reason = "exact comparison against -2^63 which is exactly representable in IEEE 754 binary64"
+)]
+fn cmp_i64_f64(i: i64, f: f64) -> Option<Ordering> {
+    if f.is_nan() {
+        return None;
+    }
+    if f >= TWO_POW_63 {
+        return Some(Ordering::Less);
+    }
+    if f < -TWO_POW_63 {
+        return Some(Ordering::Greater);
+    }
+    if f == -TWO_POW_63 {
+        return Some(i.cmp(&i64::MIN));
+    }
+    let t_f = f.trunc();
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "f is strictly between -2^63 and 2^63 so trunc fits in i64"
+    )]
+    let t = t_f as i64;
+    match i.cmp(&t) {
+        Ordering::Equal => t_f.partial_cmp(&f),
+        ord => Some(ord),
+    }
+}
+
+fn cmp_num_val(a: NumVal, b: NumVal) -> Option<Ordering> {
+    match (a, b) {
+        (NumVal::Int(x), NumVal::Int(y)) => Some(x.cmp(&y)),
+        (NumVal::Float(x), NumVal::Float(y)) => x.partial_cmp(&y),
+        (NumVal::Dec(x), NumVal::Dec(y)) => Some(cmp_decimal(x, y)),
+        (NumVal::Int(x), NumVal::Float(y)) => cmp_i64_f64(x, y),
+        (NumVal::Float(x), NumVal::Int(y)) => cmp_i64_f64(y, x).map(Ordering::reverse),
+        (NumVal::Int(x), NumVal::Dec(y)) => Some(cmp_decimal(DtlDecimal::from_i64(x), y)),
+        (NumVal::Dec(x), NumVal::Int(y)) => Some(cmp_decimal(x, DtlDecimal::from_i64(y))),
+        (NumVal::Dec(x), NumVal::Float(y)) => cmp_decimal_f64(x, y),
+        (NumVal::Float(x), NumVal::Dec(y)) => cmp_decimal_f64(y, x).map(Ordering::reverse),
+    }
+}
+
+fn as_num_val(v: &Value, bool_as_int: bool) -> Option<NumVal> {
+    match v {
+        Value::Int(n) => Some(NumVal::Int(*n)),
+        Value::Float(x) => Some(NumVal::Float(*x)),
+        Value::Decimal(d) => Some(NumVal::Dec(*d)),
+        Value::Bool(b) if bool_as_int => Some(NumVal::Int(i64::from(*b))),
+        _ => None,
+    }
+}
+
+fn dtl_eq_scalar(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::String(x), Value::String(y)) => x == y,
+        (Value::DateTime(x), Value::DateTime(y)) => {
+            x.epoch_secs == y.epoch_secs && x.nanos == y.nanos
+        }
+        _ => match (as_num_val(a, false), as_num_val(b, false)) {
+            (Some(na), Some(nb)) => cmp_num_val(na, nb) == Some(Ordering::Equal),
+            _ => false,
+        },
+    }
+}
+
+fn scan_unknown_into(
+    root: &Value,
+    visited: &mut HashSet<usize>,
+    out: &mut Vec<UnknownReason>,
+    seen: &mut HashSet<Arc<str>>,
+    step: &mut dyn FnMut(u64) -> Result<(), RuntimeError>,
+) -> Result<(), RuntimeError> {
+    let mut stack = vec![root];
+    while let Some(cur) = stack.pop() {
+        step(1)?;
+        if let Value::Unknown(reason) = cur {
+            if seen.insert(Arc::clone(&reason.0)) {
+                out.push(reason.clone());
+            }
+        } else if let Some(container) = ContainerRef::of(cur)
+            && visited.insert(container.addr())
+        {
+            container.push_rev(&mut stack);
+        }
+    }
+    Ok(())
+}
+
 /// Iterative DTL equality (`==`), distinct from structural `PartialEq`.
 #[must_use]
-pub fn dtl_eq(_a: &Value, _b: &Value) -> bool {
-    false
+pub fn dtl_eq(a: &Value, b: &Value) -> bool {
+    dtl_eq_with_budget(a, b, &mut |_| Ok(())).unwrap_or(false)
 }
 
 /// Budget-checked iterative DTL equality (`==`).
 pub fn dtl_eq_with_budget(
-    _a: &Value,
-    _b: &Value,
-    _step: &mut dyn FnMut(u64) -> Result<(), RuntimeError>,
+    a: &Value,
+    b: &Value,
+    step: &mut dyn FnMut(u64) -> Result<(), RuntimeError>,
 ) -> Result<bool, RuntimeError> {
-    Err(err_at(RuntimeErrorKind::BadValue, "not implemented"))
+    enum EqFrame<'a> {
+        Compare(&'a Value, &'a Value),
+        MarkEqual((usize, usize)),
+    }
+
+    let mut stack = vec![EqFrame::Compare(a, b)];
+    let mut proven_eq = HashSet::new();
+    let mut child_buf = Vec::new();
+    while let Some(frame) = stack.pop() {
+        match frame {
+            EqFrame::MarkEqual(key) => {
+                proven_eq.insert(key);
+            }
+            EqFrame::Compare(x, y) => {
+                step(1)?;
+                if let Some(matched) = MatchedContainer::of(x, y) {
+                    let (pa, pb) = matched.addrs();
+                    let key = canonical_pair(pa, pb);
+                    if proven_eq.contains(&key) {
+                        continue;
+                    }
+                    stack.push(EqFrame::MarkEqual(key));
+                    matched.push_children(&mut child_buf);
+                    for (cx, cy) in child_buf.drain(..) {
+                        stack.push(EqFrame::Compare(cx, cy));
+                    }
+                } else if !dtl_eq_scalar(x, y) {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Iterative access-mode DTL equality (`==`).
 #[must_use]
-pub fn dtl_eq_access(_a: &Value, _b: &Value) -> EqAccess {
-    EqAccess::No
+pub fn dtl_eq_access(a: &Value, b: &Value) -> EqAccess {
+    dtl_eq_access_with_budget(a, b, &mut |_| Ok(())).unwrap_or(EqAccess::No)
 }
 
 /// Budget-checked iterative access-mode DTL equality (`==`).
 pub fn dtl_eq_access_with_budget(
-    _a: &Value,
-    _b: &Value,
-    _step: &mut dyn FnMut(u64) -> Result<(), RuntimeError>,
+    a: &Value,
+    b: &Value,
+    step: &mut dyn FnMut(u64) -> Result<(), RuntimeError>,
 ) -> Result<EqAccess, RuntimeError> {
-    Err(err_at(RuntimeErrorKind::BadValue, "not implemented"))
+    let mut stack = vec![(a, b)];
+    let mut visited_pairs = HashSet::new();
+    let mut scan_visited = HashSet::new();
+    let mut reasons = Vec::new();
+    let mut seen_reasons = HashSet::new();
+    let mut all_yes = true;
+    while let Some((x, y)) = stack.pop() {
+        step(1)?;
+        if let Some(matched) = MatchedContainer::of(x, y) {
+            if visited_pairs.insert(matched.addrs()) {
+                matched.push_children(&mut stack);
+            }
+        } else if !dtl_eq_scalar(x, y) {
+            all_yes = false;
+            scan_unknown_into(x, &mut scan_visited, &mut reasons, &mut seen_reasons, step)?;
+            scan_unknown_into(y, &mut scan_visited, &mut reasons, &mut seen_reasons, step)?;
+        }
+    }
+    if !reasons.is_empty() {
+        Ok(EqAccess::Unknown(reasons))
+    } else if all_yes {
+        Ok(EqAccess::Yes)
+    } else {
+        Ok(EqAccess::No)
+    }
 }
 
 /// Exact ordering for numbers, texts, and moments; `None` for `NaN` or incomparable types.
 #[must_use]
-pub fn dtl_cmp(_a: &Value, _b: &Value) -> Option<Ordering> {
-    None
+pub fn dtl_cmp(a: &Value, b: &Value) -> Option<Ordering> {
+    match (a, b) {
+        (Value::String(x), Value::String(y)) => Some(x.cmp(y)),
+        (Value::DateTime(x), Value::DateTime(y)) => {
+            Some((x.epoch_secs, x.nanos).cmp(&(y.epoch_secs, y.nanos)))
+        }
+        _ => match (as_num_val(a, false), as_num_val(b, false)) {
+            (Some(na), Some(nb)) => cmp_num_val(na, nb),
+            _ => None,
+        },
+    }
 }
 
 /// Access-mode ordering returning deduplicated first-seen unknown reasons on any `Unknown`.
-pub fn dtl_cmp_access(_a: &Value, _b: &Value) -> Result<Option<Ordering>, Vec<UnknownReason>> {
-    Ok(None)
+pub fn dtl_cmp_access(a: &Value, b: &Value) -> Result<Option<Ordering>, Vec<UnknownReason>> {
+    dtl_cmp_access_with_budget(a, b, &mut |_| Ok(())).unwrap_or(Ok(None))
 }
 
 /// Budget-checked access-mode ordering returning deduplicated first-seen unknown reasons.
 pub fn dtl_cmp_access_with_budget(
-    _a: &Value,
-    _b: &Value,
-    _step: &mut dyn FnMut(u64) -> Result<(), RuntimeError>,
+    a: &Value,
+    b: &Value,
+    step: &mut dyn FnMut(u64) -> Result<(), RuntimeError>,
 ) -> Result<Result<Option<Ordering>, Vec<UnknownReason>>, RuntimeError> {
-    Err(err_at(RuntimeErrorKind::BadValue, "not implemented"))
+    let mut reasons = Vec::new();
+    let needs_scan = matches!(a, Value::Unknown(_) | Value::Array(_) | Value::Object(_))
+        || matches!(b, Value::Unknown(_) | Value::Array(_) | Value::Object(_));
+    if needs_scan {
+        let mut visited = HashSet::new();
+        let mut seen = HashSet::new();
+        scan_unknown_into(a, &mut visited, &mut reasons, &mut seen, step)?;
+        scan_unknown_into(b, &mut visited, &mut reasons, &mut seen, step)?;
+    } else {
+        step(1)?;
+    }
+    if reasons.is_empty() {
+        Ok(Ok(dtl_cmp(a, b)))
+    } else {
+        Ok(Err(reasons))
+    }
 }
 
 /// Budget-checked iterative scan returning deduplicated first-seen unknown reasons.
 pub fn scan_unknown_with_budget(
-    _value: &Value,
-    _step: &mut dyn FnMut(u64) -> Result<(), RuntimeError>,
+    value: &Value,
+    step: &mut dyn FnMut(u64) -> Result<(), RuntimeError>,
 ) -> Result<Vec<UnknownReason>, RuntimeError> {
-    Err(err_at(RuntimeErrorKind::BadValue, "not implemented"))
+    let mut visited = HashSet::new();
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    scan_unknown_into(value, &mut visited, &mut out, &mut seen, step)?;
+    Ok(out)
+}
+
+const fn sort_rank(v: &Value) -> u8 {
+    match v {
+        Value::Int(_) | Value::Float(_) | Value::Decimal(_) | Value::Bool(_) => 0,
+        Value::String(_) => 1,
+        Value::DateTime(_) => 2,
+        Value::Array(_) | Value::Object(_) | Value::Function(_) | Value::Unknown(_) => 3,
+        Value::Null => 4,
+    }
 }
 
 /// Total preorder used by `sort`, `sort_by`, `min`, `max`, and `mode`.
 #[must_use]
-pub fn dtl_sort_cmp(_a: &Value, _b: &Value) -> Ordering {
-    Ordering::Equal
+pub fn dtl_sort_cmp(a: &Value, b: &Value) -> Ordering {
+    let ra = sort_rank(a);
+    let rb = sort_rank(b);
+    if ra != rb {
+        return ra.cmp(&rb);
+    }
+    match (a, b) {
+        (Value::Float(x), Value::Float(y)) if x.is_nan() && y.is_nan() => Ordering::Equal,
+        (Value::Float(x), _) if x.is_nan() => Ordering::Less,
+        (_, Value::Float(y)) if y.is_nan() => Ordering::Greater,
+        (Value::String(x), Value::String(y)) => x.cmp(y),
+        (Value::DateTime(x), Value::DateTime(y)) => {
+            (x.epoch_secs, x.nanos).cmp(&(y.epoch_secs, y.nanos))
+        }
+        _ => match (as_num_val(a, true), as_num_val(b, true)) {
+            (Some(na), Some(nb)) => cmp_num_val(na, nb).unwrap_or(Ordering::Equal),
+            _ => Ordering::Equal,
+        },
+    }
 }
