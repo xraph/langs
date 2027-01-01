@@ -167,11 +167,32 @@ fn ident_not_span(ast: &Ast, id: ExprId) -> Option<Span> {
     }
 }
 
+fn is_in_rhs(ast: &Ast, rhs: ExprId) -> bool {
+    matches!(
+        ast.expr(rhs),
+        Some((
+            ExprKind::List(_)
+                | ExprKind::Object(_)
+                | ExprKind::Var(_)
+                | ExprKind::Field { .. }
+                | ExprKind::Index { .. }
+                | ExprKind::Call { .. }
+                | ExprKind::Pipe { .. },
+            _
+        ))
+    )
+}
+
 fn is_plain_condition(ast: &Ast, root: ExprId, bools: &[&str]) -> bool {
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
         match ast.expr(id) {
-            Some((ExprKind::Bool(_) | ExprKind::Compare { .. }, _)) => {}
+            Some((ExprKind::Bool(_), _)) => {}
+            Some((ExprKind::Compare { op, rhs, .. }, _)) => {
+                if *op == CmpOp::In && !is_in_rhs(ast, *rhs) {
+                    return false;
+                }
+            }
             Some((ExprKind::Var(name), _))
                 if name.package.is_none()
                     && name.path.len() == 1
@@ -215,18 +236,7 @@ fn is_target_condition(ast: &Ast, root: ExprId, bools: &[&str]) -> bool {
                 op: CmpOp::In, rhs, ..
             },
             _,
-        )) => !matches!(
-            ast.expr(*rhs),
-            Some((
-                ExprKind::Null
-                    | ExprKind::Unit
-                    | ExprKind::Bool(_)
-                    | ExprKind::Int(_)
-                    | ExprKind::Float { .. }
-                    | ExprKind::Text(_),
-                _
-            ))
-        ),
+        )) => is_in_rhs(ast, *rhs),
         Some((
             ExprKind::Unary {
                 op: UnaryOp::Not,
@@ -268,6 +278,19 @@ fn push_call_args(stack: &mut Vec<ExprId>, args: &[CallArg]) {
     }
 }
 
+fn push_object_entries(stack: &mut Vec<ExprId>, entries: &[ObjectEntry], target: &str) -> bool {
+    for en in entries {
+        match en {
+            ObjectEntry::KeyValue { value, .. } | ObjectEntry::Spread(value) => {
+                stack.push(*value);
+            }
+            ObjectEntry::Shorthand(id) if id.name == target => return true,
+            ObjectEntry::Shorthand(_) => {}
+        }
+    }
+    false
+}
+
 fn push_children(stack: &mut Vec<ExprId>, kind: &ExprKind, target: &str) -> bool {
     match kind {
         ExprKind::Text(parts) => {
@@ -291,14 +314,17 @@ fn push_children(stack: &mut Vec<ExprId>, kind: &ExprKind, target: &str) -> bool
             base: lhs,
             index: rhs,
             ..
-        }
-        | ExprKind::LetIn {
-            value: lhs,
-            body: rhs,
-            ..
         } => {
             stack.push(*lhs);
             stack.push(*rhs);
+        }
+        ExprKind::LetIn {
+            name, value, body, ..
+        } => {
+            stack.push(*value);
+            if name.name != target {
+                stack.push(*body);
+            }
         }
         ExprKind::Unary { expr, .. }
         | ExprKind::Field { base: expr, .. }
@@ -311,24 +337,26 @@ fn push_children(stack: &mut Vec<ExprId>, kind: &ExprKind, target: &str) -> bool
                 }
             }
         }
-        ExprKind::Object(entries) => {
-            for en in entries {
-                match en {
-                    ObjectEntry::KeyValue { value, .. } | ObjectEntry::Spread(value) => {
-                        stack.push(*value);
-                    }
-                    ObjectEntry::Shorthand(id) if id.name == target => return true,
-                    ObjectEntry::Shorthand(_) => {}
-                }
+        ExprKind::Object(entries) => return push_object_entries(stack, entries, target),
+        ExprKind::Lambda {
+            params,
+            body: LambdaBody::Expr(e),
+        } => {
+            if !params.iter().any(|p| p.name == target) {
+                stack.push(*e);
             }
         }
-        ExprKind::Lambda {
-            body: LambdaBody::Expr(e),
-            ..
-        } => stack.push(*e),
-        ExprKind::For { list, body, .. } => {
+        ExprKind::For {
+            item,
+            index,
+            list,
+            body,
+        } => {
             stack.push(*list);
-            if let LambdaBody::Expr(e) = body {
+            if let LambdaBody::Expr(e) = body
+                && item.name != target
+                && index.as_ref().is_none_or(|i| i.name != target)
+            {
                 stack.push(*e);
             }
         }
@@ -377,20 +405,31 @@ fn expr_refs_name(ast: &Ast, root: ExprId, target: &str) -> bool {
     false
 }
 
-fn stmt_let_used(ast: &Ast, stmts: &[StmtId], start: usize, target: &str) -> bool {
-    for (stmt, _) in stmts.iter().skip(start).filter_map(|&sid| ast.stmt(sid)) {
+fn stmt_let_used<'a>(ast: &'a Ast, stmts: &[StmtId], start: usize, target: &'a str) -> bool {
+    let mut tainted = vec![target];
+    let count = stmts.len().saturating_sub(start);
+    for (i, (stmt, _)) in stmts
+        .iter()
+        .skip(start)
+        .filter_map(|&sid| ast.stmt(sid))
+        .enumerate()
+    {
         match stmt {
+            Stmt::Return { value, .. } => {
+                return tainted.iter().any(|n| expr_refs_name(ast, *value, n));
+            }
             Stmt::Expr(e) => {
-                if expr_refs_name(ast, *e, target) {
-                    return true;
+                if i + 1 == count {
+                    return tainted.iter().any(|n| expr_refs_name(ast, *e, n));
                 }
             }
-            Stmt::Return { value, .. } => return expr_refs_name(ast, *value, target),
             Stmt::Let { name, value, .. } => {
-                if expr_refs_name(ast, *value, target) {
-                    return true;
+                let uses = tainted.iter().any(|n| expr_refs_name(ast, *value, n));
+                tainted.retain(|&n| n != name.name);
+                if uses {
+                    tainted.push(name.name.as_str());
                 }
-                if name.name == target {
+                if tainted.is_empty() {
                     return false;
                 }
             }
@@ -556,18 +595,36 @@ enum StmtWait {
     Return { start: Pos },
 }
 
+struct MatchHead {
+    start: Pos,
+    scrutinee: ExprId,
+    arms: Vec<MatchArm>,
+    indented: bool,
+    arm_start: Pos,
+}
+
+enum PatState {
+    Compare {
+        op: ImplicitOp,
+        op_start: Pos,
+        neg: bool,
+        pv_start: Pos,
+    },
+    First {
+        neg: bool,
+        pv_start: Pos,
+    },
+    RangeEnd {
+        first: PatternValue,
+        neg: bool,
+        pv_start: Pos,
+    },
+}
+
 enum MatchFrame {
-    Scrut {
-        start: Pos,
-    },
-    Arm {
-        start: Pos,
-        scrutinee: ExprId,
-        arms: Vec<MatchArm>,
-        indented: bool,
-        arm_start: Pos,
-        pattern: Pattern,
-    },
+    Scrut { start: Pos },
+    PatVal { head: MatchHead, state: PatState },
+    Arm { head: MatchHead, pattern: Pattern },
 }
 
 #[derive(Clone, Copy)]
@@ -694,6 +751,16 @@ enum Step {
         parts: Vec<TextPart>,
         resumed: bool,
     },
+    WantPatternVal {
+        saved: Ctx,
+        head: MatchHead,
+        state: PatState,
+    },
+    WantMatchArm {
+        saved: Ctx,
+        head: MatchHead,
+        pattern: Pattern,
+    },
 }
 
 struct Machine {
@@ -701,7 +768,6 @@ struct Machine {
     frames: Vec<Frame>,
     ctx: Ctx,
     step: Step,
-    stop_value: bool,
     top_block: Option<(Vec<StmtId>, Pos)>,
 }
 
@@ -712,7 +778,6 @@ impl Machine {
             frames: Vec::new(),
             ctx: Ctx::fresh(0, forbid_in),
             step: Step::WantExpr,
-            stop_value: false,
             top_block: None,
         }
     }
@@ -1300,6 +1365,28 @@ impl<'a> Parser<'a> {
                 } => {
                     self.advance_text(m, start, parts, resumed)?;
                 }
+                Step::WantPatternVal { saved, head, state } => {
+                    m.frames.push(Frame {
+                        saved,
+                        kind: FrameKind::Match(MatchFrame::PatVal { head, state }),
+                    });
+                    m.ctx = Ctx::fresh(m.ops.len(), false);
+                    self.step_value_primary(m)?;
+                }
+                Step::WantMatchArm {
+                    saved,
+                    head,
+                    pattern,
+                } => {
+                    self.expect(&Tok::FatArrow, "expected '=>'")?;
+                    self.skip_nl();
+                    m.frames.push(Frame {
+                        saved,
+                        kind: FrameKind::Match(MatchFrame::Arm { head, pattern }),
+                    });
+                    m.ctx = Ctx::fresh(m.ops.len(), false);
+                    m.step = Step::WantExpr;
+                }
                 Step::WantExpr => self.step_want_expr(m)?,
                 Step::GotExpr(expr, blocky) => {
                     if let Some(done) = self.step_got_expr(m, expr, blocky)? {
@@ -1711,14 +1798,17 @@ impl<'a> Parser<'a> {
                 self.skip_nli();
                 self.enter_depth()?;
                 let keep_forbid = depth_added == 0 && saved.forbid_in;
-                if depth_added > 0 {
+                let lam_saved = if depth_added > 0 {
                     m.frames.push(Frame {
                         saved,
                         kind: FrameKind::Paren { depth_added },
                     });
-                }
+                    Ctx::fresh(m.ops.len(), keep_forbid)
+                } else {
+                    saved
+                };
                 m.frames.push(Frame {
-                    saved: Ctx::fresh(m.ops.len(), keep_forbid),
+                    saved: lam_saved,
                     kind: FrameKind::Bind(BindFrame::Lambda { start, params }),
                 });
                 m.ctx = Ctx::fresh(m.ops.len(), keep_forbid);
@@ -1968,8 +2058,14 @@ impl<'a> Parser<'a> {
         mut expr: ExprId,
         blocky: bool,
     ) -> Result<Option<ExprId>, ParseError> {
-        if m.stop_value && m.frames.is_empty() {
-            return Ok(Some(expr));
+        if matches!(
+            m.frames.last(),
+            Some(Frame {
+                kind: FrameKind::Match(MatchFrame::PatVal { .. }),
+                ..
+            })
+        ) {
+            return self.pop_frame(m, expr);
         }
         if m.ctx.state != ExprState::AfterPipe {
             let Some(next) = self.parse_postfix_after(m, expr)? else {
@@ -2584,7 +2680,7 @@ impl<'a> Parser<'a> {
         expr: ExprId,
         end: Pos,
     ) -> Result<(), ParseError> {
-        match kind {
+        let (head, match_end) = match kind {
             MatchFrame::Scrut { start } => {
                 let colon_end = self.expect(&Tok::Colon, "expected ':'")?.span.end;
                 let indented = *self.peek_kind(0) == Tok::Nl && *self.peek_kind(1) == Tok::Indent;
@@ -2597,28 +2693,119 @@ impl<'a> Parser<'a> {
                         self.pos += n;
                     }
                 }
-                self.advance_match(m, saved, start, expr, Vec::new(), indented, colon_end)?;
+                let head = MatchHead {
+                    start,
+                    scrutinee: expr,
+                    arms: Vec::new(),
+                    indented,
+                    arm_start: colon_end,
+                };
+                (head, colon_end)
             }
-            MatchFrame::Arm {
-                start,
-                scrutinee,
-                mut arms,
-                indented,
-                arm_start,
-                pattern,
-            } => {
-                arms.push(MatchArm {
+            MatchFrame::PatVal { head, state } => {
+                self.pop_pattern_val(m, saved, head, state, expr, end);
+                return Ok(());
+            }
+            MatchFrame::Arm { mut head, pattern } => {
+                head.arms.push(MatchArm {
                     pattern,
                     body: expr,
                     span: Span {
-                        start: arm_start,
+                        start: head.arm_start,
                         end,
                     },
                 });
-                self.advance_match(m, saved, start, scrutinee, arms, indented, end)?;
+                (head, end)
             }
-        }
+        };
+        self.advance_match(m, saved, head, match_end);
         Ok(())
+    }
+
+    fn pop_pattern_val(
+        &mut self,
+        m: &mut Machine,
+        saved: Ctx,
+        head: MatchHead,
+        state: PatState,
+        expr: ExprId,
+        end: Pos,
+    ) {
+        let pattern = match state {
+            PatState::Compare {
+                op,
+                op_start,
+                neg,
+                pv_start,
+            } => Pattern::Compare {
+                op,
+                value: PatternValue {
+                    neg,
+                    expr,
+                    span: Span {
+                        start: pv_start,
+                        end,
+                    },
+                },
+                span: Span {
+                    start: op_start,
+                    end,
+                },
+            },
+            PatState::First { neg, pv_start } => {
+                let first = PatternValue {
+                    neg,
+                    expr,
+                    span: Span {
+                        start: pv_start,
+                        end,
+                    },
+                };
+                if *self.peek_kind(0) == Tok::DotDot {
+                    self.bump();
+                    let (neg, pv_start) = self.take_pattern_prefix();
+                    m.step = Step::WantPatternVal {
+                        saved,
+                        head,
+                        state: PatState::RangeEnd {
+                            first,
+                            neg,
+                            pv_start,
+                        },
+                    };
+                    return;
+                }
+                Pattern::Value(first)
+            }
+            PatState::RangeEnd {
+                first,
+                neg,
+                pv_start,
+            } => {
+                let second = PatternValue {
+                    neg,
+                    expr,
+                    span: Span {
+                        start: pv_start,
+                        end,
+                    },
+                };
+                let span = Span {
+                    start: first.span.start,
+                    end: second.span.end,
+                };
+                Pattern::Range {
+                    start: first,
+                    end: second,
+                    span,
+                }
+            }
+        };
+        m.step = Step::WantMatchArm {
+            saved,
+            head,
+            pattern,
+        };
     }
 
     fn pop_for_list(
@@ -2710,53 +2897,62 @@ impl<'a> Parser<'a> {
         Err(self.leftover_error(Some(expr), block.fn_idx, Some(stmt_idx)))
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "match frame state mirrors the grammar arm fields"
-    )]
-    fn advance_match(
-        &mut self,
-        m: &mut Machine,
-        saved: Ctx,
-        start: Pos,
-        scrutinee: ExprId,
-        arms: Vec<MatchArm>,
-        indented: bool,
-        end: Pos,
-    ) -> Result<(), ParseError> {
+    fn take_pattern_prefix(&mut self) -> (bool, Pos) {
+        let start = self.peek(0).span.start;
+        let neg = *self.peek_kind(0) == Tok::Minus;
+        if neg {
+            self.bump();
+        }
+        (neg, start)
+    }
+
+    fn advance_match(&mut self, m: &mut Machine, saved: Ctx, mut head: MatchHead, end: Pos) {
         let (nl_count, after) = self.peek_past_nl();
         if *after == Tok::Kw(Kw::When) {
             self.pos += nl_count;
-            let arm_start = self.bump().span.start;
-            let pattern = self.parse_pattern()?;
-            self.expect(&Tok::FatArrow, "expected '=>'")?;
-            self.skip_nl();
-            m.frames.push(Frame {
-                saved,
-                kind: FrameKind::Match(MatchFrame::Arm {
-                    start,
-                    scrutinee,
-                    arms,
-                    indented,
-                    arm_start,
+            head.arm_start = self.bump().span.start;
+            if matches!(self.peek_kind(0), Tok::Name(s) if s == "_") {
+                let pattern = Pattern::Wildcard(self.bump().span);
+                m.step = Step::WantMatchArm {
+                    saved,
+                    head,
                     pattern,
-                }),
-            });
-            m.ctx = Ctx::fresh(m.ops.len(), false);
-            m.step = Step::WantExpr;
-            return Ok(());
+                };
+                return;
+            }
+            let state = if let Some(op) = implicit_op(self.peek_kind(0)) {
+                let op_start = self.bump().span.start;
+                let (neg, pv_start) = self.take_pattern_prefix();
+                PatState::Compare {
+                    op,
+                    op_start,
+                    neg,
+                    pv_start,
+                }
+            } else {
+                let (neg, pv_start) = self.take_pattern_prefix();
+                PatState::First { neg, pv_start }
+            };
+            m.step = Step::WantPatternVal { saved, head, state };
+            return;
         }
-        if indented && *after == Tok::Dedent {
+        if head.indented && *after == Tok::Dedent {
             self.pos += nl_count;
             self.bump();
         }
         self.depth -= 1;
-        let id = self
-            .ast
-            .push_expr(ExprKind::Match { scrutinee, arms }, Span { start, end });
+        let id = self.ast.push_expr(
+            ExprKind::Match {
+                scrutinee: head.scrutinee,
+                arms: head.arms,
+            },
+            Span {
+                start: head.start,
+                end,
+            },
+        );
         m.ctx = saved;
         m.step = Step::GotExpr(id, true);
-        Ok(())
     }
 
     fn parse_funcname(&mut self, first: Ident) -> Result<FuncName, ParseError> {
@@ -2809,63 +3005,5 @@ impl<'a> Parser<'a> {
                 _ => return false,
             }
         }
-    }
-
-    fn parse_pattern(&mut self) -> Result<Pattern, ParseError> {
-        if matches!(self.peek_kind(0), Tok::Name(s) if s == "_") {
-            return Ok(Pattern::Wildcard(self.bump().span));
-        }
-        if let Some(op) = implicit_op(self.peek_kind(0)) {
-            let start = self.bump().span.start;
-            let value = self.parse_pattern_value()?;
-            let end = value.span.end;
-            return Ok(Pattern::Compare {
-                op,
-                value,
-                span: Span { start, end },
-            });
-        }
-        let first = self.parse_pattern_value()?;
-        if *self.peek_kind(0) == Tok::DotDot {
-            self.bump();
-            let second = self.parse_pattern_value()?;
-            let span = Span {
-                start: first.span.start,
-                end: second.span.end,
-            };
-            return Ok(Pattern::Range {
-                start: first,
-                end: second,
-                span,
-            });
-        }
-        Ok(Pattern::Value(first))
-    }
-
-    fn parse_pattern_value(&mut self) -> Result<PatternValue, ParseError> {
-        let start = self.peek(0).span.start;
-        let neg = *self.peek_kind(0) == Tok::Minus;
-        if neg {
-            self.bump();
-        }
-        let expr = self.parse_value_only()?;
-        let end = self.ast.expr_span(expr).end;
-        Ok(PatternValue {
-            neg,
-            expr,
-            span: Span { start, end },
-        })
-    }
-
-    fn parse_value_only(&mut self) -> Result<ExprId, ParseError> {
-        let mut m = Machine::new(false);
-        m.stop_value = true;
-        self.step_value_primary(&mut m)?;
-        if let Step::GotExpr(id, _) = m.step
-            && m.frames.is_empty()
-        {
-            return Ok(id);
-        }
-        self.drive(&mut m)
     }
 }
