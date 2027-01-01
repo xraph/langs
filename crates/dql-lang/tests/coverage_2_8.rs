@@ -7,9 +7,9 @@ use dql_lang::{
     DocLimits, DqlError, ErrorKind, Expand, FillMethod, FlagOrList, GapfillMethod, Head, JoinOn,
     JoinSide, JoinType, Literal, LookupMode, NearTarget, NullsOrder, Operand, OrderKey,
     OrderTarget, ParamDecl, ParamOr, ParamType, PivotFn, Plan, PlanOptions, ProjectSpec,
-    SampleMethod, SampleSize, SelectItem, SortDir, Source, Stage, Step, TestOp, UnknownKeyPolicy,
-    WalkBudget, WalkDir, WalkOptions, WalkStart, WalkStep, read_json, read_yaml, write_json,
-    write_yaml,
+    SampleMethod, SampleSize, SelectItem, SortDir, Source, Stage, Step, TestOp, TextOp,
+    UnknownKeyPolicy, WalkBudget, WalkDir, WalkOptions, WalkStart, WalkStep, read_json, read_yaml,
+    write_json, write_yaml,
 };
 
 fn read_j(input: &str) -> Result<dql_lang::ReadDocument, Vec<DqlError>> {
@@ -2386,4 +2386,754 @@ fn yaml_mapping_under_scalar_sequence_item_rejected() {
 fn yaml_space_then_tab_after_seq_dash_rejected() {
     let input = "mode: pipe\nfrom: asset\npipe:\n  - \top: tap\n";
     assert_has_err(read_y(input), ErrorKind::BadDocument);
+}
+
+#[test]
+fn doc_write_literal_args_and_schema_reference_markdown() {
+    let plan = base_plan(vec![stage(Step::CallFunction {
+        name: "f".to_string(),
+        args: vec![(
+            "k".to_string(),
+            CallArg::Literal(Literal::Text("$id".to_string())),
+        )],
+        alias: None,
+        mode: CallMode::PerRow,
+        pure: false,
+        literal_args: true,
+    })]);
+    let json = write_json(&plan).expect("write_json with literal_args");
+    assert!(
+        json.contains(r#""args":{"k":"$id"}"#),
+        "literal_args text must not be wrapped: {json}"
+    );
+    assert!(!json.contains("$text"), "unexpected $text wrapper: {json}");
+    let roundtrip = read_j(&json).expect("round-trip literal_args JSON");
+    assert!(matches!(
+        &roundtrip.plan.pipe[0].step,
+        Step::CallFunction {
+            args,
+            literal_args: true,
+            ..
+        } if matches!(args.as_slice(), [(k, CallArg::Literal(Literal::Text(v)))] if k == "k" && v == "$id")
+    ));
+
+    let md = dql_lang::step_reference_markdown();
+    assert!(
+        md.contains(
+            "## `filter`\n\n- Aliases: `where`\n- Required keys: `where`\n- Optional keys: none\n"
+        ),
+        "filter spec mismatch in markdown"
+    );
+    assert!(
+        md.contains("## `set`\n\n- Aliases: none\n- Required keys: `set`\n- Optional keys: none\n"),
+        "set spec mismatch in markdown"
+    );
+    assert!(
+        md.contains(
+            "## `project`\n\n- Aliases: `select`\n- Required keys: none\n- Optional keys: `select`, `drop`\n"
+        ),
+        "project spec mismatch in markdown"
+    );
+}
+
+#[test]
+fn classic_limit_boundary_and_alias_token_rewriting() {
+    let zero_limit = read_j(r#"{"from":"t","limit":0}"#).expect("limit 0 is valid");
+    assert!(matches!(
+        &zero_limit.plan.pipe[0].step,
+        Step::Limit {
+            n: ParamOr::Value(0),
+        }
+    ));
+    assert_first_err(read_j(r#"{"from":"t","limit":-1}"#), ErrorKind::BadValue);
+
+    let expr_doc = read_j(
+        r#"{
+            "from": "orders",
+            "join": [{"dataset": "users", "alias": "u", "type": "left", "on": {"left": "user_id", "right": "id"}}],
+            "computed": [
+                {"name": "c1", "expr": "\"a\\é\" + u.x"},
+                {"name": "c2", "expr": "\"a\" + u.x"},
+                {"name": "c3", "expr": "foo.u.bar + xu.baz"}
+            ],
+            "groupBy": ["u.", "other.flag"],
+            "aggregate": [{"fn": "COUNT", "as": "c"}],
+            "orderBy": [{"field": "other.flag"}, {"field": "u."}]
+        }"#,
+    )
+    .expect("classic expression and field alias edge cases");
+    assert!(matches!(
+        &expr_doc.plan.pipe[1].step,
+        Step::Compute { target, source: ComputeSource::Expr(e) }
+            if target == "c1" && e.source == "\"a\\é\" + u_x"
+    ));
+    assert!(matches!(
+        &expr_doc.plan.pipe[2].step,
+        Step::Compute { target, source: ComputeSource::Expr(e) }
+            if target == "c2" && e.source == "\"a\" + u_x"
+    ));
+    assert!(matches!(
+        &expr_doc.plan.pipe[3].step,
+        Step::Compute { target, source: ComputeSource::Expr(e) }
+            if target == "c3" && e.source == "foo.u.bar + xu.baz"
+    ));
+    assert!(matches!(
+        &expr_doc.plan.pipe[4].step,
+        Step::Aggregate { keys, .. } if keys == &["u.", "other.flag"]
+    ));
+    assert!(matches!(
+        &expr_doc.plan.pipe[5].step,
+        Step::Sort { by }
+            if matches!(&by[0].target, OrderTarget::Field(f) if f == "other.flag")
+                && matches!(&by[1].target, OrderTarget::Field(f) if f == "u.")
+    ));
+
+    let nested_join_ref = read_j(
+        r#"{
+            "from": "orders",
+            "join": [
+                {"dataset": "users", "alias": "u", "type": "left", "on": {"left": "user_id", "right": "id"}},
+                {"dataset": "vendors", "alias": "v", "type": "left", "on": {"left": "vendor_id", "right": "id"}}
+            ],
+            "select": ["v.u.x", "u.x"]
+        }"#,
+    )
+    .expect("nested dotted join refs should rename both");
+    assert!(
+        matches!(&nested_join_ref.plan.pipe[3].step, Step::Rename { map } if map == &[
+            ("v_u.x".to_string(), "u.x".to_string()),
+            ("u_x".to_string(), "x".to_string()),
+        ]),
+        "unexpected pipe for nested_join_ref: {:?}",
+        nested_join_ref.plan.pipe
+    );
+
+    let non_join_dotted = read_j(
+        r#"{
+            "from": "orders",
+            "join": [{"dataset": "users", "alias": "u", "type": "left", "on": {"left": "user_id", "right": "id"}}],
+            "select": ["u.a.b", "a.b"]
+        }"#,
+    )
+    .expect("non-join dotted field must reserve col name");
+    assert!(
+        !non_join_dotted
+            .plan
+            .pipe
+            .iter()
+            .any(|s| matches!(&s.step, Step::Rename { .. })),
+        "must not emit Rename when dotted base field reserves target: {:?}",
+        non_join_dotted.plan.pipe
+    );
+}
+
+#[test]
+fn json_codec_scalar_control_chars_and_deep_drop() {
+    for bad in [r#"{"a":truX}"#, r#"{"a":falXe}"#, r#"{"a":nulX}"#] {
+        assert_first_err(read_j(bad), ErrorKind::BadDocument);
+    }
+    assert_first_err(read_j(r#"{"a":+1}"#), ErrorKind::BadNumber);
+    assert_first_err(read_j(r#"{"a":.5}"#), ErrorKind::BadNumber);
+
+    let mut plan = base_plan(Vec::new());
+    plan.given
+        .insert("sp".to_string(), Literal::Text("a b\x1fc".to_string()));
+    let json = write_json(&plan).expect("write_json with space and 0x1f");
+    assert!(
+        json.contains(r#""sp":"a b\u001fc""#),
+        "space must stay raw and 0x1f must escape: {json}"
+    );
+    assert!(
+        !json.contains(r"\u0020"),
+        "space must not be escaped: {json}"
+    );
+
+    // Verify iterative Drop handles deep nesting without overflowing a 1 MiB stack.
+    let depth = 20_000usize;
+    let deep = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+    let handle = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || {
+            let limits = DocLimits {
+                max_bytes: 100_000,
+                max_yaml_expanded_bytes: 100_000,
+                max_doc_depth: depth + 1,
+            };
+            assert_first_err(
+                read_json(&deep, &limits, UnknownKeyPolicy::Error),
+                ErrorKind::BadShape,
+            );
+        })
+        .expect("spawn deep drop thread");
+    handle
+        .join()
+        .expect("deep DocValue drop must not overflow stack");
+}
+
+#[test]
+fn doc_read_test_ops_exact_variants() {
+    let doc = read_j(
+        r#"{"mode":"pipe","from":"t","pipe":[{"op":"filter","where":{"and":[
+            {"field":"a","op":"==","value":1},
+            {"field":"a","op":"!=","value":2},
+            {"field":"a","op":">","value":3},
+            {"field":"a","op":">=","value":4},
+            {"field":"a","op":"<","value":5},
+            {"field":"a","op":"<=","value":6},
+            {"field":"s","op":"starts_with","value":"p"},
+            {"field":"s","op":"ends_with","value":"q"},
+            {"field":"s","op":"contains","value":"r"},
+            {"field":"s","op":"istarts_with","value":"s"},
+            {"field":"s","op":"iends_with","value":"t"},
+            {"field":"s","op":"icontains","value":"u"},
+            {"field":"s","op":"like","value":"v%"},
+            {"field":"s","op":"not_like","value":"w%"},
+            {"field":"s","op":"ilike","value":"x%"},
+            {"field":"s","op":"not_ilike","value":"y%"}
+        ]}}]}"#,
+    )
+    .expect("all 16 test operators should parse");
+    let Step::Filter {
+        filter: Condition::And(children),
+    } = &doc.plan.pipe[0].step
+    else {
+        panic!("expected filter with and condition");
+    };
+    let cmp_ops: Vec<CompareOp> = children[..6]
+        .iter()
+        .map(|c| match c {
+            Condition::Test {
+                op: TestOp::Compare(op, _),
+                ..
+            } => *op,
+            other => panic!("expected compare test, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        cmp_ops,
+        vec![
+            CompareOp::Eq,
+            CompareOp::Ne,
+            CompareOp::Gt,
+            CompareOp::Ge,
+            CompareOp::Lt,
+            CompareOp::Le,
+        ]
+    );
+    let text_ops: Vec<TextOp> = children[6..]
+        .iter()
+        .map(|c| match c {
+            Condition::Test {
+                op: TestOp::Text(op, _),
+                ..
+            } => *op,
+            other => panic!("expected text test, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        text_ops,
+        vec![
+            TextOp::StartsWith,
+            TextOp::EndsWith,
+            TextOp::Contains,
+            TextOp::IStartsWith,
+            TextOp::IEndsWith,
+            TextOp::IContains,
+            TextOp::Like,
+            TextOp::NotLike,
+            TextOp::ILike,
+            TextOp::NotILike,
+        ]
+    );
+}
+
+#[test]
+fn doc_read_depth_wrapper_context_and_ident_boundaries() {
+    // parse_param_or_str must reject extra keys and wrong wrapper key.
+    assert_first_err(
+        read_j(
+            r#"{"mode":"pipe","from":"t","pipe":[{"op":"timeBucket","field":"ts","interval":{"$text":"1h","extra":1},"as":"b"}]}"#,
+        ),
+        ErrorKind::BadShape,
+    );
+    assert_first_err(
+        read_j(
+            r#"{"mode":"pipe","from":"t","pipe":[{"op":"timeBucket","field":"ts","interval":{"other":"1h"},"as":"b"}]}"#,
+        ),
+        ErrorKind::BadShape,
+    );
+
+    // Condition depth: 63 nested `not` gives depth 64 (valid); 64 nested `not` or `and` gives 65 (TooDeep).
+    let mut not63 = r#"{"expr":"true"}"#.to_string();
+    for _ in 0..63 {
+        not63 = format!(r#"{{"not":{not63}}}"#);
+    }
+    assert!(
+        read_j(&format!(
+            r#"{{"mode":"pipe","from":"t","pipe":[{{"op":"filter","where":{not63}}}]}}"#
+        ))
+        .is_ok(),
+        "condition depth 64 must pass"
+    );
+    let not64 = format!(r#"{{"not":{not63}}}"#);
+    assert_first_err(
+        read_j(&format!(
+            r#"{{"mode":"pipe","from":"t","pipe":[{{"op":"filter","where":{not64}}}]}}"#
+        )),
+        ErrorKind::TooDeep,
+    );
+    let mut and64 = r#"{"expr":"true"}"#.to_string();
+    for _ in 0..64 {
+        and64 = format!(r#"{{"and":[{and64}]}}"#);
+    }
+    assert_first_err(
+        read_j(&format!(
+            r#"{{"mode":"pipe","from":"t","pipe":[{{"op":"filter","where":{and64}}}]}}"#
+        )),
+        ErrorKind::TooDeep,
+    );
+
+    // Mixed condition forms must fail with BadShape even when unknown keys are ignored.
+    for cond in [
+        r#"{"field":"a","expr":"true"}"#,
+        r#"{"field":"a","op":"==","expr":"true"}"#,
+    ] {
+        let input =
+            format!(r#"{{"mode":"pipe","from":"t","pipe":[{{"op":"filter","where":{cond}}}]}}"#);
+        assert_first_err(
+            read_json(&input, &DocLimits::CRATE, UnknownKeyPolicy::Warn),
+            ErrorKind::BadShape,
+        );
+    }
+
+    // Top-level compound step context must persist into nested pipe errors.
+    let nested_err = read_j(
+        r#"{"mode":"pipe","from":"t","pipe":[{"op":"merge","id":"m1","sources":[{"pipe":[{"op":"bogus"}]}]}]}"#,
+    )
+    .expect_err("nested bogus step should fail");
+    assert_eq!(nested_err[0].kind, ErrorKind::UnknownStep);
+    assert_eq!(nested_err[0].step, Some(0));
+    assert_eq!(nested_err[0].step_id.as_deref(), Some("m1"));
+}
+
+#[test]
+fn doc_read_pipe_depth_window_offset_and_ident_boundaries() {
+    // Pipe depth boundaries for merge (8 valid, 9 TooDeep), except (left/right), and branch (then/else).
+    let mut merge8 = r#"[{"op":"limit","n":1}]"#.to_string();
+    for _ in 0..8 {
+        merge8 = format!(r#"[{{"op":"merge","sources":[{{"pipe":{merge8}}}]}}]"#);
+    }
+    assert!(
+        read_j(&format!(r#"{{"mode":"pipe","from":"t","pipe":{merge8}}}"#)).is_ok(),
+        "pipe depth 8 must pass"
+    );
+    let mut except_left = r#"[{"op":"limit","n":1}]"#.to_string();
+    let mut except_right = r#"[{"op":"limit","n":1}]"#.to_string();
+    let mut branch_then = r#"[{"op":"limit","n":1}]"#.to_string();
+    let mut branch_else = r#"[{"op":"limit","n":1}]"#.to_string();
+    for _ in 0..9 {
+        except_left =
+            format!(r#"[{{"op":"except","left":{{"pipe":{except_left}}},"right":{{"pipe":[]}}}}]"#);
+        except_right = format!(
+            r#"[{{"op":"except","left":{{"pipe":[]}},"right":{{"pipe":{except_right}}}}}]"#
+        );
+        branch_then = format!(r#"[{{"op":"branch","when":"true","then":{branch_then}}}]"#);
+        branch_else = format!(
+            r#"[{{"op":"branch","when":"true","then":[{{"op":"limit","n":1}}],"else":{branch_else}}}]"#
+        );
+    }
+    for deep_pipe in [except_left, except_right, branch_then, branch_else] {
+        assert_first_err(
+            read_j(&format!(
+                r#"{{"mode":"pipe","from":"t","pipe":{deep_pipe}}}"#
+            )),
+            ErrorKind::TooDeep,
+        );
+    }
+
+    // Window offset boundary: 1 valid, 0 invalid.
+    let win_ok =
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"window","fn":"LAG","field":"x","offset":1,"as":"p"}]}"#)
+            .expect("window offset 1 is valid");
+    assert!(matches!(
+        &win_ok.plan.pipe[0].step,
+        Step::Window {
+            offset: Some(ParamOr::Value(1)),
+            ..
+        }
+    ));
+    assert_first_err(
+        read_j(
+            r#"{"mode":"pipe","from":"t","pipe":[{"op":"window","fn":"LAG","field":"x","offset":0,"as":"p"}]}"#,
+        ),
+        ErrorKind::BadValue,
+    );
+
+    // Stage id ident boundary: leading underscore valid, leading digit rejected.
+    let under_id = read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"limit","id":"_a1","n":1}]}"#)
+        .expect("underscore-prefixed stage id is valid");
+    assert_eq!(under_id.plan.pipe[0].id.as_deref(), Some("_a1"));
+    assert_first_err(
+        read_j(r#"{"mode":"pipe","from":"t","pipe":[{"op":"limit","id":"1a","n":1}]}"#),
+        ErrorKind::BadShape,
+    );
+}
+
+#[test]
+fn yaml_codec_scan_doc_markers_and_comments() {
+    // starts_quoted must reject apostrophes inside plain words.
+    let apos = read_y("mode: pipe\nfrom: t\nparameters:\n  a: it's\n  b: 1\npipe: []\n")
+        .expect("apostrophe inside plain word");
+    assert_eq!(
+        apos.plan.given.get("a"),
+        Some(&Literal::Text("it's".to_string()))
+    );
+    assert_eq!(apos.plan.given.get("b"), Some(&Literal::Int(1)));
+
+    // Multiline single-quoted with '' and double-quoted with \" and leading \".
+    let quotes = read_y(
+        "mode: pipe\nfrom: t\nparameters:\n  s: 'a''b\n    c'\n  d: \"a\\\"b\n    c\"\n  e: \"a\n\\\"b\"\npipe: []\n",
+    )
+    .expect("multiline quotes with escapes");
+    assert_eq!(
+        quotes.plan.given.get("s"),
+        Some(&Literal::Text("a'b c".to_string()))
+    );
+    assert_eq!(
+        quotes.plan.given.get("d"),
+        Some(&Literal::Text("a\"b c".to_string()))
+    );
+    assert_eq!(
+        quotes.plan.given.get("e"),
+        Some(&Literal::Text("a \"b".to_string()))
+    );
+
+    // Flow comments: comment with unmatched [, unspaced # in token, column-0 comment in flow.
+    let flow_cmt = read_y(
+        "mode: pipe\nfrom: t\nparameters:\n  a: [1 # [unmatched\n    , 2]\n  b: [x#y]\n  c: [\n# [col0\n    3]\npipe: []\n",
+    )
+    .expect("flow comments edge cases");
+    assert_eq!(
+        flow_cmt.plan.given.get("a"),
+        Some(&Literal::List(vec![Literal::Int(1), Literal::Int(2)]))
+    );
+    assert_eq!(
+        flow_cmt.plan.given.get("b"),
+        Some(&Literal::List(vec![Literal::Text("x#y".to_string())]))
+    );
+    assert_eq!(
+        flow_cmt.plan.given.get("c"),
+        Some(&Literal::List(vec![Literal::Int(3)]))
+    );
+
+    // Document start markers: multi-doc rejections and inline content after spaced ---.
+    assert_first_err(read_y("from: t\n---\nfrom: u\n"), ErrorKind::BadDocument);
+    assert_first_err(read_y("---\n---\n"), ErrorKind::BadDocument);
+    let inline_start =
+        read_y("# lead\n---   mode: pipe\nfrom: t\npipe: []\n").expect("inline doc start");
+    assert!(matches!(&inline_start.plan.head, Head::Source(Source::Dataset(n)) if n == "t"));
+
+    // Leading blank line in preprocess_lines.
+    let lead_blank = read_y("\nfrom: t\n").expect("leading blank line");
+    assert!(matches!(&lead_blank.plan.head, Head::Source(Source::Dataset(n)) if n == "t"));
+
+    // Block scalar indent == parent_indent comment, tab-blank line, and empty-line stripping.
+    let bs = read_y(
+        "mode: pipe\nfrom: t\nparameters:\n  a: |\n    hi\n\t \n    there\n  # sibling comment\n  b: 1\n  c: |+\n   \n  d: |+\n      \npipe: []\n",
+    )
+    .expect("block scalar whitespace and sibling comment");
+    assert_eq!(
+        bs.plan.given.get("a"),
+        Some(&Literal::Text("hi\n\t \nthere\n".to_string()))
+    );
+    assert_eq!(bs.plan.given.get("b"), Some(&Literal::Int(1)));
+    assert_eq!(
+        bs.plan.given.get("c"),
+        Some(&Literal::Text("\n".to_string()))
+    );
+    assert_eq!(
+        bs.plan.given.get("d"),
+        Some(&Literal::Text("   \n".to_string()))
+    );
+
+    // Tab-only blank line less indented than block scalar content keeps scalar alive.
+    let tab_mid =
+        read_y("mode: pipe\nfrom: t\nparameters:\n  a: |\n    hi\n  \t \n    there\npipe: []\n")
+            .expect("less-indented tab-blank line inside block scalar");
+    assert_eq!(
+        tab_mid.plan.given.get("a"),
+        Some(&Literal::Text("hi\n\t \nthere\n".to_string()))
+    );
+}
+
+#[test]
+fn yaml_codec_block_header_detection_and_inline_comments() {
+    // Quoted keys/values, escapes, anchors, colons, dashes, and pipes for header detection.
+    let doc = read_y(
+        "mode: pipe\nfrom: t\nparameters:\n  'a': |\n    # c1\n  'abc'' ': |\n    # c1b\n  'x'' : |': 1\n  # after_sq\n  \"abc\\\"\": |\n    # c2\n  \"abc\\\" \": |\n    # c2b\n  qskip: w \"x: &y\" - |\n  # after_qskip\n  it's: |\n    # c3\n  anc: &h |\n    # c4\n  qanc: foo&x:' : |'\n  # after_qanc\n  nospace: x:b|\n  # after_ns\n  spaced:   |\n    # c5\n  neg_pipe: foo- |\n  # after_np\n  bad_pipe: -|\n  # after_bp\n  mid_pipe: foo|\n  # after_mp\n  seq:\n    - -   |\n        # c6\n    - |\n      # c7\n  sq_cmt: 'x'' # keep'\n  sq_drop: 'x''y' # drop\n  dq_cmt: \"x\\\" # keep\"\n  dq_drop: \"abc\\\"d\" # drop\npipe: []\n",
+    )
+    .expect("block scalar header detection and inline comments");
+    assert_eq!(
+        doc.plan.given.get("a"),
+        Some(&Literal::Text("# c1\n".to_string()))
+    );
+    assert_eq!(
+        doc.plan.given.get("abc' "),
+        Some(&Literal::Text("# c1b\n".to_string()))
+    );
+    assert_eq!(doc.plan.given.get("x' : |"), Some(&Literal::Int(1)));
+    assert_eq!(
+        doc.plan.given.get("abc\""),
+        Some(&Literal::Text("# c2\n".to_string()))
+    );
+    assert_eq!(
+        doc.plan.given.get("abc\" "),
+        Some(&Literal::Text("# c2b\n".to_string()))
+    );
+    assert_eq!(
+        doc.plan.given.get("qskip"),
+        Some(&Literal::Text("w \"x: &y\" - |".to_string()))
+    );
+    assert_eq!(
+        doc.plan.given.get("it's"),
+        Some(&Literal::Text("# c3\n".to_string()))
+    );
+    assert_eq!(
+        doc.plan.given.get("anc"),
+        Some(&Literal::Text("# c4\n".to_string()))
+    );
+    assert_eq!(
+        doc.plan.given.get("qanc"),
+        Some(&Literal::Text("foo&x:' : |'".to_string()))
+    );
+    assert_eq!(
+        doc.plan.given.get("nospace"),
+        Some(&Literal::Text("x:b|".to_string()))
+    );
+    assert_eq!(
+        doc.plan.given.get("spaced"),
+        Some(&Literal::Text("# c5\n".to_string()))
+    );
+    assert_eq!(
+        doc.plan.given.get("neg_pipe"),
+        Some(&Literal::Text("foo- |".to_string()))
+    );
+    assert_eq!(
+        doc.plan.given.get("bad_pipe"),
+        Some(&Literal::Text("-|".to_string()))
+    );
+    assert_eq!(
+        doc.plan.given.get("mid_pipe"),
+        Some(&Literal::Text("foo|".to_string()))
+    );
+    assert_eq!(
+        doc.plan.given.get("seq"),
+        Some(&Literal::List(vec![
+            Literal::List(vec![Literal::Text("# c6\n".to_string())]),
+            Literal::Text("# c7\n".to_string()),
+        ]))
+    );
+    assert_eq!(
+        doc.plan.given.get("sq_cmt"),
+        Some(&Literal::Text("x' # keep".to_string()))
+    );
+    assert_eq!(
+        doc.plan.given.get("sq_drop"),
+        Some(&Literal::Text("x'y".to_string()))
+    );
+    assert_eq!(
+        doc.plan.given.get("dq_cmt"),
+        Some(&Literal::Text("x\" # keep".to_string()))
+    );
+    assert_eq!(
+        doc.plan.given.get("dq_drop"),
+        Some(&Literal::Text("abc\"d".to_string()))
+    );
+
+    // Invalid two-char block scalar header suffixes.
+    assert_first_err(read_y("a: |-0\n  hi\n"), ErrorKind::BadDocument);
+    assert_first_err(read_y("a: |20\n  hi\n"), ErrorKind::BadDocument);
+}
+
+#[test]
+fn yaml_codec_folding_floats_flow_and_split_mapping() {
+    // Bare LF blank line folding, escaped \n before real LF, float edge cases, anchor + # comment.
+    let doc = read_y(
+        "mode: pipe\nfrom: t\nparameters:\n  lf: \"a\n\n    b\"\n  en: \"a\\n\n    b\"\n  f: .5\n  nf: 1.2x\n  hash_item: [1,#x, 2]\n  anc_hash: [&x # cmt\n    1]\n  anc_ref: [1, 2, 3, &y 4, *y]\n  k 'x'' : y': 1\n  k 'y': 2\n  k \"abc\\\" : y\": 3\n  k \"z\": 4\n  k [1]: 5\n  it's: 6\npipe: []\n",
+    )
+    .expect("folding, floats, flow, and split mapping edge cases");
+    assert_eq!(
+        doc.plan.given.get("lf"),
+        Some(&Literal::Text("a\nb".to_string()))
+    );
+    assert_eq!(
+        doc.plan.given.get("en"),
+        Some(&Literal::Text("a\n b".to_string()))
+    );
+    assert_eq!(doc.plan.given.get("f"), Some(&Literal::Float(0.5)));
+    assert_eq!(
+        doc.plan.given.get("nf"),
+        Some(&Literal::Text("1.2x".to_string()))
+    );
+    assert_eq!(
+        doc.plan.given.get("hash_item"),
+        Some(&Literal::List(vec![
+            Literal::Int(1),
+            Literal::Text("#x".to_string()),
+            Literal::Int(2),
+        ]))
+    );
+    assert_eq!(
+        doc.plan.given.get("anc_hash"),
+        Some(&Literal::List(vec![Literal::Text(
+            "# cmt\n    1".to_string()
+        )]))
+    );
+    assert_eq!(
+        doc.plan.given.get("anc_ref"),
+        Some(&Literal::List(vec![
+            Literal::Int(1),
+            Literal::Int(2),
+            Literal::Int(3),
+            Literal::Int(4),
+            Literal::Int(4),
+        ]))
+    );
+    assert_eq!(doc.plan.given.get("k 'x'' : y'"), Some(&Literal::Int(1)));
+    assert_eq!(doc.plan.given.get("k 'y'"), Some(&Literal::Int(2)));
+    assert_eq!(
+        doc.plan.given.get("k \"abc\\\" : y\""),
+        Some(&Literal::Int(3))
+    );
+    assert_eq!(doc.plan.given.get("k \"z\""), Some(&Literal::Int(4)));
+    assert_eq!(doc.plan.given.get("k [1]"), Some(&Literal::Int(5)));
+    assert_eq!(doc.plan.given.get("it's"), Some(&Literal::Int(6)));
+
+    // Unterminated flow comment at EOF exercises skip_flow_ws loop bound.
+    assert_first_err(read_y("a: [1, # cmt"), ErrorKind::BadDocument);
+}
+
+#[test]
+fn yaml_codec_depth_blocks_limits_and_writer() {
+    // Flow nesting depth limit with non-zero base_depth; assert empty pointer so parser (not expander) rejects.
+    let d2 = DocLimits {
+        max_bytes: 4096,
+        max_yaml_expanded_bytes: 4096,
+        max_doc_depth: 2,
+    };
+    let d3 = DocLimits {
+        max_bytes: 4096,
+        max_yaml_expanded_bytes: 4096,
+        max_doc_depth: 3,
+    };
+    for (input, limits) in [
+        ("a:\n  b: [1]\n", &d2),
+        ("a:\n  b: {x: 1}\n", &d2),
+        ("a:\n  b:\n    - [1]\n", &d3),
+        ("a:\n  b:\n    c: [1]\n", &d3),
+    ] {
+        let errs = read_yaml(input, limits, UnknownKeyPolicy::Error).expect_err("expected TooDeep");
+        assert_eq!(errs[0].kind, ErrorKind::TooDeep, "input: {input:?}");
+        assert_eq!(
+            errs[0].at,
+            Some(dql_lang::Place::Pointer(String::new())),
+            "TooDeep must come from block/flow parser, not expander, for {input:?}"
+        );
+    }
+
+    // Nested sequence dash after scalar item rejected; seq map/anchor/indent edge cases.
+    assert_first_err(
+        read_y("parameters:\n  s:\n    - 1\n      - 2\n"),
+        ErrorKind::BadDocument,
+    );
+    assert_first_err(
+        read_y("mode: pipe\nfrom: t\nparameters:\n  s:\n    - &anc hi\n      sub: 1\npipe: []\n"),
+        ErrorKind::BadDocument,
+    );
+    let blocks = read_y(
+        "mode: pipe\nfrom: t\nparameters:\n  s:\n    -   a: 1\n        b: 2\n  nest:\n    - &anc - 1\n           - 2\n  null_anc:\n    - &na\n    - 2\n  bare_seq:\n  -\n    1\n  empty_map_key:\n  after_empty: 1\npipe: []\n",
+    )
+    .expect("block sequence and map entry edge cases");
+    let mut ab = BTreeMap::new();
+    ab.insert("a".to_string(), Literal::Int(1));
+    ab.insert("b".to_string(), Literal::Int(2));
+    assert_eq!(
+        blocks.plan.given.get("s"),
+        Some(&Literal::List(vec![Literal::Object(ab)]))
+    );
+    assert_eq!(
+        blocks.plan.given.get("nest"),
+        Some(&Literal::List(vec![Literal::List(vec![
+            Literal::Int(1),
+            Literal::Int(2),
+        ])]))
+    );
+    assert_eq!(
+        blocks.plan.given.get("null_anc"),
+        Some(&Literal::List(vec![Literal::Null, Literal::Int(2)]))
+    );
+    assert_eq!(
+        blocks.plan.given.get("bare_seq"),
+        Some(&Literal::List(vec![Literal::Int(1)]))
+    );
+    assert_eq!(blocks.plan.given.get("empty_map_key"), Some(&Literal::Null));
+    assert_eq!(blocks.plan.given.get("after_empty"), Some(&Literal::Int(1)));
+}
+
+#[test]
+fn yaml_codec_exact_limits_and_writer_quoting() {
+    // Exact byte and expanded-byte limits pass at limit and fail at limit - 1.
+    let exact = DocLimits {
+        max_bytes: 8,
+        max_yaml_expanded_bytes: 13,
+        max_doc_depth: 128,
+    };
+    assert!(read_yaml("from: t\n", &exact, UnknownKeyPolicy::Error).is_ok());
+    let short_raw = DocLimits {
+        max_bytes: 7,
+        max_yaml_expanded_bytes: 13,
+        max_doc_depth: 128,
+    };
+    assert_first_err(
+        read_yaml("from: t\n", &short_raw, UnknownKeyPolicy::Error),
+        ErrorKind::SourceTooLong,
+    );
+    let short_exp = DocLimits {
+        max_bytes: 8,
+        max_yaml_expanded_bytes: 12,
+        max_doc_depth: 128,
+    };
+    assert_first_err(
+        read_yaml("from: t\n", &short_exp, UnknownKeyPolicy::Error),
+        ErrorKind::SourceTooLong,
+    );
+
+    // YAML writer quoting (empty, leading ws, trailing ws), list indentation, empty/non-empty object in list.
+    let mut plan = base_plan(vec![stage(Step::Limit {
+        n: ParamOr::Value(1),
+    })]);
+    plan.given
+        .insert("empty".to_string(), Literal::Text(String::new()));
+    plan.given
+        .insert("lead".to_string(), Literal::Text(" a".to_string()));
+    plan.given
+        .insert("trail".to_string(), Literal::Text("a ".to_string()));
+    let mut non_empty = BTreeMap::new();
+    non_empty.insert("k".to_string(), Literal::Int(1));
+    plan.given.insert(
+        "objs".to_string(),
+        Literal::List(vec![
+            Literal::Object(BTreeMap::new()),
+            Literal::Object(non_empty),
+        ]),
+    );
+    let yaml = write_yaml(&plan).expect("write_yaml quoting and list objects");
+    assert!(yaml.contains("empty: \"\"\n"), "unexpected yaml:\n{yaml}");
+    assert!(yaml.contains("lead: \" a\"\n"), "unexpected yaml:\n{yaml}");
+    assert!(yaml.contains("trail: \"a \"\n"), "unexpected yaml:\n{yaml}");
+    assert!(yaml.contains("pipe:\n  - "), "unexpected yaml:\n{yaml}");
+    assert!(
+        yaml.contains("  objs:\n    - {}\n    - k: 1\n"),
+        "unexpected yaml:\n{yaml}"
+    );
 }
