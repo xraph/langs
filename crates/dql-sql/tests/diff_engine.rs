@@ -2928,3 +2928,145 @@ fn redact_query_snippet_join_on_then_where_preserves_column_name() {
         "source asset | join inner other on id == id and owner == <redacted>"
     );
 }
+
+#[test]
+fn classify_diff_r2_m1_does_not_classify_missing_go_rows_as_q1() {
+    let ok = matched_diff();
+    let bad = mismatched_diff();
+    let rows_a = vec![obj(vec![("id", JsonValue::Int(1))])];
+    let plan = parse_plan("source asset | where a != 1");
+    let rust_ok = rust_with_plan(plan.clone(), Some(rust_run_ok(rows_a.clone())));
+
+    let go_mem_failed = go_with_runs(
+        Some(GoRunResult {
+            ok: false,
+            rows: None,
+            columns: None,
+            error: Some(GoError {
+                kind: "host_failed".into(),
+                at: None,
+                message: Some("boom".into()),
+            }),
+        }),
+        Some(run_ok(rows_a.clone())),
+    );
+    assert_eq!(
+        classify_diff(
+            Some(&plan),
+            true,
+            Some(true),
+            &go_mem_failed,
+            &rust_ok,
+            Some(&bad),
+            Some(&ok)
+        ),
+        DiffKind::Unexpected
+    );
+
+    // Symmetric case: go.through_sql failed with rows = None while go.in_memory has rows.
+    let go_sql_failed = go_with_runs(
+        Some(run_ok(rows_a)),
+        Some(GoRunResult {
+            ok: false,
+            rows: None,
+            columns: None,
+            error: Some(GoError {
+                kind: "host_failed".into(),
+                at: None,
+                message: Some("boom".into()),
+            }),
+        }),
+    );
+    assert_eq!(
+        classify_diff(
+            Some(&plan),
+            true,
+            Some(true),
+            &go_sql_failed,
+            &rust_ok,
+            Some(&bad),
+            Some(&ok)
+        ),
+        DiffKind::Unexpected
+    );
+    assert_eq!(
+        classify_diff(
+            Some(&plan),
+            true,
+            Some(true),
+            &go_sql_failed,
+            &rust_ok,
+            Some(&ok),
+            Some(&bad)
+        ),
+        DiffKind::Unexpected
+    );
+}
+
+#[test]
+fn redact_query_snippet_r2_m2_keywords_extended_words_lists_between_given_and_durations() {
+    let cases = [
+        (
+            "source asset | where name LIKE SECRET_UPPER_LIKE",
+            "source asset | where name LIKE <redacted>",
+        ),
+        (
+            "source asset | where name CONTAINS SECRET_UPPER_CONTAINS",
+            "source asset | where name CONTAINS <redacted>",
+        ),
+        (
+            "source asset | join inner other on id == other_id WHERE owner == SECRET_UPPER_WHERE",
+            "source asset | join inner other on id == other_id WHERE owner == <redacted>",
+        ),
+        (
+            "source asset | where owner == alice.secret",
+            "source asset | where owner == <redacted>",
+        ),
+        (
+            "source asset | where key == org:SECRET_TOKEN",
+            "source asset | where key == <redacted>",
+        ),
+        (
+            "source asset | where owner == élève",
+            "source asset | where owner == <redacted>",
+        ),
+        (
+            "source asset | where owner in (SECRET_A, SECRET_B)",
+            "source asset | where owner in (<redacted>, <redacted>)",
+        ),
+        (
+            "source asset | where owner not_in ($p, SECRET_B, true, 's')",
+            "source asset | where owner not_in ($p, <redacted>, true, '<redacted>')",
+        ),
+        (
+            "source asset | where (owner == SECRET_PAREN)",
+            "source asset | where (owner == <redacted>)",
+        ),
+        (
+            "source asset | where x between SECRET_LO and SECRET_HI",
+            "source asset | where x between <redacted> and <redacted>",
+        ),
+        (
+            "source asset | where x between 'a' and 'b'",
+            "source asset | where x between '<redacted>' and '<redacted>'",
+        ),
+        (
+            "source asset | where x between 1 and 2",
+            "source asset | where x between <redacted> and <redacted>",
+        ),
+        ("given token = SECRET_GIVEN", "given token = <redacted>"),
+        (
+            "given a = SECRET_1, b = SECRET_2 | source asset | where owner == SECRET_3",
+            "given a = <redacted>, b = <redacted> | source asset | where owner == <redacted>",
+        ),
+        ("10ms", "10ms"),
+        ("9999s", "9999s"),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(
+            redact_query_snippet(input),
+            expected,
+            "unexpected redaction for {input:?}"
+        );
+    }
+}
