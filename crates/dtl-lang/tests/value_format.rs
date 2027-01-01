@@ -1941,6 +1941,26 @@ fn mutation_kills_format() {
         format_value(&arr(vec![s("x"), Value::DateTime(utc_whole)]), 30),
         RuntimeErrorKind::LimitSize,
     );
+
+    let f = FunctionRef::allocate(0, 0);
+    assert_err_kind(
+        format_value(
+            &arr(vec![
+                s("ab"),
+                arr(vec![Value::Function(f), Value::Function(f)]),
+            ]),
+            6,
+        ),
+        RuntimeErrorKind::LimitSize,
+    );
+    assert_eq!(
+        format_value(&arr(vec![s("ab"), arr(vec![s(""), s("")])]), 8).expect("min array fit"),
+        "[ab [ ]]"
+    );
+    assert_err_kind(
+        format_value(&arr(vec![s("ab"), obj(vec![("a", Value::Function(f))])]), 9),
+        RuntimeErrorKind::LimitSize,
+    );
 }
 
 #[test]
