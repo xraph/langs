@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use dql_lang::{
-    Condition, DocLimits, Literal, Operand, OrderTarget, ParamOr, Plan, ProjectSpec, SelectItem,
-    Step, TestOp, TextOp, UnknownKeyPolicy, WarningKind, read_json, write_json,
+    CompareOp, Condition, DocLimits, InList, Literal, Operand, OrderTarget, ParamOr, Plan,
+    ProjectSpec, SelectItem, Step, TestOp, TextOp, UnknownKeyPolicy, WarningKind, read_json,
+    write_json,
 };
 
 /// Default relative float tolerance matching `spec/dql.md` and brief `2.17`.
@@ -48,6 +49,33 @@ pub enum JsonValue {
     Array(Vec<JsonValue>),
     /// Key-sorted JSON object.
     Object(BTreeMap<String, JsonValue>),
+}
+
+impl Drop for JsonValue {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        drain_json_children(self, &mut stack);
+        while let Some(mut val) = stack.pop() {
+            drain_json_children(&mut val, &mut stack);
+        }
+    }
+}
+
+fn drain_json_children(val: &mut JsonValue, stack: &mut Vec<JsonValue>) {
+    match val {
+        JsonValue::Array(items) => stack.append(items),
+        JsonValue::Object(map) => {
+            let taken = std::mem::take(map);
+            for (_, child) in taken {
+                stack.push(child);
+            }
+        }
+        JsonValue::Null
+        | JsonValue::Bool(_)
+        | JsonValue::Int(_)
+        | JsonValue::Float(_)
+        | JsonValue::String(_) => {}
+    }
 }
 
 /// Error payload carried by a Go oracle response.
@@ -142,6 +170,7 @@ pub struct QueryInput {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DiffOptions {
     /// Scrub `params`, `given`, `tenant`, row cell values, Go error messages, and query literals (`Q43`).
+    /// Scalar values are scrubbed while field, parameter, and object keys remain visible.
     pub redact_values: bool,
     /// Relative float tolerance (default `1e-9`).
     pub float_tolerance: f64,
@@ -577,6 +606,18 @@ fn write_json_str(out: &mut String, s: &str) {
 }
 
 fn format_json_float(out: &mut String, num: f64) {
+    if num.is_nan() {
+        out.push_str(r#"{"$float":"NaN"}"#);
+        return;
+    }
+    if num.is_infinite() {
+        out.push_str(if num.is_sign_negative() {
+            r#"{"$float":"-Infinity"}"#
+        } else {
+            r#"{"$float":"Infinity"}"#
+        });
+        return;
+    }
     if num == 0.0 && num.is_sign_negative() {
         out.push_str("-0.0");
         return;
@@ -648,6 +689,30 @@ pub fn format_json(value: &JsonValue) -> String {
     format_from_stack(vec![FmtItem::Value(value)])
 }
 
+fn take_string(mut val: JsonValue) -> Option<String> {
+    if let JsonValue::String(s) = &mut val {
+        Some(std::mem::take(s))
+    } else {
+        None
+    }
+}
+
+fn take_array(mut val: JsonValue) -> Option<Vec<JsonValue>> {
+    if let JsonValue::Array(items) = &mut val {
+        Some(std::mem::take(items))
+    } else {
+        None
+    }
+}
+
+fn take_object(mut val: JsonValue) -> Option<BTreeMap<String, JsonValue>> {
+    if let JsonValue::Object(map) = &mut val {
+        Some(std::mem::take(map))
+    } else {
+        None
+    }
+}
+
 fn take_required(map: &mut BTreeMap<String, JsonValue>, key: &str) -> Result<JsonValue, DiffError> {
     map.remove(key)
         .ok_or_else(|| diff_err("missing required field in Go response"))
@@ -663,8 +728,7 @@ fn expect_bool(val: &JsonValue, msg: &'static str) -> Result<bool, DiffError> {
 fn expect_opt_string(val: JsonValue, msg: &'static str) -> Result<Option<String>, DiffError> {
     match val {
         JsonValue::Null => Ok(None),
-        JsonValue::String(s) => Ok(Some(s)),
-        _ => Err(diff_err(msg)),
+        other => take_string(other).map(Some).ok_or_else(|| diff_err(msg)),
     }
 }
 
@@ -674,8 +738,7 @@ fn expect_opt_object(
 ) -> Result<Option<BTreeMap<String, JsonValue>>, DiffError> {
     match val {
         JsonValue::Null => Ok(None),
-        JsonValue::Object(m) => Ok(Some(m)),
-        _ => Err(diff_err(msg)),
+        other => take_object(other).map(Some).ok_or_else(|| diff_err(msg)),
     }
 }
 
@@ -690,11 +753,13 @@ fn parse_opt_string(
 }
 
 fn parse_go_error(mut map: BTreeMap<String, JsonValue>) -> Result<GoError, DiffError> {
-    let JsonValue::String(kind) = take_required(&mut map, "kind")? else {
-        return Err(diff_err("expected string kind in Go error"));
-    };
+    let kind = take_string(take_required(&mut map, "kind")?)
+        .ok_or_else(|| diff_err("expected string kind in Go error"))?;
     let at = parse_opt_string(&mut map, "at")?;
     let message = parse_opt_string(&mut map, "message")?;
+    if !map.is_empty() {
+        return Err(diff_err("unexpected field in Go error"));
+    }
     Ok(GoError { kind, at, message })
 }
 
@@ -705,31 +770,33 @@ fn parse_go_run_result(mut map: BTreeMap<String, JsonValue>) -> Result<GoRunResu
     )?;
     let rows = match take_required(&mut map, "rows")? {
         JsonValue::Null => None,
-        JsonValue::Array(items) => {
+        other => {
+            let items = take_array(other)
+                .ok_or_else(|| diff_err("expected array or null rows in Go run result"))?;
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                let JsonValue::Object(row) = item else {
-                    return Err(diff_err("expected object row in Go run result"));
-                };
-                out.push(row);
+                out.push(
+                    take_object(item)
+                        .ok_or_else(|| diff_err("expected object row in Go run result"))?,
+                );
             }
             Some(out)
         }
-        _ => return Err(diff_err("expected array or null rows in Go run result")),
     };
     let columns = match take_required(&mut map, "columns")? {
         JsonValue::Null => None,
-        JsonValue::Array(items) => {
+        other => {
+            let items = take_array(other)
+                .ok_or_else(|| diff_err("expected array or null columns in Go run result"))?;
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                let JsonValue::String(col) = item else {
-                    return Err(diff_err("expected string column in Go run result"));
-                };
-                out.push(col);
+                out.push(
+                    take_string(item)
+                        .ok_or_else(|| diff_err("expected string column in Go run result"))?,
+                );
             }
             Some(out)
         }
-        _ => return Err(diff_err("expected array or null columns in Go run result")),
     };
     let error = expect_opt_object(
         take_required(&mut map, "error")?,
@@ -737,6 +804,9 @@ fn parse_go_run_result(mut map: BTreeMap<String, JsonValue>) -> Result<GoRunResu
     )?
     .map(parse_go_error)
     .transpose()?;
+    if !map.is_empty() {
+        return Err(diff_err("unexpected field in Go run result"));
+    }
     Ok(GoRunResult {
         ok,
         rows,
@@ -747,9 +817,8 @@ fn parse_go_run_result(mut map: BTreeMap<String, JsonValue>) -> Result<GoRunResu
 
 /// Parses and strictly validates one `schema_version: 1` Go oracle response JSONL line.
 pub fn parse_go_response_line(line: &str) -> Result<GoResponse, DiffError> {
-    let JsonValue::Object(mut map) = parse_json(line, MAX_JSON_DEPTH)? else {
-        return Err(diff_err("expected JSON object for Go response line"));
-    };
+    let mut map = take_object(parse_json(line, MAX_JSON_DEPTH)?)
+        .ok_or_else(|| diff_err("expected JSON object for Go response line"))?;
     if take_required(&mut map, "schema_version")? != JsonValue::Int(1) {
         return Err(diff_err("expected schema_version 1"));
     }
@@ -771,17 +840,19 @@ pub fn parse_go_response_line(line: &str) -> Result<GoResponse, DiffError> {
     )?
     .map(parse_go_error)
     .transpose()?;
-    let JsonValue::Array(raw_warnings) = take_required(&mut map, "warnings")? else {
-        return Err(diff_err("expected array warnings in Go response"));
-    };
+    let raw_warnings = take_array(take_required(&mut map, "warnings")?)
+        .ok_or_else(|| diff_err("expected array warnings in Go response"))?;
     let mut warnings = Vec::with_capacity(raw_warnings.len());
-    for item in raw_warnings {
-        match item {
-            JsonValue::String(s) => warnings.push(s),
-            JsonValue::Object(mut wm) => {
-                let Some(JsonValue::String(kind)) = wm.remove("kind") else {
+    for mut item in raw_warnings {
+        match &mut item {
+            JsonValue::String(s) => warnings.push(std::mem::take(s)),
+            JsonValue::Object(wm) => {
+                let Some(kind) = wm.remove("kind").and_then(take_string) else {
                     return Err(diff_err("expected string kind in Go warning object"));
                 };
+                if !wm.is_empty() {
+                    return Err(diff_err("unexpected field in Go warning object"));
+                }
                 warnings.push(kind);
             }
             _ => return Err(diff_err("expected string or object in Go warnings")),
@@ -1029,7 +1100,9 @@ fn objects_equal(
                     (JsonValue::Bool(x), JsonValue::Bool(y)) if x == y => {}
                     (JsonValue::Int(x), JsonValue::Int(y)) if x == y => {}
                     (JsonValue::Float(x), JsonValue::Float(y))
-                        if (x - y).abs() <= tol * 1.0_f64.max(x.abs()).max(y.abs()) => {}
+                        if tol.is_finite()
+                            && tol >= 0.0
+                            && (x - y).abs() <= tol * 1.0_f64.max(x.abs()).max(y.abs()) => {}
                     (JsonValue::String(x), JsonValue::String(y)) if x == y => {}
                     (JsonValue::Array(xs), JsonValue::Array(ys)) if xs.len() == ys.len() => {
                         for (xv, yv) in xs.iter().zip(ys.iter()) {
@@ -1048,6 +1121,164 @@ fn objects_equal(
     true
 }
 
+fn matched_row_diff() -> RowDiff {
+    RowDiff {
+        matched: true,
+        first_mismatch: None,
+        reason: None,
+        expected_sample: None,
+        actual_sample: None,
+    }
+}
+
+fn unmatched_diff(
+    first_mismatch: Option<usize>,
+    reason: &'static str,
+    expected_sample: Option<BTreeMap<String, JsonValue>>,
+    actual_sample: Option<BTreeMap<String, JsonValue>>,
+) -> RowDiff {
+    RowDiff {
+        matched: false,
+        first_mismatch,
+        reason: Some(reason.to_string()),
+        expected_sample,
+        actual_sample,
+    }
+}
+
+enum SkelItem<'a> {
+    Val(&'a JsonValue),
+    Obj(&'a BTreeMap<String, JsonValue>),
+    Raw(&'static str),
+    Key(&'a str),
+}
+
+fn row_skeleton(row: &BTreeMap<String, JsonValue>) -> String {
+    let mut out = String::new();
+    let mut stack = vec![SkelItem::Obj(row)];
+    while let Some(item) = stack.pop() {
+        match item {
+            SkelItem::Raw(s) => out.push_str(s),
+            SkelItem::Key(k) => {
+                write_json_str(&mut out, k);
+                out.push(':');
+            }
+            SkelItem::Obj(map) => {
+                out.push('{');
+                stack.push(SkelItem::Raw("}"));
+                let non_null: Vec<(&String, &JsonValue)> = map
+                    .iter()
+                    .filter(|(_, v)| !matches!(v, JsonValue::Null))
+                    .collect();
+                for (idx, (k, child)) in non_null.into_iter().enumerate().rev() {
+                    stack.push(SkelItem::Val(child));
+                    stack.push(SkelItem::Key(k.as_str()));
+                    if idx > 0 {
+                        stack.push(SkelItem::Raw(","));
+                    }
+                }
+            }
+            SkelItem::Val(val) => match classify_tag(val) {
+                TagScalar::Int(Some(x)) => {
+                    let _ = write!(out, "$i:{x}");
+                }
+                TagScalar::Float(Some(SpecialFloat::Nan)) => out.push_str("$sf:NaN"),
+                TagScalar::Float(Some(SpecialFloat::PosInf)) => out.push_str("$sf:Inf"),
+                TagScalar::Float(Some(SpecialFloat::NegInf)) => out.push_str("$sf:-Inf"),
+                TagScalar::DateTime(Some((secs, nanos))) => {
+                    let _ = write!(out, "$dt:{secs}.{nanos}");
+                }
+                TagScalar::Int(None) | TagScalar::Float(None) | TagScalar::DateTime(None) => {
+                    out.push_str("$bad");
+                }
+                TagScalar::NotTagged => match val {
+                    JsonValue::Null => out.push('n'),
+                    JsonValue::Bool(true) => out.push_str("b:t"),
+                    JsonValue::Bool(false) => out.push_str("b:f"),
+                    JsonValue::Int(x) => {
+                        let _ = write!(out, "$i:{x}");
+                    }
+                    JsonValue::Float(_) => out.push_str("$flt"),
+                    JsonValue::String(s) => write_json_str(&mut out, s),
+                    JsonValue::Array(items) => {
+                        out.push('[');
+                        stack.push(SkelItem::Raw("]"));
+                        for (idx, child) in items.iter().enumerate().rev() {
+                            stack.push(SkelItem::Val(child));
+                            if idx > 0 {
+                                stack.push(SkelItem::Raw(","));
+                            }
+                        }
+                    }
+                    JsonValue::Object(map) => stack.push(SkelItem::Obj(map)),
+                },
+            },
+        }
+    }
+    out
+}
+
+fn try_augment(u_start: usize, adj: &[Vec<usize>], match_right: &mut [Option<usize>]) -> bool {
+    let mut parent_right: Vec<Option<usize>> = vec![None; match_right.len()];
+    let mut parent_left: Vec<Option<usize>> = vec![None; adj.len()];
+    let mut visited = vec![false; match_right.len()];
+    let mut stack = vec![u_start];
+    while let Some(u) = stack.pop() {
+        for &v in &adj[u] {
+            if visited[v] {
+                continue;
+            }
+            visited[v] = true;
+            parent_right[v] = Some(u);
+            match match_right[v] {
+                None => {
+                    let mut cur_v = Some(v);
+                    while let Some(rv) = cur_v {
+                        let lu = parent_right[rv];
+                        match_right[rv] = lu;
+                        cur_v = lu.and_then(|idx| parent_left[idx]);
+                    }
+                    return true;
+                }
+                Some(next_u) => {
+                    parent_left[next_u] = Some(v);
+                    stack.push(next_u);
+                }
+            }
+        }
+    }
+    false
+}
+
+fn kuhn_match_bucket(
+    exp_indices: &[usize],
+    act_indices: &[usize],
+    expected: &[BTreeMap<String, JsonValue>],
+    actual: &[BTreeMap<String, JsonValue>],
+    tol: f64,
+) -> Option<(usize, Option<BTreeMap<String, JsonValue>>)> {
+    let n = exp_indices.len();
+    let mut adj = vec![Vec::new(); n];
+    for (u, &ei) in exp_indices.iter().enumerate() {
+        for (v, &ai) in act_indices.iter().enumerate() {
+            if objects_equal(&expected[ei], &actual[ai], tol) {
+                adj[u].push(v);
+            }
+        }
+    }
+    let mut match_right: Vec<Option<usize>> = vec![None; n];
+    for (u, &ei) in exp_indices.iter().enumerate() {
+        if !try_augment(u, &adj, &mut match_right) {
+            let fallback = match_right
+                .iter()
+                .position(Option::is_none)
+                .map(|rv| actual[act_indices[rv]].clone());
+            return Some((ei, fallback));
+        }
+    }
+    None
+}
+
 /// Compares two row lists using `spec/dql.md` tagged JSON and tolerance rules:
 /// missing key == `null`, exact `{"$int": "..."}`, `{"$float": "NaN"|"Infinity"|"-Infinity"}`,
 /// `-0.0 == 0.0`, `{"$datetime": "..."}` instant equality, and relative float tolerance.
@@ -1059,61 +1290,72 @@ pub fn compare_rows(
     options: &DiffOptions,
 ) -> RowDiff {
     if expected.len() != actual.len() {
-        return RowDiff {
-            matched: false,
-            first_mismatch: Some(expected.len().min(actual.len())),
-            reason: Some("row count mismatch".to_string()),
-            expected_sample: expected.get(actual.len()).cloned(),
-            actual_sample: actual.get(expected.len()).cloned(),
-        };
+        return unmatched_diff(
+            Some(expected.len().min(actual.len())),
+            "row count mismatch",
+            expected.get(actual.len()).cloned(),
+            actual.get(expected.len()).cloned(),
+        );
     }
 
     if unordered {
-        let mut used = vec![false; actual.len()];
-        for (idx, exp_row) in expected.iter().enumerate() {
-            let mut found = false;
-            for (act_idx, act_row) in actual.iter().enumerate() {
-                if !used[act_idx] && objects_equal(exp_row, act_row, options.float_tolerance) {
-                    used[act_idx] = true;
-                    found = true;
-                    break;
-                }
+        let mut buckets: BTreeMap<String, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
+        for (idx, row) in expected.iter().enumerate() {
+            buckets.entry(row_skeleton(row)).or_default().0.push(idx);
+        }
+        for (idx, row) in actual.iter().enumerate() {
+            buckets.entry(row_skeleton(row)).or_default().1.push(idx);
+        }
+        for (exp_indices, act_indices) in buckets.into_values() {
+            if exp_indices.len() != act_indices.len() {
+                let first = exp_indices
+                    .first()
+                    .copied()
+                    .or_else(|| act_indices.first().copied());
+                let exp_s = exp_indices.first().map(|&i| expected[i].clone());
+                let act_s = act_indices.first().map(|&i| actual[i].clone());
+                return unmatched_diff(first, "unordered row mismatch", exp_s, act_s);
             }
-            if !found {
-                let fallback_actual = used
-                    .iter()
-                    .position(|u| !*u)
-                    .map(|act_idx| actual[act_idx].clone());
-                return RowDiff {
-                    matched: false,
-                    first_mismatch: Some(idx),
-                    reason: Some("unordered row mismatch".to_string()),
-                    expected_sample: Some(exp_row.clone()),
-                    actual_sample: fallback_actual,
-                };
+            if exp_indices.len() == 1 {
+                let ei = exp_indices[0];
+                let ai = act_indices[0];
+                if !objects_equal(&expected[ei], &actual[ai], options.float_tolerance) {
+                    return unmatched_diff(
+                        Some(ei),
+                        "unordered row mismatch",
+                        Some(expected[ei].clone()),
+                        Some(actual[ai].clone()),
+                    );
+                }
+            } else if let Some((ei, act_s)) = kuhn_match_bucket(
+                &exp_indices,
+                &act_indices,
+                expected,
+                actual,
+                options.float_tolerance,
+            ) {
+                return unmatched_diff(
+                    Some(ei),
+                    "unordered row mismatch",
+                    Some(expected[ei].clone()),
+                    act_s,
+                );
             }
         }
     } else {
         for (idx, (exp_row, act_row)) in expected.iter().zip(actual.iter()).enumerate() {
             if !objects_equal(exp_row, act_row, options.float_tolerance) {
-                return RowDiff {
-                    matched: false,
-                    first_mismatch: Some(idx),
-                    reason: Some("row value mismatch".to_string()),
-                    expected_sample: Some(exp_row.clone()),
-                    actual_sample: Some(act_row.clone()),
-                };
+                return unmatched_diff(
+                    Some(idx),
+                    "row value mismatch",
+                    Some(exp_row.clone()),
+                    Some(act_row.clone()),
+                );
             }
         }
     }
 
-    RowDiff {
-        matched: true,
-        first_mismatch: None,
-        reason: None,
-        expected_sample: None,
-        actual_sample: None,
-    }
+    matched_row_diff()
 }
 
 fn any_test_in(mut stack: Vec<&Condition>, predicate: impl Fn(&TestOp, &str) -> bool) -> bool {
@@ -1144,10 +1386,59 @@ fn any_condition_test(plan: &Plan, predicate: impl Fn(&TestOp, &str) -> bool) ->
     any_test_in(roots, predicate)
 }
 
-fn update_project_cols<'a>(
-    items: &'a [SelectItem],
-    output_cols: &mut Option<BTreeSet<&'a str>>,
-    renamed: &mut BTreeSet<&'a str>,
+fn is_q1_3vl_op(op: &TestOp) -> bool {
+    match op {
+        TestOp::Compare(CompareOp::Ne, _)
+        | TestOp::Compare(_, Operand::Literal(Literal::Null))
+        | TestOp::In { negated: true, .. }
+        | TestOp::Text(TextOp::NotLike | TextOp::NotILike, _)
+        | TestOp::Text(_, Operand::Literal(Literal::Null)) => true,
+        TestOp::In {
+            negated: false,
+            list: InList::Items(items),
+        } => items
+            .iter()
+            .any(|item| matches!(item, Operand::Literal(Literal::Null))),
+        TestOp::Between(lo, hi) => matches!(
+            (lo, hi),
+            (Operand::Literal(Literal::Null), _) | (_, Operand::Literal(Literal::Null))
+        ),
+        _ => false,
+    }
+}
+
+fn has_q1_3vl_condition(plan: &Plan) -> bool {
+    let mut stack: Vec<(&Condition, bool)> = plan
+        .pipe
+        .iter()
+        .filter_map(|stage| match &stage.step {
+            Step::Filter { filter } => Some((filter, false)),
+            _ => None,
+        })
+        .collect();
+    while let Some((cond, under_not)) = stack.pop() {
+        match cond {
+            Condition::Test { op, .. } => {
+                if (under_not && !matches!(op, TestOp::IsNull { .. })) || is_q1_3vl_op(op) {
+                    return true;
+                }
+            }
+            Condition::Not(inner) => stack.push((inner, true)),
+            Condition::And(items) | Condition::Or(items) => {
+                for item in items {
+                    stack.push((item, under_not));
+                }
+            }
+            Condition::Expr(_) => {}
+        }
+    }
+    false
+}
+
+fn update_project_cols(
+    items: &[SelectItem],
+    output_cols: &mut Option<BTreeSet<String>>,
+    renamed: &mut BTreeSet<String>,
 ) {
     renamed.clear();
     if items.is_empty() {
@@ -1164,19 +1455,136 @@ fn update_project_cols<'a>(
             }
             SelectItem::Field { field, alias } => {
                 let out = alias.as_deref().unwrap_or(field.as_str());
-                next_cols.insert(out);
+                next_cols.insert(out.to_string());
                 if let Some(a) = alias.as_deref()
                     && a != field.as_str()
                 {
-                    renamed.insert(a);
+                    renamed.insert(a.to_string());
                 }
             }
             SelectItem::Expr { alias, .. } => {
-                next_cols.insert(alias.as_str());
+                next_cols.insert(alias.clone());
             }
         }
     }
     *output_cols = Some(next_cols);
+}
+
+struct Q2SchemaState<'a> {
+    prev_groupby: Option<&'a [String]>,
+    output_cols: Option<BTreeSet<String>>,
+    renamed: BTreeSet<String>,
+}
+
+impl Q2SchemaState<'_> {
+    fn apply_drop(&mut self, dropped: &[String]) {
+        self.prev_groupby = None;
+        for col in dropped {
+            self.renamed.remove(col.as_str());
+            if let Some(cols) = &mut self.output_cols {
+                cols.remove(col.as_str());
+            }
+        }
+    }
+
+    fn apply_rename(&mut self, map: &[(String, String)]) {
+        self.prev_groupby = None;
+        self.renamed.clear();
+        if let Some(cols) = &mut self.output_cols {
+            for (old, _) in map {
+                cols.remove(old.as_str());
+            }
+            for (_, new) in map {
+                cols.insert(new.clone());
+            }
+        }
+    }
+
+    fn reset_unknown(&mut self) {
+        self.prev_groupby = None;
+        self.renamed.clear();
+        self.output_cols = None;
+    }
+
+    fn apply_aggregate(
+        &mut self,
+        keys: &[String],
+        aggs: &[dql_lang::AggSpec],
+        seen_limit_or_skip: bool,
+    ) -> bool {
+        if seen_limit_or_skip
+            || (!keys.is_empty() && self.prev_groupby != Some(keys))
+            || keys.iter().any(|k| self.renamed.contains(k.as_str()))
+            || aggs
+                .iter()
+                .any(|a| a.field.as_deref().is_some_and(|f| self.renamed.contains(f)))
+        {
+            return true;
+        }
+        self.renamed.clear();
+        self.output_cols = Some(
+            keys.iter()
+                .cloned()
+                .chain(aggs.iter().map(|a| a.target.clone()))
+                .collect(),
+        );
+        self.prev_groupby = None;
+        false
+    }
+}
+
+fn step_preserves_schema(step: &Step) -> bool {
+    match step {
+        Step::Distinct { .. }
+        | Step::Dedupe { .. }
+        | Step::Sample { .. }
+        | Step::Assert { .. }
+        | Step::DropNulls { .. }
+        | Step::FillNulls { .. }
+        | Step::Cast { .. }
+        | Step::Gapfill { .. }
+        | Step::TopPerGroup { .. }
+        | Step::Tap { .. }
+        | Step::AsOf { .. } => true,
+        Step::Join { .. }
+        | Step::Lookup { .. }
+        | Step::CrossJoin { .. }
+        | Step::Sheet { .. }
+        | Step::Transform { .. }
+        | Step::Flatten { .. }
+        | Step::UnnestObject { .. }
+        | Step::Nest { .. }
+        | Step::Pivot { .. }
+        | Step::Unpivot { .. }
+        | Step::TimeBucket { .. }
+        | Step::Histogram { .. }
+        | Step::AsofJoin { .. }
+        | Step::Merge { .. }
+        | Step::Branch { .. }
+        | Step::CallFunction { .. }
+        | Step::CallApp { .. }
+        | Step::Algo { .. }
+        | Step::Match { .. }
+        | Step::Near { .. }
+        | Step::Walk(_)
+        | Step::With { .. }
+        | Step::Intersect { .. }
+        | Step::Except { .. }
+        | Step::Set { .. }
+        | Step::Rows { .. }
+        | Step::Returning { .. }
+        | Step::Filter { .. }
+        | Step::Project { .. }
+        | Step::Rename { .. }
+        | Step::Drop { .. }
+        | Step::Compute { .. }
+        | Step::Sort { .. }
+        | Step::Limit { .. }
+        | Step::Skip { .. }
+        | Step::GroupBy { .. }
+        | Step::Aggregate { .. }
+        | Step::Window { .. } => false,
+    }
 }
 
 fn is_q2_mem_ok_sql_bad(plan: &Plan, go: &GoResponse, rust: &RustOutcome) -> bool {
@@ -1185,26 +1593,28 @@ fn is_q2_mem_ok_sql_bad(plan: &Plan, go: &GoResponse, rust: &RustOutcome) -> boo
     let mut sort_count = 0usize;
     let mut seen_limit = false;
     let mut seen_skip = false;
-    let mut prev_groupby: Option<&[String]> = None;
-    let mut output_cols: Option<BTreeSet<&str>> = None;
-    let mut renamed: BTreeSet<&str> = BTreeSet::new();
+    let mut state = Q2SchemaState {
+        prev_groupby: None,
+        output_cols: None,
+        renamed: BTreeSet::new(),
+    };
 
     for stage in &plan.pipe {
         match &stage.step {
             Step::Limit { .. } => {
                 limit_count += 1;
                 seen_limit = true;
-                prev_groupby = None;
+                state.prev_groupby = None;
             }
             Step::Skip { .. } => {
                 skip_count += 1;
                 seen_skip = true;
-                prev_groupby = None;
+                state.prev_groupby = None;
             }
             Step::Sort { by } => {
                 sort_count += 1;
-                prev_groupby = None;
-                if let Some(cols) = &output_cols
+                state.prev_groupby = None;
+                if let Some(cols) = &state.output_cols
                     && by.iter().any(|k| {
                         matches!(&k.target, OrderTarget::Field(f) if !cols.contains(f.as_str()))
                     })
@@ -1212,40 +1622,44 @@ fn is_q2_mem_ok_sql_bad(plan: &Plan, go: &GoResponse, rust: &RustOutcome) -> boo
                     return true;
                 }
             }
-            Step::GroupBy { keys } => {
-                prev_groupby = Some(keys.as_slice());
-            }
+            Step::GroupBy { keys } => state.prev_groupby = Some(keys.as_slice()),
             Step::Aggregate { keys, aggs } => {
-                if seen_limit
-                    || seen_skip
-                    || (!keys.is_empty() && prev_groupby != Some(keys.as_slice()))
-                    || keys.iter().any(|k| renamed.contains(k.as_str()))
-                    || aggs
-                        .iter()
-                        .any(|a| a.field.as_deref().is_some_and(|f| renamed.contains(f)))
-                {
+                if state.apply_aggregate(keys, aggs, seen_limit || seen_skip) {
                     return true;
                 }
-                prev_groupby = None;
             }
             Step::Project {
                 spec: ProjectSpec::Select(items),
             } => {
-                prev_groupby = None;
-                update_project_cols(items, &mut output_cols, &mut renamed);
+                state.prev_groupby = None;
+                update_project_cols(items, &mut state.output_cols, &mut state.renamed);
+            }
+            Step::Project {
+                spec: ProjectSpec::Drop(dropped),
+            }
+            | Step::Drop { columns: dropped } => state.apply_drop(dropped),
+            Step::Rename { map } => state.apply_rename(map),
+            Step::Compute { target, .. } | Step::Window { target, .. } => {
+                state.prev_groupby = None;
+                state.renamed.remove(target.as_str());
+                if let Some(cols) = &mut state.output_cols {
+                    cols.insert(target.clone());
+                }
             }
             Step::Filter { filter } => {
-                prev_groupby = None;
+                state.prev_groupby = None;
                 if any_test_in(vec![filter], |_, field| {
-                    renamed.contains(field)
-                        || output_cols.as_ref().is_some_and(|c| !c.contains(field))
+                    state.renamed.contains(field)
+                        || state
+                            .output_cols
+                            .as_ref()
+                            .is_some_and(|c| !c.contains(field))
                 }) {
                     return true;
                 }
             }
-            _ => {
-                prev_groupby = None;
-            }
+            other if step_preserves_schema(other) => state.prev_groupby = None,
+            _ => state.reset_unknown(),
         }
     }
 
@@ -1269,6 +1683,8 @@ fn is_q2_mem_ok_sql_bad(plan: &Plan, go: &GoResponse, rust: &RustOutcome) -> boo
 }
 
 /// Classifies a query comparison narrowly as `Match`, `KnownQ1`, `KnownQ2`, `KnownQ44`, or `Unexpected`.
+///
+/// `Operand::Param` resolution for `Q44` joins in piece `2.16b`.
 #[must_use]
 pub fn classify_diff(
     plan: Option<&Plan>,
@@ -1291,12 +1707,10 @@ pub fn classify_diff(
         return DiffKind::Unexpected;
     };
 
+    let go_mem_rows = go.in_memory.as_ref().and_then(|r| r.rows.as_ref());
+    let go_sql_rows = go.through_sql.as_ref().and_then(|r| r.rows.as_ref());
+
     if !mem_ok && sql_ok {
-        if go.in_memory != go.through_sql
-            && any_condition_test(plan, |op, _| !matches!(op, TestOp::IsNull { .. }))
-        {
-            return DiffKind::KnownQ1;
-        }
         if plan.pipe.iter().any(|s| {
             matches!(
                 s.step,
@@ -1304,8 +1718,16 @@ pub fn classify_diff(
                     n: ParamOr::Value(0)
                 }
             )
-        }) {
+        }) && rust
+            .run
+            .as_ref()
+            .and_then(|r| r.rows.as_ref())
+            .is_some_and(Vec::is_empty)
+        {
             return DiffKind::KnownQ2;
+        }
+        if go_mem_rows != go_sql_rows && has_q1_3vl_condition(plan) {
+            return DiffKind::KnownQ1;
         }
     } else if mem_ok && !sql_ok {
         if is_q2_mem_ok_sql_bad(plan, go, rust) {
@@ -1316,19 +1738,22 @@ pub fn classify_diff(
                 op,
                 TestOp::Text(
                     TextOp::Like | TextOp::NotLike | TextOp::ILike | TextOp::NotILike,
-                    Operand::Literal(Literal::Text(pat)),
+                    Operand::Literal(Literal::Text(pat)) | Operand::BareWord(pat),
                 ) if pat.contains('\\')
             )
         }) {
             return DiffKind::KnownQ44;
         }
-    } else if plan.pipe.iter().enumerate().any(|(idx, stage)| {
-        idx > 0
-            && matches!(
-                &stage.step,
-                Step::Sheet { formulas, .. } if formulas.iter().any(|f| f.reduce)
-            )
-    }) {
+    } else if go_mem_rows.is_some()
+        && go_mem_rows == go_sql_rows
+        && plan.pipe.iter().enumerate().any(|(idx, stage)| {
+            idx > 0
+                && matches!(
+                    &stage.step,
+                    Step::Sheet { formulas, .. } if formulas.iter().any(|f| f.reduce)
+                )
+        })
+    {
         return DiffKind::KnownQ2;
     }
 
@@ -1356,18 +1781,127 @@ fn consume_quoted_end(query: &str, bytes: &[u8], start: usize, quote: u8) -> usi
     bytes.len()
 }
 
-fn consume_number_end(bytes: &[u8], start: usize) -> usize {
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_word_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_duration_unit(suffix: &str) -> bool {
+    matches!(suffix, "w" | "d" | "h" | "m" | "s" | "ms" | "us" | "ns")
+}
+
+fn is_text_rhs_op(word: &str) -> bool {
+    matches!(
+        word,
+        "starts_with"
+            | "ends_with"
+            | "contains"
+            | "istarts_with"
+            | "iends_with"
+            | "icontains"
+            | "like"
+            | "not_like"
+            | "ilike"
+            | "not_ilike"
+    )
+}
+
+fn is_clause_breaker(word: &str) -> bool {
+    matches!(
+        word,
+        "filter"
+            | "where"
+            | "and"
+            | "or"
+            | "select"
+            | "project"
+            | "sort"
+            | "limit"
+            | "skip"
+            | "alias"
+            | "mode"
+            | "rename"
+            | "drop"
+            | "compute"
+            | "sheet"
+            | "transform"
+            | "cast"
+            | "groupBy"
+            | "aggregate"
+            | "window"
+            | "distinct"
+            | "dedupe"
+            | "sample"
+            | "assert"
+            | "join"
+            | "lookup"
+            | "asofJoin"
+            | "crossJoin"
+    )
+}
+
+fn prev_non_ws_byte(bytes: &[u8], mut pos: usize) -> Option<u8> {
+    while pos > 0 {
+        pos -= 1;
+        if !matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n') {
+            return Some(bytes[pos]);
+        }
+    }
+    None
+}
+
+fn consume_numeric_token(bytes: &[u8], start: usize) -> (usize, bool) {
     let mut pos = start;
     if bytes.get(pos) == Some(&b'-') {
         pos += 1;
     }
-    while bytes.get(pos).is_some_and(u8::is_ascii_digit) {
-        pos += 1;
+    if bytes.get(pos) == Some(&b'0') && matches!(bytes.get(pos + 1), Some(b'x' | b'X')) {
+        pos += 2;
+        while bytes.get(pos).is_some_and(|&b| is_ident_byte(b)) {
+            pos += 1;
+        }
+        return (pos, true);
+    }
+    if bytes.get(pos..pos + 10).is_some_and(|s| {
+        s[0..4].iter().all(u8::is_ascii_digit)
+            && s[4] == b'-'
+            && s[5..7].iter().all(u8::is_ascii_digit)
+            && s[7] == b'-'
+            && s[8..10].iter().all(u8::is_ascii_digit)
+    }) {
+        pos += 10;
+        while bytes.get(pos).is_some_and(|&b| {
+            b.is_ascii_digit() || matches!(b, b'T' | b't' | b'Z' | b'z' | b':' | b'.' | b'-' | b'+')
+        }) {
+            pos += 1;
+        }
+        return (pos, true);
+    }
+    let mut has_underscore = false;
+    while let Some(&b) = bytes.get(pos) {
+        if b.is_ascii_digit() {
+            pos += 1;
+        } else if b == b'_' {
+            has_underscore = true;
+            pos += 1;
+        } else {
+            break;
+        }
     }
     if bytes.get(pos) == Some(&b'.') && bytes.get(pos + 1).is_some_and(u8::is_ascii_digit) {
         pos += 1;
-        while bytes.get(pos).is_some_and(u8::is_ascii_digit) {
-            pos += 1;
+        while let Some(&b) = bytes.get(pos) {
+            if b.is_ascii_digit() {
+                pos += 1;
+            } else if b == b'_' {
+                has_underscore = true;
+                pos += 1;
+            } else {
+                break;
+            }
         }
     }
     if matches!(bytes.get(pos), Some(b'e' | b'E')) {
@@ -1377,16 +1911,69 @@ fn consume_number_end(bytes: &[u8], start: usize) -> usize {
         }
         if bytes.get(exp).is_some_and(u8::is_ascii_digit) {
             pos = exp;
-            while bytes.get(pos).is_some_and(u8::is_ascii_digit) {
-                pos += 1;
+            while let Some(&b) = bytes.get(pos) {
+                if b.is_ascii_digit() {
+                    pos += 1;
+                } else if b == b'_' {
+                    has_underscore = true;
+                    pos += 1;
+                } else {
+                    break;
+                }
             }
         }
     }
-    pos
+    let suffix_start = pos;
+    while bytes.get(pos).is_some_and(|&b| is_ident_byte(b)) {
+        pos += 1;
+    }
+    let suffix = std::str::from_utf8(&bytes[suffix_start..pos]).unwrap_or("");
+    let keep_duration = !has_underscore && !suffix.is_empty() && is_duration_unit(suffix);
+    (pos, !keep_duration)
 }
 
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+#[derive(Default)]
+enum JoinClause {
+    #[default]
+    None,
+    AfterJoin,
+    InOn,
+}
+
+#[derive(Default)]
+struct RedactState {
+    in_backtick: bool,
+    expect_bare_rhs: bool,
+    join_clause: JoinClause,
+}
+
+impl RedactState {
+    fn push_word(&mut self, word: &str, out: &mut String) {
+        if matches!(word, "join" | "lookup" | "asofJoin") {
+            self.join_clause = JoinClause::AfterJoin;
+            self.expect_bare_rhs = false;
+            out.push_str(word);
+        } else if word == "on" && matches!(self.join_clause, JoinClause::AfterJoin) {
+            self.join_clause = JoinClause::InOn;
+            self.expect_bare_rhs = false;
+            out.push_str(word);
+        } else if self.expect_bare_rhs && !matches!(self.join_clause, JoinClause::InOn) {
+            if matches!(word, "true" | "false" | "null") {
+                out.push_str(word);
+            } else {
+                out.push_str(REDACTED);
+            }
+            self.expect_bare_rhs = false;
+        } else if is_text_rhs_op(word) {
+            self.expect_bare_rhs = true;
+            out.push_str(word);
+        } else {
+            if is_clause_breaker(word) {
+                self.join_clause = JoinClause::None;
+            }
+            out.push_str(word);
+        }
+    }
 }
 
 /// Scrubs literal values inside a DQL or JSON query snippet for `Q43` redaction.
@@ -1395,10 +1982,18 @@ pub fn redact_query_snippet(query: &str) -> String {
     let bytes = query.as_bytes();
     let mut out = String::with_capacity(query.len());
     let mut pos = 0usize;
+    let mut st = RedactState::default();
+
     while pos < bytes.len() {
         let b = bytes[pos];
-        if b == b'\'' {
+        if b == b'`' {
+            st.in_backtick = !st.in_backtick;
+            st.expect_bare_rhs = false;
+            out.push('`');
+            pos += 1;
+        } else if b == b'\'' {
             pos = consume_quoted_end(query, bytes, pos, b'\'');
+            st.expect_bare_rhs = false;
             out.push('\'');
             out.push_str(REDACTED);
             out.push('\'');
@@ -1406,26 +2001,52 @@ pub fn redact_query_snippet(query: &str) -> String {
             let end = consume_quoted_end(query, bytes, pos, b'"');
             let mut look = end;
             skip_ws(bytes, &mut look);
-            if bytes.get(look) == Some(&b':') {
+            let is_json_key = !st.in_backtick
+                && matches!(prev_non_ws_byte(bytes, pos), Some(b'{' | b','))
+                && bytes.get(look) == Some(&b':');
+            if is_json_key {
                 out.push_str(&query[pos..end]);
             } else {
                 out.push('"');
                 out.push_str(REDACTED);
                 out.push('"');
             }
+            st.expect_bare_rhs = false;
             pos = end;
         } else if (b.is_ascii_digit()
             || (b == b'-' && bytes.get(pos + 1).is_some_and(u8::is_ascii_digit)))
             && (pos == 0 || !is_ident_byte(bytes[pos - 1]))
         {
-            let end = consume_number_end(bytes, pos);
-            if bytes.get(end).is_some_and(|&nb| is_ident_byte(nb)) {
-                out.push_str(&query[pos..end]);
-            } else {
-                out.push_str(REDACTED);
-            }
+            let (end, redact) = consume_numeric_token(bytes, pos);
+            out.push_str(if redact { REDACTED } else { &query[pos..end] });
+            st.expect_bare_rhs = false;
             pos = end;
+        } else if is_word_start(b) {
+            let start = pos;
+            while bytes.get(pos).is_some_and(|&nb| is_ident_byte(nb)) {
+                pos += 1;
+            }
+            st.push_word(&query[start..pos], &mut out);
+        } else if matches!(
+            bytes.get(pos..pos + 2),
+            Some(b"==" | b"!=" | b"<>" | b"<=" | b">=")
+        ) {
+            out.push_str(&query[pos..pos + 2]);
+            st.expect_bare_rhs = true;
+            pos += 2;
+        } else if matches!(b, b'<' | b'>') {
+            out.push(b as char);
+            st.expect_bare_rhs = true;
+            pos += 1;
+        } else if b == b'|' {
+            st.join_clause = JoinClause::None;
+            st.expect_bare_rhs = false;
+            out.push('|');
+            pos += 1;
         } else {
+            if matches!(b, b'$' | b'(' | b'[' | b'{') {
+                st.expect_bare_rhs = false;
+            }
             for c in query[pos..].chars().take(1) {
                 out.push(c);
                 pos += c.len_utf8();
@@ -1494,6 +2115,30 @@ fn redact_row_diff(diff: &mut RowDiff) {
     diff.actual_sample = diff.actual_sample.as_ref().map(redact_map);
 }
 
+fn compare_run_outcome(
+    go_run: &GoRunResult,
+    rust_run: &RustRunResult,
+    unordered: bool,
+    options: &DiffOptions,
+) -> RowDiff {
+    if go_run.ok != rust_run.ok {
+        return unmatched_diff(Some(0), "execution outcome mismatch", None, None);
+    }
+    if !go_run.ok {
+        let go_kind = go_run.error.as_ref().map(|e| e.kind.as_str());
+        return if go_kind == rust_run.error_kind.as_deref() {
+            matched_row_diff()
+        } else {
+            unmatched_diff(Some(0), "execution error kind mismatch", None, None)
+        };
+    }
+    match (go_run.rows.as_deref(), rust_run.rows.as_deref()) {
+        (Some(exp), Some(act)) => compare_rows(exp, act, unordered, options),
+        (None, None) => matched_row_diff(),
+        _ => unmatched_diff(Some(0), "execution rows presence mismatch", None, None),
+    }
+}
+
 /// Compares one query's Go oracle response against its Rust outcome and applies `options` redaction.
 #[must_use]
 pub fn compare_query(
@@ -1502,24 +2147,25 @@ pub fn compare_query(
     rust: &RustOutcome,
     options: &DiffOptions,
 ) -> QueryComparison {
-    let parse_match = go.parse_ok == rust.parse_ok;
+    let parse_match = (go.parse_ok && rust.parse_ok)
+        || (!go.parse_ok
+            && !rust.parse_ok
+            && go.parse_error.as_ref().map(|e| e.kind.as_str())
+                == rust.parse_error_kind.as_deref());
     let meaning_match = match (&go.doc, &rust.plan) {
         (Some(go_doc), Some(rust_plan)) => Some(compare_plan(go_doc, rust_plan).unwrap_or(false)),
         _ => None,
     };
-    let rust_rows = rust.run.as_ref().and_then(|r| r.rows.as_deref());
     let mut in_memory_diff = go
         .in_memory
         .as_ref()
-        .and_then(|r| r.rows.as_deref())
-        .zip(rust_rows)
-        .map(|(exp, act)| compare_rows(exp, act, input.unordered, options));
+        .zip(rust.run.as_ref())
+        .map(|(g, r)| compare_run_outcome(g, r, input.unordered, options));
     let mut through_sql_diff = go
         .through_sql
         .as_ref()
-        .and_then(|r| r.rows.as_deref())
-        .zip(rust_rows)
-        .map(|(exp, act)| compare_rows(exp, act, input.unordered, options));
+        .zip(rust.run.as_ref())
+        .map(|(g, r)| compare_run_outcome(g, r, input.unordered, options));
     let classification = classify_diff(
         rust.plan.as_ref(),
         parse_match,
@@ -1531,44 +2177,46 @@ pub fn compare_query(
     );
 
     let go_parse_raw = go.parse_error.as_ref().and_then(|e| e.message.as_deref());
-    let go_run_raw = go
+    let mem_err = go
         .in_memory
         .as_ref()
         .and_then(|r| r.error.as_ref())
-        .and_then(|e| e.message.as_deref())
-        .or_else(|| {
-            go.through_sql
-                .as_ref()
-                .and_then(|r| r.error.as_ref())
-                .and_then(|e| e.message.as_deref())
-        });
+        .and_then(|e| e.message.as_deref());
+    let sql_err = go
+        .through_sql
+        .as_ref()
+        .and_then(|r| r.error.as_ref())
+        .and_then(|e| e.message.as_deref());
+    let go_run_error_message = match (mem_err, sql_err) {
+        (None, None) => None,
+        _ if options.redact_values => Some(REDACTED.to_string()),
+        (Some(m), Some(s)) => Some(format!("in_memory={m}; through_sql={s}")),
+        (Some(m), None) | (None, Some(m)) => Some(m.to_string()),
+    };
 
-    let (query, params, given, tenant, go_parse_error_message, go_run_error_message) =
-        if options.redact_values {
-            if let Some(diff) = &mut in_memory_diff {
-                redact_row_diff(diff);
-            }
-            if let Some(diff) = &mut through_sql_diff {
-                redact_row_diff(diff);
-            }
-            (
-                redact_query_snippet(&input.query),
-                redact_map(&input.params),
-                redact_map(&input.given),
-                input.tenant.as_ref().map(|_| REDACTED.to_string()),
-                go_parse_raw.map(|_| REDACTED.to_string()),
-                go_run_raw.map(|_| REDACTED.to_string()),
-            )
-        } else {
-            (
-                input.query.clone(),
-                input.params.clone(),
-                input.given.clone(),
-                input.tenant.clone(),
-                go_parse_raw.map(str::to_string),
-                go_run_raw.map(str::to_string),
-            )
-        };
+    let (query, params, given, tenant, go_parse_error_message) = if options.redact_values {
+        if let Some(diff) = &mut in_memory_diff {
+            redact_row_diff(diff);
+        }
+        if let Some(diff) = &mut through_sql_diff {
+            redact_row_diff(diff);
+        }
+        (
+            redact_query_snippet(&input.query),
+            redact_map(&input.params),
+            redact_map(&input.given),
+            input.tenant.as_ref().map(|_| REDACTED.to_string()),
+            go_parse_raw.map(|_| REDACTED.to_string()),
+        )
+    } else {
+        (
+            input.query.clone(),
+            input.params.clone(),
+            input.given.clone(),
+            input.tenant.clone(),
+            go_parse_raw.map(str::to_string),
+        )
+    };
 
     QueryComparison {
         name: input.name.clone(),

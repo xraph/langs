@@ -62,6 +62,8 @@ pub fn validate_plan_ident(name: &str, max_ident_bytes: usize) -> Result<(), Pla
 }
 
 /// Double-quotes a SQL identifier, doubling every internal `"` as `""`.
+///
+/// Callers must validate identifiers before quoting.
 #[must_use]
 pub fn quote_ident(name: &str) -> String {
     let mut out = String::with_capacity(name.len() + 2);
@@ -229,7 +231,7 @@ impl AliasAllocator {
             let n = self.counters[idx];
             let candidate = format!("{base}{n}");
             self.check_len(&candidate)?;
-            self.counters[idx] = n + 1;
+            self.counters[idx] = n.saturating_add(1);
             if self.reserved.insert(candidate.to_ascii_lowercase()) {
                 return Ok(candidate);
             }

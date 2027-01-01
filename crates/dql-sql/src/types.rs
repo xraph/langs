@@ -189,6 +189,9 @@ impl SqlOptions {
     /// column or `stable_order` names (ASCII case-insensitive), missing or non-text
     /// `tenant_column`, and `tenant_column` inside `stable_order` when
     /// `expose_tenant_column` is `false` (`ErrorKind::BadValue`).
+    ///
+    /// `compile_sql` (piece `2.16b`) additionally enforces `stable_order` column
+    /// existence, exact casing, `SqlType::Other`, and `may_have_nan_or_inf`.
     #[allow(
         clippy::result_large_err,
         reason = "public SqlOptions::validate signature specified by brief 2.16 returns DqlError directly"
