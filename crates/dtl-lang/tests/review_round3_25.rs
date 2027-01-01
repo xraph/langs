@@ -164,4 +164,20 @@ fn r3_3_coalesce_decimal_with_float_literal() {
         ),
         DtlType::Nullable(Box::new(DtlType::Decimal))
     );
+    assert_eq!(
+        schema_ok(
+            "1.5 | coalesce(maybe_amount)",
+            &cols,
+            UseSite::ComputedColumn
+        ),
+        DtlType::Nullable(Box::new(DtlType::Decimal))
+    );
+    assert_eq!(
+        schema_ok(
+            "maybe_amount | coalesce(1.5)",
+            &cols,
+            UseSite::ComputedColumn
+        ),
+        DtlType::Decimal
+    );
 }
