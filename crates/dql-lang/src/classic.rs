@@ -11,14 +11,13 @@ use crate::plan::{
 use crate::types::{Condition, Expr, OrderKey, OrderTarget, ParamOr};
 
 enum ClassicJoinKind {
-    Join(JoinType),
+    Join { join_type: JoinType, on: JoinOn },
     Cross,
 }
 
 struct ClassicJoin {
     dataset: String,
     alias: Option<String>,
-    on: Option<JoinOn>,
     kind: ClassicJoinKind,
 }
 
@@ -61,10 +60,7 @@ pub(crate) fn lower_classic(
     reader.check_unknown_keys(fields, CLASSIC_TOP_KEYS, "");
     let (params, given, options, head) = reader.parse_common_header(doc, false);
     let mut parts = parse_classic_parts(reader, doc);
-    if !reader.errors.is_empty() {
-        return Err(std::mem::take(&mut reader.errors));
-    }
-    let Ok(head) = head else {
+    let (true, Ok(head)) = (reader.errors.is_empty(), head) else {
         return Err(std::mem::take(&mut reader.errors));
     };
     let renames = rewrite_all_aliases(&mut parts);
@@ -211,16 +207,12 @@ fn build_classic_pipe(mut parts: ClassicParts, renames: Vec<(String, String)>) -
                 dataset: j.dataset,
                 side,
             })),
-            ClassicJoinKind::Join(join_type) => {
-                if let Some(on) = j.on {
-                    pipe.push(stage(Step::Join {
-                        join_type,
-                        dataset: j.dataset,
-                        on,
-                        side,
-                    }));
-                }
-            }
+            ClassicJoinKind::Join { join_type, on } => pipe.push(stage(Step::Join {
+                join_type,
+                dataset: j.dataset,
+                on,
+                side,
+            })),
         }
     }
     if !where_after_compute && let Some(cond) = parts.where_cond.take() {
@@ -270,12 +262,10 @@ fn build_classic_pipe(mut parts: ClassicParts, renames: Vec<(String, String)>) -
 }
 
 fn append_missing_computed(items: &mut Vec<SelectItem>, computed: Vec<(String, Expr)>) {
-    if items.iter().any(|it| matches!(it, SelectItem::All { .. })) {
-        return;
-    }
     let mut present = BTreeSet::new();
     for it in items.iter() {
         match it {
+            SelectItem::All { .. } => return,
             SelectItem::Field { field, alias } => {
                 present.insert(field.clone());
                 if let Some(a) = alias {
@@ -285,7 +275,6 @@ fn append_missing_computed(items: &mut Vec<SelectItem>, computed: Vec<(String, E
             SelectItem::Expr { alias, .. } => {
                 present.insert(alias.clone());
             }
-            SelectItem::All { .. } => {}
         }
     }
     for (name, _) in computed {
@@ -320,27 +309,27 @@ fn parse_classic_joins(
         let dataset = reader.req_str(item.get("dataset"), &join_pointer(&ip, "dataset"))?;
         let alias = reader.opt_str(item.get("alias"), &join_pointer(&ip, "alias"))?;
         let tp = join_pointer(&ip, "type");
-        let kind = match reader.req_str(item.get("type"), &tp)?.as_str() {
-            "inner" => ClassicJoinKind::Join(JoinType::Inner),
-            "left" => ClassicJoinKind::Join(JoinType::Left),
-            "right" => ClassicJoinKind::Join(JoinType::Right),
-            "full" => ClassicJoinKind::Join(JoinType::Full),
-            "cross" => ClassicJoinKind::Cross,
+        let join_type = match reader.req_str(item.get("type"), &tp)?.as_str() {
+            "inner" => Some(JoinType::Inner),
+            "left" => Some(JoinType::Left),
+            "right" => Some(JoinType::Right),
+            "full" => Some(JoinType::Full),
+            "cross" => None,
             _ => {
                 reader.push_err(ErrorKind::UnknownWord, &tp, "unknown classic join type");
                 return Err(());
             }
         };
-        let on = match kind {
-            ClassicJoinKind::Cross => None,
-            ClassicJoinKind::Join(_) => {
-                Some(reader.parse_join_on(item.get("on"), &join_pointer(&ip, "on"))?)
-            }
+        let kind = match join_type {
+            None => ClassicJoinKind::Cross,
+            Some(join_type) => ClassicJoinKind::Join {
+                join_type,
+                on: reader.parse_join_on(item.get("on"), &join_pointer(&ip, "on"))?,
+            },
         };
         out.push(ClassicJoin {
             dataset,
             alias,
-            on,
             kind,
         });
     }

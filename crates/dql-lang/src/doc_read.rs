@@ -36,6 +36,175 @@ enum CondWork<'a> {
     BuildNot,
 }
 
+#[derive(Clone, Copy)]
+enum CompoundKind {
+    Intersect,
+    Merge,
+    Except,
+    Branch,
+}
+
+#[derive(Clone, Copy)]
+enum ShapeKind {
+    Filter,
+    Project,
+    Rename,
+    Drop,
+    Compute,
+    Sheet,
+    Transform,
+    Cast,
+    DropNulls,
+    FillNulls,
+}
+
+#[derive(Clone, Copy)]
+enum ShapeBKind {
+    Flatten,
+    UnnestObject,
+    Nest,
+    Pivot,
+    Unpivot,
+    Distinct,
+    Dedupe,
+    Sample,
+}
+
+#[derive(Clone, Copy)]
+enum AggKind {
+    Assert,
+    TimeBucket,
+    Gapfill,
+    Sort,
+    Limit,
+    Skip,
+}
+
+#[derive(Clone, Copy)]
+enum AggBKind {
+    TopPerGroup,
+    GroupBy,
+    Aggregate,
+    Histogram,
+    Window,
+    Lookup,
+    Join,
+    AsofJoin,
+    CrossJoin,
+}
+
+#[derive(Clone, Copy)]
+enum CallWriteKind {
+    Tap,
+    CallFunction,
+    CallApp,
+    Algo,
+    AsOf,
+    Match,
+    Near,
+    Walk,
+    With,
+    Set,
+    Rows,
+    Returning,
+}
+
+enum StepGroup {
+    Compound(CompoundKind),
+    Shape(ShapeKind),
+    ShapeB(ShapeBKind),
+    Agg(AggKind),
+    AggB(AggBKind),
+    CallWrite(CallWriteKind),
+}
+
+const fn classify_step(kind: StepKind) -> StepGroup {
+    match kind {
+        StepKind::Intersect => StepGroup::Compound(CompoundKind::Intersect),
+        StepKind::Merge => StepGroup::Compound(CompoundKind::Merge),
+        StepKind::Except => StepGroup::Compound(CompoundKind::Except),
+        StepKind::Branch => StepGroup::Compound(CompoundKind::Branch),
+        StepKind::Filter => StepGroup::Shape(ShapeKind::Filter),
+        StepKind::Project => StepGroup::Shape(ShapeKind::Project),
+        StepKind::Rename => StepGroup::Shape(ShapeKind::Rename),
+        StepKind::Drop => StepGroup::Shape(ShapeKind::Drop),
+        StepKind::Compute => StepGroup::Shape(ShapeKind::Compute),
+        StepKind::Sheet => StepGroup::Shape(ShapeKind::Sheet),
+        StepKind::Transform => StepGroup::Shape(ShapeKind::Transform),
+        StepKind::Cast => StepGroup::Shape(ShapeKind::Cast),
+        StepKind::DropNulls => StepGroup::Shape(ShapeKind::DropNulls),
+        StepKind::FillNulls => StepGroup::Shape(ShapeKind::FillNulls),
+        StepKind::Flatten => StepGroup::ShapeB(ShapeBKind::Flatten),
+        StepKind::UnnestObject => StepGroup::ShapeB(ShapeBKind::UnnestObject),
+        StepKind::Nest => StepGroup::ShapeB(ShapeBKind::Nest),
+        StepKind::Pivot => StepGroup::ShapeB(ShapeBKind::Pivot),
+        StepKind::Unpivot => StepGroup::ShapeB(ShapeBKind::Unpivot),
+        StepKind::Distinct => StepGroup::ShapeB(ShapeBKind::Distinct),
+        StepKind::Dedupe => StepGroup::ShapeB(ShapeBKind::Dedupe),
+        StepKind::Sample => StepGroup::ShapeB(ShapeBKind::Sample),
+        StepKind::Assert => StepGroup::Agg(AggKind::Assert),
+        StepKind::TimeBucket => StepGroup::Agg(AggKind::TimeBucket),
+        StepKind::Gapfill => StepGroup::Agg(AggKind::Gapfill),
+        StepKind::Sort => StepGroup::Agg(AggKind::Sort),
+        StepKind::Limit => StepGroup::Agg(AggKind::Limit),
+        StepKind::Skip => StepGroup::Agg(AggKind::Skip),
+        StepKind::TopPerGroup => StepGroup::AggB(AggBKind::TopPerGroup),
+        StepKind::GroupBy => StepGroup::AggB(AggBKind::GroupBy),
+        StepKind::Aggregate => StepGroup::AggB(AggBKind::Aggregate),
+        StepKind::Histogram => StepGroup::AggB(AggBKind::Histogram),
+        StepKind::Window => StepGroup::AggB(AggBKind::Window),
+        StepKind::Lookup => StepGroup::AggB(AggBKind::Lookup),
+        StepKind::Join => StepGroup::AggB(AggBKind::Join),
+        StepKind::AsofJoin => StepGroup::AggB(AggBKind::AsofJoin),
+        StepKind::CrossJoin => StepGroup::AggB(AggBKind::CrossJoin),
+        StepKind::Tap => StepGroup::CallWrite(CallWriteKind::Tap),
+        StepKind::CallFunction => StepGroup::CallWrite(CallWriteKind::CallFunction),
+        StepKind::CallApp => StepGroup::CallWrite(CallWriteKind::CallApp),
+        StepKind::Algo => StepGroup::CallWrite(CallWriteKind::Algo),
+        StepKind::AsOf => StepGroup::CallWrite(CallWriteKind::AsOf),
+        StepKind::Match => StepGroup::CallWrite(CallWriteKind::Match),
+        StepKind::Near => StepGroup::CallWrite(CallWriteKind::Near),
+        StepKind::Walk => StepGroup::CallWrite(CallWriteKind::Walk),
+        StepKind::With => StepGroup::CallWrite(CallWriteKind::With),
+        StepKind::Set => StepGroup::CallWrite(CallWriteKind::Set),
+        StepKind::Rows => StepGroup::CallWrite(CallWriteKind::Rows),
+        StepKind::Returning => StepGroup::CallWrite(CallWriteKind::Returning),
+    }
+}
+
+enum CompoundFinish {
+    Intersect {
+        id: Option<String>,
+        from: Option<String>,
+        by: Vec<String>,
+        count: usize,
+        ptr: String,
+        prev_ctx: (Option<usize>, Option<String>),
+    },
+    Except {
+        id: Option<String>,
+        from: Option<String>,
+        by: Vec<String>,
+        ptr: String,
+        prev_ctx: (Option<usize>, Option<String>),
+    },
+    Merge {
+        id: Option<String>,
+        from: Option<String>,
+        count: usize,
+        ptr: String,
+        prev_ctx: (Option<usize>, Option<String>),
+    },
+    Branch {
+        id: Option<String>,
+        from: Option<String>,
+        when: Expr,
+        has_else: bool,
+        ptr: String,
+        prev_ctx: (Option<usize>, Option<String>),
+    },
+}
+
 enum PipeWork<'a> {
     EnterPipe {
         val: &'a DocValue,
@@ -54,36 +223,7 @@ enum PipeWork<'a> {
         depth: usize,
         top_level: bool,
     },
-    FinishIntersect {
-        id: Option<String>,
-        from: Option<String>,
-        by: Vec<String>,
-        count: usize,
-        ptr: String,
-        prev_ctx: (Option<usize>, Option<String>),
-    },
-    FinishExcept {
-        id: Option<String>,
-        from: Option<String>,
-        by: Vec<String>,
-        ptr: String,
-        prev_ctx: (Option<usize>, Option<String>),
-    },
-    FinishMerge {
-        id: Option<String>,
-        from: Option<String>,
-        count: usize,
-        ptr: String,
-        prev_ctx: (Option<usize>, Option<String>),
-    },
-    FinishBranch {
-        id: Option<String>,
-        from: Option<String>,
-        when: Expr,
-        has_else: bool,
-        ptr: String,
-        prev_ctx: (Option<usize>, Option<String>),
-    },
+    Finish(CompoundFinish),
     PopCtx((Option<usize>, Option<String>)),
 }
 
@@ -690,15 +830,10 @@ impl Reader {
                     depth + 1,
                 ));
             }
-        } else if has_not {
+        } else if let Some(inner) = val.get("not") {
             self.check_unknown_keys(fields, &["not"], &ptr);
-            let child_ptr = join_pointer(&ptr, "not");
-            let Some(inner) = val.get("not") else {
-                self.push_err(ErrorKind::BadShape, &child_ptr, "missing not condition");
-                return Err(());
-            };
             work.push(CondWork::BuildNot);
-            work.push(CondWork::Enter(inner, child_ptr, depth + 1));
+            work.push(CondWork::Enter(inner, join_pointer(&ptr, "not"), depth + 1));
         } else if has_expr {
             self.check_unknown_keys(fields, &["expr"], &ptr);
             let expr = self.parse_expr(
@@ -1332,7 +1467,9 @@ impl Reader {
                     depth,
                     top_level,
                 } => self.enter_stage(val, ptr, idx, depth, top_level, &mut work, &mut stage_out),
-                finish => self.finish_compound_stage(finish, &mut stage_out, &mut pipe_out),
+                PipeWork::Finish(finish) => {
+                    self.finish_compound_stage(finish, &mut stage_out, &mut pipe_out);
+                }
             }
         }
         pipe_out.pop().unwrap_or_default()
@@ -1340,12 +1477,12 @@ impl Reader {
 
     fn finish_compound_stage(
         &mut self,
-        item: PipeWork<'_>,
+        item: CompoundFinish,
         stage_out: &mut Vec<Stage>,
         pipe_out: &mut Vec<Vec<Stage>>,
     ) {
         let (stage, prev_ctx) = match item {
-            PipeWork::FinishIntersect {
+            CompoundFinish::Intersect {
                 id,
                 from,
                 by,
@@ -1365,7 +1502,7 @@ impl Reader {
                     prev_ctx,
                 )
             }
-            PipeWork::FinishExcept {
+            CompoundFinish::Except {
                 id,
                 from,
                 by,
@@ -1384,7 +1521,7 @@ impl Reader {
                     prev_ctx,
                 )
             }
-            PipeWork::FinishMerge {
+            CompoundFinish::Merge {
                 id,
                 from,
                 count,
@@ -1403,7 +1540,7 @@ impl Reader {
                     prev_ctx,
                 )
             }
-            PipeWork::FinishBranch {
+            CompoundFinish::Branch {
                 id,
                 from,
                 when,
@@ -1431,7 +1568,6 @@ impl Reader {
                     prev_ctx,
                 )
             }
-            _ => return,
         };
         stage_out.push(stage);
         self.cur_step = prev_ctx.0;
@@ -1467,21 +1603,64 @@ impl Reader {
             }
             return;
         };
-        let pushed_compound = match kind {
-            StepKind::Intersect | StepKind::Except | StepKind::Merge | StepKind::Branch => self
-                .enter_compound_step(
-                    kind,
-                    val,
-                    fields,
-                    &ptr,
-                    id,
-                    from,
-                    depth,
-                    prev_ctx.clone(),
-                    work,
-                ),
-            other => {
-                if let Ok(step) = self.parse_leaf_step(other, val, fields, &ptr) {
+        let pushed_compound = match classify_step(kind) {
+            StepGroup::Compound(ck) => self.enter_compound_step(
+                ck,
+                val,
+                fields,
+                &ptr,
+                id,
+                from,
+                depth,
+                prev_ctx.clone(),
+                work,
+            ),
+            StepGroup::Shape(sk) => {
+                if let Ok(step) = self.parse_leaf_shape(sk, val, fields, &ptr) {
+                    stage_out.push(Stage {
+                        id,
+                        from,
+                        step,
+                        at: Some(Place::Pointer(ptr)),
+                    });
+                }
+                false
+            }
+            StepGroup::ShapeB(sk) => {
+                if let Ok(step) = self.parse_leaf_shape_b(sk, val, fields, &ptr) {
+                    stage_out.push(Stage {
+                        id,
+                        from,
+                        step,
+                        at: Some(Place::Pointer(ptr)),
+                    });
+                }
+                false
+            }
+            StepGroup::Agg(ak) => {
+                if let Ok(step) = self.parse_leaf_agg_join(ak, val, fields, &ptr) {
+                    stage_out.push(Stage {
+                        id,
+                        from,
+                        step,
+                        at: Some(Place::Pointer(ptr)),
+                    });
+                }
+                false
+            }
+            StepGroup::AggB(ak) => {
+                if let Ok(step) = self.parse_leaf_agg_b(ak, val, fields, &ptr) {
+                    stage_out.push(Stage {
+                        id,
+                        from,
+                        step,
+                        at: Some(Place::Pointer(ptr)),
+                    });
+                }
+                false
+            }
+            StepGroup::CallWrite(ck) => {
+                if let Ok(step) = self.parse_leaf_call_write(ck, val, fields, &ptr) {
                     stage_out.push(Stage {
                         id,
                         from,
@@ -1534,7 +1713,7 @@ impl Reader {
     )]
     fn enter_compound_step<'a>(
         &mut self,
-        kind: StepKind,
+        kind: CompoundKind,
         val: &'a DocValue,
         fields: &[(String, DocValue)],
         ptr: &str,
@@ -1545,20 +1724,25 @@ impl Reader {
         work: &mut Vec<PipeWork<'a>>,
     ) -> bool {
         match kind {
-            StepKind::Intersect | StepKind::Merge => {
-                self.enter_set_sources(kind, val, fields, ptr, id, from, depth, prev_ctx, work)
+            CompoundKind::Intersect => {
+                self.enter_set_sources(false, val, fields, ptr, id, from, depth, prev_ctx, work)
             }
-            StepKind::Except => {
+            CompoundKind::Merge => {
+                self.enter_set_sources(true, val, fields, ptr, id, from, depth, prev_ctx, work)
+            }
+            CompoundKind::Except => {
                 self.enter_except_step(val, fields, ptr, id, from, depth, prev_ctx, work)
             }
-            _ => self.enter_branch_step(val, fields, ptr, id, from, depth, prev_ctx, work),
+            CompoundKind::Branch => {
+                self.enter_branch_step(val, fields, ptr, id, from, depth, prev_ctx, work)
+            }
         }
     }
 
     #[allow(clippy::too_many_arguments, reason = "iterative compound step helper")]
     fn enter_set_sources<'a>(
         &mut self,
-        kind: StepKind,
+        is_merge: bool,
         val: &'a DocValue,
         fields: &[(String, DocValue)],
         ptr: &str,
@@ -1568,7 +1752,6 @@ impl Reader {
         prev_ctx: (Option<usize>, Option<String>),
         work: &mut Vec<PipeWork<'a>>,
     ) -> bool {
-        let is_merge = kind == StepKind::Merge;
         let allowed: &[&str] = if is_merge {
             &["op", "id", "from", "sources"]
         } else {
@@ -1596,8 +1779,8 @@ impl Reader {
             return false;
         };
         let count = inner.len();
-        work.push(if is_merge {
-            PipeWork::FinishMerge {
+        work.push(PipeWork::Finish(if is_merge {
+            CompoundFinish::Merge {
                 id,
                 from,
                 count,
@@ -1605,7 +1788,7 @@ impl Reader {
                 prev_ctx,
             }
         } else {
-            PipeWork::FinishIntersect {
+            CompoundFinish::Intersect {
                 id,
                 from,
                 by,
@@ -1613,7 +1796,7 @@ impl Reader {
                 ptr: ptr.to_string(),
                 prev_ctx,
             }
-        });
+        }));
         for (p, pp) in inner.into_iter().rev() {
             work.push(PipeWork::EnterPipe {
                 val: p,
@@ -1651,13 +1834,13 @@ impl Reader {
         let Ok(by) = self.opt_str_list(val.get("by"), &join_pointer(ptr, "by")) else {
             return false;
         };
-        work.push(PipeWork::FinishExcept {
+        work.push(PipeWork::Finish(CompoundFinish::Except {
             id,
             from,
             by,
             ptr: ptr.to_string(),
             prev_ctx,
-        });
+        }));
         work.push(PipeWork::EnterPipe {
             val: right_pipe,
             ptr: rp,
@@ -1702,14 +1885,14 @@ impl Reader {
             return false;
         }
         let else_val = val.get("else").filter(|v| !matches!(v, DocValue::Null));
-        work.push(PipeWork::FinishBranch {
+        work.push(PipeWork::Finish(CompoundFinish::Branch {
             id,
             from,
             when,
             has_else: else_val.is_some(),
             ptr: ptr.to_string(),
             prev_ctx,
-        });
+        }));
         if let Some(ev) = else_val {
             work.push(PipeWork::EnterPipe {
                 val: ev,
@@ -1767,45 +1950,26 @@ impl Reader {
         Some((p, pp))
     }
 
-    fn parse_leaf_step(
+    fn parse_leaf_shape(
         &mut self,
-        kind: StepKind,
+        kind: ShapeKind,
         val: &DocValue,
         fields: &[(String, DocValue)],
         ptr: &str,
     ) -> Result<Step, ()> {
-        if let Some(res) = self.parse_leaf_shape(kind, val, fields, ptr) {
-            res
-        } else if let Some(res) = self.parse_leaf_agg_join(kind, val, fields, ptr) {
-            res
-        } else {
-            self.parse_leaf_call_write(kind, val, fields, ptr)
-        }
-    }
-
-    fn parse_leaf_shape(
-        &mut self,
-        kind: StepKind,
-        val: &DocValue,
-        fields: &[(String, DocValue)],
-        ptr: &str,
-    ) -> Option<Result<Step, ()>> {
-        if let Some(res) = self.parse_leaf_shape_b(kind, val, fields, ptr) {
-            return Some(res);
-        }
-        Some(match kind {
-            StepKind::Filter => {
+        match kind {
+            ShapeKind::Filter => {
                 self.check_unknown_keys(fields, &["op", "id", "from", "where"], ptr);
                 let wp = join_pointer(ptr, "where");
                 let Some(w) = val.get("where") else {
                     self.push_err(ErrorKind::BadShape, &wp, "filter requires where condition");
-                    return Some(Err(()));
+                    return Err(());
                 };
                 self.parse_condition(w, &wp)
                     .map(|filter| Step::Filter { filter })
             }
-            StepKind::Project => self.parse_project_step(val, fields, ptr),
-            StepKind::Rename => (|| {
+            ShapeKind::Project => self.parse_project_step(val, fields, ptr),
+            ShapeKind::Rename => (|| {
                 self.check_unknown_keys(fields, &["op", "id", "from", "map"], ptr);
                 let mp = join_pointer(ptr, "map");
                 let Some(mf) = val.get("map").and_then(DocValue::as_object) else {
@@ -1825,7 +1989,7 @@ impl Reader {
                 }
                 Ok(Step::Rename { map })
             })(),
-            StepKind::Drop => (|| {
+            ShapeKind::Drop => (|| {
                 self.check_unknown_keys(fields, &["op", "id", "from", "columns"], ptr);
                 Ok(Step::Drop {
                     columns: self.req_non_empty_str_list(
@@ -1834,11 +1998,11 @@ impl Reader {
                     )?,
                 })
             })(),
-            StepKind::Compute => self.parse_compute_step(val, fields, ptr),
-            StepKind::Sheet => self.parse_sheet_step(val, fields, ptr),
-            StepKind::Transform => self.parse_transform_step(val, fields, ptr),
-            StepKind::Cast => self.parse_cast_step(val, fields, ptr),
-            StepKind::DropNulls => (|| {
+            ShapeKind::Compute => self.parse_compute_step(val, fields, ptr),
+            ShapeKind::Sheet => self.parse_sheet_step(val, fields, ptr),
+            ShapeKind::Transform => self.parse_transform_step(val, fields, ptr),
+            ShapeKind::Cast => self.parse_cast_step(val, fields, ptr),
+            ShapeKind::DropNulls => (|| {
                 self.check_unknown_keys(fields, &["op", "id", "from", "columns", "any"], ptr);
                 Ok(Step::DropNulls {
                     columns: self
@@ -1848,20 +2012,19 @@ impl Reader {
                         .unwrap_or(true),
                 })
             })(),
-            StepKind::FillNulls => self.parse_fill_nulls_step(val, fields, ptr),
-            _ => return None,
-        })
+            ShapeKind::FillNulls => self.parse_fill_nulls_step(val, fields, ptr),
+        }
     }
 
     fn parse_leaf_shape_b(
         &mut self,
-        kind: StepKind,
+        kind: ShapeBKind,
         val: &DocValue,
         fields: &[(String, DocValue)],
         ptr: &str,
-    ) -> Option<Result<Step, ()>> {
-        Some(match kind {
-            StepKind::Flatten => (|| {
+    ) -> Result<Step, ()> {
+        match kind {
+            ShapeBKind::Flatten => (|| {
                 self.check_unknown_keys(
                     fields,
                     &[
@@ -1887,7 +2050,7 @@ impl Reader {
                         .unwrap_or(false),
                 })
             })(),
-            StepKind::UnnestObject => (|| {
+            ShapeBKind::UnnestObject => (|| {
                 self.check_unknown_keys(
                     fields,
                     &["op", "id", "from", "field", "prefix", "drop"],
@@ -1901,7 +2064,7 @@ impl Reader {
                         .unwrap_or(false),
                 })
             })(),
-            StepKind::Nest => (|| {
+            ShapeBKind::Nest => (|| {
                 self.check_unknown_keys(
                     fields,
                     &["op", "id", "from", "by", "into", "include"],
@@ -1914,8 +2077,8 @@ impl Reader {
                         .opt_str_list(val.get("include"), &join_pointer(ptr, "include"))?,
                 })
             })(),
-            StepKind::Pivot => self.parse_pivot_step(val, fields, ptr),
-            StepKind::Unpivot => (|| {
+            ShapeBKind::Pivot => self.parse_pivot_step(val, fields, ptr),
+            ShapeBKind::Unpivot => (|| {
                 self.check_unknown_keys(
                     fields,
                     &[
@@ -1937,31 +2100,27 @@ impl Reader {
                     value_as: self.req_str(val.get("valueAs"), &join_pointer(ptr, "valueAs"))?,
                 })
             })(),
-            StepKind::Distinct => (|| {
+            ShapeBKind::Distinct => (|| {
                 self.check_unknown_keys(fields, &["op", "id", "from", "by"], ptr);
                 Ok(Step::Distinct {
                     by: self.opt_str_list(val.get("by"), &join_pointer(ptr, "by"))?,
                 })
             })(),
-            StepKind::Dedupe => self.parse_dedupe_step(val, fields, ptr),
-            StepKind::Sample => self.parse_sample_step(val, fields, ptr),
-            _ => return None,
-        })
+            ShapeBKind::Dedupe => self.parse_dedupe_step(val, fields, ptr),
+            ShapeBKind::Sample => self.parse_sample_step(val, fields, ptr),
+        }
     }
 
     fn parse_leaf_agg_join(
         &mut self,
-        kind: StepKind,
+        kind: AggKind,
         val: &DocValue,
         fields: &[(String, DocValue)],
         ptr: &str,
-    ) -> Option<Result<Step, ()>> {
-        if let Some(res) = self.parse_leaf_agg_b(kind, val, fields, ptr) {
-            return Some(res);
-        }
-        Some(match kind {
-            StepKind::Assert => self.parse_assert_step(val, fields, ptr),
-            StepKind::TimeBucket => (|| {
+    ) -> Result<Step, ()> {
+        match kind {
+            AggKind::Assert => self.parse_assert_step(val, fields, ptr),
+            AggKind::TimeBucket => (|| {
                 self.check_unknown_keys(
                     fields,
                     &[
@@ -1984,8 +2143,8 @@ impl Reader {
                         .opt_param_or_str(val.get("origin"), &join_pointer(ptr, "origin"))?,
                 })
             })(),
-            StepKind::Gapfill => self.parse_gapfill_step(val, fields, ptr),
-            StepKind::Sort => (|| {
+            AggKind::Gapfill => self.parse_gapfill_step(val, fields, ptr),
+            AggKind::Sort => (|| {
                 self.check_unknown_keys(fields, &["op", "id", "from", "by"], ptr);
                 let bp = join_pointer(ptr, "by");
                 let Some(b) = val.get("by") else {
@@ -1999,7 +2158,7 @@ impl Reader {
                 }
                 Ok(Step::Sort { by })
             })(),
-            StepKind::Limit | StepKind::Skip => (|| {
+            AggKind::Limit | AggKind::Skip => (|| {
                 self.check_unknown_keys(fields, &["op", "id", "from", "n"], ptr);
                 let np = join_pointer(ptr, "n");
                 let Some(nv) = val.get("n") else {
@@ -2007,25 +2166,24 @@ impl Reader {
                     return Err(());
                 };
                 let n = self.parse_param_or_i64(nv, &np)?;
-                Ok(if kind == StepKind::Limit {
+                Ok(if matches!(kind, AggKind::Limit) {
                     Step::Limit { n }
                 } else {
                     Step::Skip { n }
                 })
             })(),
-            _ => return None,
-        })
+        }
     }
 
     fn parse_leaf_agg_b(
         &mut self,
-        kind: StepKind,
+        kind: AggBKind,
         val: &DocValue,
         fields: &[(String, DocValue)],
         ptr: &str,
-    ) -> Option<Result<Step, ()>> {
-        Some(match kind {
-            StepKind::TopPerGroup => (|| {
+    ) -> Result<Step, ()> {
+        match kind {
+            AggBKind::TopPerGroup => (|| {
                 self.check_unknown_keys(
                     fields,
                     &["op", "id", "from", "n", "by", "partitionBy"],
@@ -2054,14 +2212,14 @@ impl Reader {
                         .opt_str_list(val.get("partitionBy"), &join_pointer(ptr, "partitionBy"))?,
                 })
             })(),
-            StepKind::GroupBy => (|| {
+            AggBKind::GroupBy => (|| {
                 self.check_unknown_keys(fields, &["op", "id", "from", "keys"], ptr);
                 Ok(Step::GroupBy {
                     keys: self
                         .req_non_empty_str_list(val.get("keys"), &join_pointer(ptr, "keys"))?,
                 })
             })(),
-            StepKind::Aggregate => (|| {
+            AggBKind::Aggregate => (|| {
                 self.check_unknown_keys(fields, &["op", "id", "from", "keys", "aggs"], ptr);
                 let keys = self.opt_str_list(val.get("keys"), &join_pointer(ptr, "keys"))?;
                 let ap = join_pointer(ptr, "aggs");
@@ -2074,7 +2232,7 @@ impl Reader {
                     aggs: self.parse_agg_list(av, &ap)?,
                 })
             })(),
-            StepKind::Histogram => (|| {
+            AggBKind::Histogram => (|| {
                 self.check_unknown_keys(
                     fields,
                     &[
@@ -2099,11 +2257,11 @@ impl Reader {
                     as_end: self.opt_str(val.get("asEnd"), &join_pointer(ptr, "asEnd"))?,
                 })
             })(),
-            StepKind::Window => self.parse_window_step(val, fields, ptr),
-            StepKind::Lookup => self.parse_lookup_step(val, fields, ptr),
-            StepKind::Join => self.parse_join_step(val, fields, ptr),
-            StepKind::AsofJoin => self.parse_asof_join_step(val, fields, ptr),
-            StepKind::CrossJoin => (|| {
+            AggBKind::Window => self.parse_window_step(val, fields, ptr),
+            AggBKind::Lookup => self.parse_lookup_step(val, fields, ptr),
+            AggBKind::Join => self.parse_join_step(val, fields, ptr),
+            AggBKind::AsofJoin => self.parse_asof_join_step(val, fields, ptr),
+            AggBKind::CrossJoin => (|| {
                 self.check_unknown_keys(
                     fields,
                     &[
@@ -2116,26 +2274,25 @@ impl Reader {
                     side: self.parse_join_side(val, ptr)?,
                 })
             })(),
-            _ => return None,
-        })
+        }
     }
 
     fn parse_leaf_call_write(
         &mut self,
-        kind: StepKind,
+        kind: CallWriteKind,
         val: &DocValue,
         fields: &[(String, DocValue)],
         ptr: &str,
     ) -> Result<Step, ()> {
         match kind {
-            StepKind::Tap => {
+            CallWriteKind::Tap => {
                 self.check_unknown_keys(fields, &["op", "id", "from", "label"], ptr);
                 Ok(Step::Tap {
                     label: self.opt_str(val.get("label"), &join_pointer(ptr, "label"))?,
                 })
             }
-            StepKind::CallFunction => self.parse_call_function_step(val, fields, ptr),
-            StepKind::CallApp => {
+            CallWriteKind::CallFunction => self.parse_call_function_step(val, fields, ptr),
+            CallWriteKind::CallApp => {
                 self.check_unknown_keys(
                     fields,
                     &[
@@ -2169,7 +2326,7 @@ impl Reader {
                     dataset: self.opt_str(val.get("dataset"), &join_pointer(ptr, "dataset"))?,
                 })
             }
-            StepKind::Algo => {
+            CallWriteKind::Algo => {
                 self.check_unknown_keys(fields, &["op", "id", "from", "name", "params"], ptr);
                 let name = self.req_str(val.get("name"), &join_pointer(ptr, "name"))?;
                 let params = match val.get("params") {
@@ -2178,7 +2335,7 @@ impl Reader {
                 };
                 Ok(Step::Algo { name, params })
             }
-            StepKind::AsOf => {
+            CallWriteKind::AsOf => {
                 self.check_unknown_keys(fields, &["op", "id", "from", "at"], ptr);
                 let ap = join_pointer(ptr, "at");
                 let Some(av) = val.get("at") else {
@@ -2189,7 +2346,7 @@ impl Reader {
                     at: self.parse_param_or_str(av, &ap)?,
                 })
             }
-            StepKind::Match => {
+            CallWriteKind::Match => {
                 self.check_unknown_keys(fields, &["op", "id", "from", "columns", "for", "as"], ptr);
                 let columns =
                     self.req_non_empty_str_list(val.get("columns"), &join_pointer(ptr, "columns"))?;
@@ -2204,12 +2361,12 @@ impl Reader {
                     alias: self.opt_str(val.get("as"), &join_pointer(ptr, "as"))?,
                 })
             }
-            StepKind::Near => self.parse_near_step(val, fields, ptr),
-            StepKind::Walk => self.parse_walk_step(val, fields, ptr),
-            StepKind::With => self.parse_with_step(val, fields, ptr),
-            StepKind::Set => self.parse_set_step(val, fields, ptr),
-            StepKind::Rows => self.parse_rows_step(val, fields, ptr),
-            StepKind::Returning => {
+            CallWriteKind::Near => self.parse_near_step(val, fields, ptr),
+            CallWriteKind::Walk => self.parse_walk_step(val, fields, ptr),
+            CallWriteKind::With => self.parse_with_step(val, fields, ptr),
+            CallWriteKind::Set => self.parse_set_step(val, fields, ptr),
+            CallWriteKind::Rows => self.parse_rows_step(val, fields, ptr),
+            CallWriteKind::Returning => {
                 self.check_unknown_keys(fields, &["op", "id", "from", "columns"], ptr);
                 Ok(Step::Returning {
                     columns: self.req_non_empty_str_list(
@@ -2218,7 +2375,6 @@ impl Reader {
                     )?,
                 })
             }
-            _ => Err(()),
         }
     }
 
@@ -3470,10 +3626,7 @@ fn read_document(
                 None => Vec::new(),
                 Some(v) => reader.parse_pipe(v, "/pipe"),
             };
-            if !reader.errors.is_empty() {
-                return Err(reader.errors);
-            }
-            let Ok(head) = head else {
+            let (true, Ok(head)) = (reader.errors.is_empty(), head) else {
                 return Err(reader.errors);
             };
             Ok(ReadDocument {

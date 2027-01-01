@@ -208,19 +208,19 @@ fn parse_json_string_ctx(input: &str, pos: &mut usize, ctx: PtrCtx<'_>) -> DocRe
     }
     *pos += 1;
     let mut out = String::new();
-    while let Some(&b) = bytes.get(*pos) {
-        if b == b'"' {
+    while let Some(ch) = input[*pos..].chars().next() {
+        if ch == '"' {
             *pos += 1;
             return Ok(out);
         }
-        if b < 0x20 {
+        if (ch as u32) < 0x20 {
             return Err(make_err(
                 ErrorKind::BadDocument,
                 Some(ctx.resolve()),
                 "unescaped control character in string",
             ));
         }
-        if b == b'\\' {
+        if ch == '\\' {
             *pos += 1;
             let esc = *bytes.get(*pos).ok_or_else(|| {
                 make_err(
@@ -241,8 +241,7 @@ fn parse_json_string_ctx(input: &str, pos: &mut usize, ctx: PtrCtx<'_>) -> DocRe
                 b't' => out.push('\t'),
                 b'u' => {
                     let code = parse_hex4(input, pos, ctx)?;
-                    let ch = decode_utf16_unit_ctx(input, pos, code, ctx)?;
-                    out.push(ch);
+                    push_utf16_unit_ctx(input, pos, code, ctx, &mut out)?;
                 }
                 _ => {
                     return Err(make_err(
@@ -253,13 +252,6 @@ fn parse_json_string_ctx(input: &str, pos: &mut usize, ctx: PtrCtx<'_>) -> DocRe
                 }
             }
         } else {
-            let Some(ch) = input[*pos..].chars().next() else {
-                return Err(make_err(
-                    ErrorKind::BadDocument,
-                    Some(ctx.resolve()),
-                    "invalid UTF-8 in string",
-                ));
-            };
             out.push(ch);
             *pos += ch.len_utf8();
         }
@@ -271,21 +263,23 @@ fn parse_json_string_ctx(input: &str, pos: &mut usize, ctx: PtrCtx<'_>) -> DocRe
     ))
 }
 
-pub(crate) fn decode_utf16_unit(
+pub(crate) fn push_utf16_unit(
     input: &str,
     pos: &mut usize,
     code: u16,
     ptr: &str,
-) -> DocResult<char> {
-    decode_utf16_unit_ctx(input, pos, code, PtrCtx::Static(ptr))
+    out: &mut String,
+) -> DocResult<()> {
+    push_utf16_unit_ctx(input, pos, code, PtrCtx::Static(ptr), out)
 }
 
-fn decode_utf16_unit_ctx(
+fn push_utf16_unit_ctx(
     input: &str,
     pos: &mut usize,
     code: u16,
     ctx: PtrCtx<'_>,
-) -> DocResult<char> {
+    out: &mut String,
+) -> DocResult<()> {
     if (0xD800..=0xDBFF).contains(&code) {
         if input.get(*pos..*pos + 2) != Some("\\u") {
             return Err(make_err(
@@ -304,13 +298,8 @@ fn decode_utf16_unit_ctx(
             ));
         }
         let full = 0x10000 + ((u32::from(code - 0xD800) << 10) | u32::from(lo - 0xDC00));
-        char::from_u32(full).ok_or_else(|| {
-            make_err(
-                ErrorKind::BadDocument,
-                Some(ctx.resolve()),
-                "invalid Unicode scalar value",
-            )
-        })
+        out.extend(char::from_u32(full));
+        Ok(())
     } else if (0xDC00..=0xDFFF).contains(&code) {
         Err(make_err(
             ErrorKind::BadDocument,
@@ -318,13 +307,8 @@ fn decode_utf16_unit_ctx(
             "lone low surrogate in string",
         ))
     } else {
-        char::from_u32(u32::from(code)).ok_or_else(|| {
-            make_err(
-                ErrorKind::BadDocument,
-                Some(ctx.resolve()),
-                "invalid Unicode scalar value",
-            )
-        })
+        out.extend(char::from_u32(u32::from(code)));
+        Ok(())
     }
 }
 
@@ -392,13 +376,7 @@ fn parse_json_number(input: &str, pos: &mut usize, ctx: PtrCtx<'_>) -> DocResult
     }
     let raw = &input[start..*pos];
     if is_float {
-        let num: f64 = raw.parse().map_err(|_| {
-            make_err(
-                ErrorKind::BadNumber,
-                Some(ctx.resolve()),
-                "floating-point number is out of range",
-            )
-        })?;
+        let num = raw.parse::<f64>().unwrap_or(f64::INFINITY);
         if !num.is_finite() {
             return Err(make_err(
                 ErrorKind::BadNumber,
@@ -421,15 +399,7 @@ fn parse_json_number(input: &str, pos: &mut usize, ctx: PtrCtx<'_>) -> DocResult
     }
 }
 
-fn parse_scalar(input: &str, pos: &mut usize, ctx: PtrCtx<'_>) -> DocResult<DocValue> {
-    let bytes = input.as_bytes();
-    let b = *bytes.get(*pos).ok_or_else(|| {
-        make_err(
-            ErrorKind::BadDocument,
-            Some(ctx.resolve()),
-            "unexpected end of JSON document",
-        )
-    })?;
+fn parse_scalar(input: &str, pos: &mut usize, b: u8, ctx: PtrCtx<'_>) -> DocResult<DocValue> {
     match b {
         b'"' => Ok(DocValue::Text(parse_json_string_ctx(input, pos, ctx)?)),
         b't' if input[*pos..].starts_with("true") => {
@@ -543,7 +513,7 @@ fn open_json_value(
                 Ok(None)
             }
         }
-        _ => parse_scalar(input, pos, PtrCtx::Frames(frames)).map(Some),
+        _ => parse_scalar(input, pos, b, PtrCtx::Frames(frames)).map(Some),
     }
 }
 
@@ -659,14 +629,7 @@ pub(crate) fn write_json_str(out: &mut String, s: &str) {
     out.push('"');
 }
 
-pub(crate) fn format_float(out: &mut String, num: f64) -> DocResult<()> {
-    if !num.is_finite() {
-        return Err(make_err(
-            ErrorKind::BadNumber,
-            None,
-            "non-finite floating-point value cannot be serialized",
-        ));
-    }
+pub(crate) fn format_float(out: &mut String, num: f64) {
     let clean = if num == 0.0 { 0.0 } else { num };
     let start = out.len();
     let _ = write!(out, "{clean}");
@@ -674,7 +637,6 @@ pub(crate) fn format_float(out: &mut String, num: f64) -> DocResult<()> {
     if !written.contains('.') && !written.contains('e') && !written.contains('E') {
         out.push_str(".0");
     }
-    Ok(())
 }
 
 enum JsonWriteItem<'a> {
@@ -683,7 +645,15 @@ enum JsonWriteItem<'a> {
     Key(&'a str),
 }
 
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "preserves Result signature expected by schema_gen.rs"
+)]
 pub(crate) fn format_json(root: &DocValue) -> DocResult<String> {
+    Ok(format_json_string(root))
+}
+
+pub(crate) fn format_json_string(root: &DocValue) -> String {
     let mut out = String::new();
     let mut stack = vec![JsonWriteItem::Value(root)];
     while let Some(item) = stack.pop() {
@@ -700,7 +670,7 @@ pub(crate) fn format_json(root: &DocValue) -> DocResult<String> {
                 DocValue::Int(n) => {
                     let _ = write!(out, "{n}");
                 }
-                DocValue::Float(f) => format_float(&mut out, *f)?,
+                DocValue::Float(f) => format_float(&mut out, *f),
                 DocValue::Text(s) => write_json_str(&mut out, s),
                 DocValue::List(items) => {
                     out.push('[');
@@ -726,5 +696,5 @@ pub(crate) fn format_json(root: &DocValue) -> DocResult<String> {
             },
         }
     }
-    Ok(out)
+    out
 }
