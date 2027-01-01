@@ -9,6 +9,10 @@ version = "0.0.0"
 [[package]]
 name = "dql-lsp"
 version = "0.0.0"
+dependencies = [
+ "dql-lang",
+ "dtl-lang",
+]
 
 [[package]]
 name = "dql-run"
