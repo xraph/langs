@@ -613,12 +613,7 @@ impl Reader {
             }
             return Ok(Operand::Literal(doc_to_literal(&fields[0].1)));
         }
-        if let DocValue::Text(s) = val
-            && let Some(name) = parse_param_name(s)
-        {
-            return Ok(Operand::Param(name.to_string()));
-        }
-        Ok(Operand::Literal(doc_to_literal(val)))
+        Ok(parse_plain_operand(val))
     }
 
     pub(crate) fn parse_expr(&mut self, val: &DocValue, ptr: &str) -> Result<Expr, ()> {
@@ -3544,7 +3539,7 @@ impl Reader {
             } else if matches!(cv, DocValue::List(_)) {
                 SetValue::Operand(Operand::Literal(doc_to_literal(cv)))
             } else {
-                SetValue::Operand(self.parse_operand(cv, &cp)?)
+                SetValue::Operand(parse_plain_operand(cv))
             };
             assignments.push((col.clone(), set_val));
         }
@@ -3676,6 +3671,15 @@ fn is_valid_ident(s: &str) -> bool {
         return false;
     }
     bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn parse_plain_operand(val: &DocValue) -> Operand {
+    if let DocValue::Text(s) = val
+        && let Some(name) = parse_param_name(s)
+    {
+        return Operand::Param(name.to_string());
+    }
+    Operand::Literal(doc_to_literal(val))
 }
 
 pub(crate) fn doc_to_literal(root: &DocValue) -> Literal {
