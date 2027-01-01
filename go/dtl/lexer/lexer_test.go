@@ -389,6 +389,30 @@ func TestTokenize_StringInterpolation(t *testing.T) {
 	}
 }
 
+// Every line ending the lexer knows ends a line comment. A bare \r used to
+// leave the next line inside the comment.
+func TestTokenize_LineCommentEndsAtAnyNewline(t *testing.T) {
+	for _, nl := range []string{"\n", "\r\n", "\r"} {
+		tokens, errs := Tokenize("a -- note" + nl + "and b")
+		assertNoErrors(t, errs)
+		assertTokenTypes(t, tokens, []TokenType{TokenIdent, TokenNewline, TokenAnd, TokenIdent, TokenEOF})
+		if got := tokens[2].Pos; got.Line != 2 || got.Column != 1 {
+			t.Errorf("%q: and at %d:%d, want 2:1", nl, got.Line, got.Column)
+		}
+	}
+}
+
+// A string opens once, however many interpolations sit side by side in it.
+func TestTokenize_StringInterpolation_Adjacent(t *testing.T) {
+	tokens, errs := Tokenize(`"{a}{b}"`)
+	assertNoErrors(t, errs)
+	assertTokenTypes(t, tokens, []TokenType{
+		TokenStringStart, TokenInterpStart, TokenIdent, TokenInterpEnd,
+		TokenInterpStart, TokenIdent, TokenInterpEnd,
+		TokenStringEnd, TokenEOF,
+	})
+}
+
 func TestTokenize_StringInterpolation_MultipleExprs(t *testing.T) {
 	// "{a} and {b}"
 	tokens, errs := Tokenize(`"{a} and {b}"`)

@@ -437,9 +437,10 @@ func (l *Lexer) scanString() {
 					l.emitAt(TokenStringPart, buf.String(), startPos)
 				}
 				buf.Reset()
-			} else {
-				l.emitAt(TokenStringStart, buf.String(), startPos)
-				buf.Reset()
+			} else if l.lastTokenType() != TokenInterpEnd {
+				// Right after an interpolation this string is already open:
+				// a second start here ended `"{a}{b}"` at its first part.
+				l.emitAt(TokenStringStart, "", startPos)
 			}
 			l.advance() // consume {
 			l.emit(TokenInterpStart, "{")
@@ -805,7 +806,8 @@ func (l *Lexer) scanOperator() {
 func (l *Lexer) skipLineComment() {
 	l.advance() // first -
 	l.advance() // second -
-	for !l.atEnd() && l.peek() != '\n' {
+	// A bare \r ends a line too. Reading past it swallowed the next line.
+	for !l.atEnd() && l.peek() != '\n' && l.peek() != '\r' {
 		l.advance()
 	}
 }

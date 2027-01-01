@@ -2,7 +2,11 @@ package parser
 
 import (
 	"fmt"
+	"maps"
+	"reflect"
+	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/xraph/langs/go/dtl/ast"
 	"github.com/xraph/langs/go/dtl/lexer"
@@ -31,6 +35,11 @@ type Parser struct {
 	inPattern    bool
 	suppressInOp bool
 	depth        int
+	errorAt      int // index of the token at the first error
+
+	// For the second parse in explainOperator.
+	correctedAt int  // index of the token that was replaced
+	unclear     bool // replacing it may give something else than was meant
 }
 
 const maxParseDepth = 256
@@ -54,6 +63,16 @@ func Parse(source string) (*ast.FnAST, []ParseError) {
 	}
 	p.current = tokens[0]
 
+	fn := p.parseSource()
+	if len(p.errors) > 0 {
+		p.explainOperator(func(p *Parser) any { return p.parseSource() })
+		return fn, p.errors
+	}
+	return fn, nil
+}
+
+// parseSource parses functions and type definitions up to the end of input.
+func (p *Parser) parseSource() *ast.FnAST {
 	fn := p.parseFunction()
 	allFns := []*ast.FnAST{fn}
 	allTypes := append([]ast.TypeDefStmt(nil), fn.TypeDefs...)
@@ -79,14 +98,12 @@ func Parse(source string) (*ast.FnAST, []ParseError) {
 	if len(p.errors) == 0 && p.current.Type != lexer.TokenEOF {
 		p.addError(fmt.Sprintf("unexpected token after function body: %s", friendlyTokenName(p.current.Type)))
 	}
-
-	if len(p.errors) > 0 {
-		return fn, p.errors
-	}
-	return fn, nil
+	return fn
 }
 
-// ParseExpression parses a standalone expression (for inline execute).
+// ParseExpression parses a standalone expression (for inline execute). The
+// expression must span the whole source: only newlines and comments may follow
+// it, and anything else is an error.
 func ParseExpression(source string) (ast.ExprNode, []ParseError) {
 	tokens, lexErrs := lexer.Tokenize(source)
 	p := &Parser{tokens: tokens}
@@ -101,12 +118,26 @@ func ParseExpression(source string) (ast.ExprNode, []ParseError) {
 		return nil, p.errors
 	}
 	p.current = tokens[0]
-	p.skipNewlines()
-	expr := p.parseExpr()
+	expr := p.parseWholeExpr()
 	if len(p.errors) > 0 {
+		p.explainOperator(func(p *Parser) any { return p.parseWholeExpr() })
 		return expr, p.errors
 	}
 	return expr, nil
+}
+
+// parseWholeExpr parses an expression up to the end of input.
+func (p *Parser) parseWholeExpr() ast.ExprNode {
+	p.skipNewlines()
+	expr := p.parseExpr()
+	// An earlier error already explains whatever is left.
+	if len(p.errors) == 0 {
+		p.skipLayout()
+		if p.current.Type != lexer.TokenEOF {
+			p.addError(p.unexpectedAfter("expression"))
+		}
+	}
+	return expr
 }
 
 // --- Token Navigation ---
@@ -218,15 +249,952 @@ func (p *Parser) skipNewlines() {
 // INDENT/DEDENT for its block tracking — multi-line object and array literals
 // must ignore them.
 func (p *Parser) skipLayout() {
-	for p.current.Type == lexer.TokenNewline ||
-		p.current.Type == lexer.TokenIndent ||
-		p.current.Type == lexer.TokenDedent {
+	for isLayoutToken(p.current.Type) {
 		p.advance()
 	}
 }
 
+func isLayoutToken(tt lexer.TokenType) bool {
+	return tt == lexer.TokenNewline || tt == lexer.TokenIndent || tt == lexer.TokenDedent
+}
+
 func (p *Parser) addError(msg string) {
+	if len(p.errors) == 0 {
+		p.errorAt = p.pos
+	}
 	p.errors = append(p.errors, ParseError{Pos: p.current.Pos, Message: msg})
+}
+
+// unexpectedAfter describes the current token as left over after a complete
+// construct.
+func (p *Parser) unexpectedAfter(construct string) string {
+	found := friendlyTokenName(p.current.Type)
+	switch p.current.Type {
+	case lexer.TokenString, lexer.TokenStringStart:
+		found = "a text string"
+	default:
+		if p.current.Val != "" {
+			found = strconv.Quote(p.current.Val)
+		}
+	}
+	return fmt.Sprintf("unexpected %s after %s", found, construct)
+}
+
+// explainOperator adds to the first error what an author has to know when it
+// comes from a word operator in upper or mixed case. Keywords are lower case,
+// so AND is a name like any other.
+//
+// It says so only when lower case gets the parser past the word and what it
+// applies to. `{a: b Or: c}` lacks a comma, and there Or is a name.
+//
+// It offers a correction only when replacing that one word is certain to be
+// right. The whole source then parses, which is found out by parsing it again,
+// standsApart holds, and so do joinsChecks and isPutToUse in the new tree. In
+// every other case the message just says what is wrong, because a rule corrected
+// to mean something else is worse than an error.
+func (p *Parser) explainOperator(parse func(*Parser) any) {
+	at := p.errorAt
+	if at == 0 || at >= len(p.tokens) {
+		return
+	}
+	found := p.tokens[at]
+	if at+1 < len(p.tokens) && wordOperator(found) == "not" && wordOperator(p.tokens[at+1]) == "in" {
+		p.errors[0].Message += `; DTL has no "not in" operator`
+		return
+	}
+	if !isMiscased(found) {
+		// `NOT x` reads NOT as a name, which leaves x as the unexpected token.
+		at--
+		if !isMiscased(p.tokens[at]) || !values[found.Type] || at > 0 && qualifies[p.tokens[at-1].Type] {
+			return
+		}
+	}
+	word := p.tokens[at]
+	op := wordOperator(word)
+	tokens := slices.Clone(p.tokens)
+	tokens[at].Val = op
+	tokens[at].Type, _ = lexer.KeywordType(op)
+	corrected := &Parser{tokens: tokens, current: tokens[0], correctedAt: at}
+	tree := parse(corrected)
+	if !corrected.tookOperand(at) {
+		return // the word is a name, or an operator cannot stand here at all
+	}
+	p.errors[0].Message += "; DTL's operators are lower case"
+	if len(tokens) > maxJudgedTokens {
+		return
+	}
+	j := newJudge()
+	path := j.pathTo(tree, word.Pos)
+	parses := len(corrected.errors) == 0
+	if parses || strings.Contains(corrected.errors[0].Message, valueNotUsed) {
+		if stmt := j.droppedIn(path, parses); stmt != nil {
+			p.errors[0].Message += "; the value of this statement is not used"
+			if !j.mayAct(stmt) {
+				p.errors[0].Message += ", so a check in it does not change the result unless it raises"
+			}
+			return
+		}
+	}
+	if slices.ContainsFunc(tokens, func(tok lexer.Token) bool { return isMiscased(tok) || isConstantName(tok) }) {
+		return // one replacement is not enough
+	}
+	if !parses || corrected.unclear || !corrected.standsApart(at) {
+		return
+	}
+	if j.learn(tree); j.joinsChecks(path) && j.isPutToUse(path) && j.work <= maxWork {
+		p.errors[0].Message += fmt.Sprintf("; did you mean %q instead of %q?", op, word.Val)
+	}
+}
+
+// standsApart reports whether the word operator at index `at` has only plain
+// operands around it, up to the bracket, comma or statement that holds them.
+// Those bind as in other languages. Anything else, such as a pipe, a `??`, or
+// an if, try or raise that nothing closes, might be meant to end before the
+// operator or to take it in, and only the author knows.
+func (p *Parser) standsApart(at int) bool {
+	op := p.tokens[at].Type
+	assigned, sawIn := false, false
+	for _, step := range []int{-1, 1} {
+		depth, chain := 0, 0
+		if op == lexer.TokenIn {
+			chain = 1
+		}
+		for i := at + step; i >= 0 && i < len(p.tokens) && depth >= 0; i += step {
+			tt := p.tokens[i].Type
+			if n := nesting[tt]; n != 0 {
+				depth += n * step
+				continue
+			}
+			switch {
+			case depth > 0 || values[tt] || joins[tt] || isLayoutToken(tt):
+				continue
+			case compares[tt]:
+				// Comparisons do not chain. In `x => a == b in c` the lambda has
+				// ended, and it is the lambda that would be looked for in c.
+				if chain++; chain > 1 {
+					return false
+				}
+				sawIn = sawIn || tt == lexer.TokenIn
+				continue
+			case connects[tt]:
+				chain = 0
+				continue
+			case !bounds[step][tt]:
+				return false // `!` too: not every language reads `!a in b` as !(a in b)
+			}
+			assigned = assigned || tt == lexer.TokenAssign
+			break
+		}
+	}
+	// `let v = a and b in v` might be meant as a `let ... in ...`.
+	return !assigned || !sawIn
+}
+
+var (
+	nesting = map[lexer.TokenType]int{
+		lexer.TokenLParen: 1, lexer.TokenLBracket: 1, lexer.TokenLBrace: 1, lexer.TokenStringStart: 1, lexer.TokenInterpStart: 1,
+		lexer.TokenRParen: -1, lexer.TokenRBracket: -1, lexer.TokenRBrace: -1, lexer.TokenStringEnd: -1, lexer.TokenInterpEnd: -1,
+	}
+	values = map[lexer.TokenType]bool{
+		lexer.TokenIdent: true, lexer.TokenInt: true, lexer.TokenFloat: true, lexer.TokenString: true, lexer.TokenStringStart: true,
+		lexer.TokenTrue: true, lexer.TokenFalse: true, lexer.TokenNull: true,
+	}
+	// joins are what may stand between values. The head of a lambda is one of
+	// them, because what counts is where the lambda stands: in brackets, or
+	// after a pipe.
+	joins = map[lexer.TokenType]bool{
+		lexer.TokenDot: true, lexer.TokenQDot: true, lexer.TokenColonColon: true, lexer.TokenColon: true,
+		lexer.TokenArrow: true, lexer.TokenFn: true,
+		lexer.TokenPlus: true, lexer.TokenMinus: true, lexer.TokenPlusPlus: true,
+		lexer.TokenStar: true, lexer.TokenSlash: true, lexer.TokenPercent: true,
+		lexer.TokenNot: true,
+	}
+	// qualifies are what makes a name the last part of a longer one: user.In.
+	qualifies = map[lexer.TokenType]bool{lexer.TokenDot: true, lexer.TokenQDot: true, lexer.TokenColonColon: true}
+	compares  = map[lexer.TokenType]bool{
+		lexer.TokenEq: true, lexer.TokenNe: true, lexer.TokenLt: true, lexer.TokenGt: true, lexer.TokenLe: true, lexer.TokenGe: true,
+		lexer.TokenIn: true,
+	}
+	connects = map[lexer.TokenType]bool{
+		lexer.TokenAnd: true, lexer.TokenAmpAmp: true, lexer.TokenOr: true, lexer.TokenPipePipe: true,
+	}
+	// bounds are what may stand before (-1) and after (1) all of that.
+	bounds = map[int]map[lexer.TokenType]bool{
+		-1: {lexer.TokenComma: true, lexer.TokenAssign: true, lexer.TokenThinArrow: true, lexer.TokenIf: true, lexer.TokenReturn: true},
+		1: {lexer.TokenComma: true, lexer.TokenThen: true, lexer.TokenLet: true, lexer.TokenReturn: true, lexer.TokenUse: true,
+			lexer.TokenEOF: true},
+	}
+)
+
+// markUnclear notes that the corrected operator is part of an expression that
+// began at index start and whose reading depends on it.
+func (p *Parser) markUnclear(start int) {
+	p.unclear = p.unclear || start < p.correctedAt && p.correctedAt < p.pos
+}
+
+const (
+	// maxJudgedTokens keeps the functions below, which recurse once per operator
+	// of a chain, from using up the stack.
+	maxJudgedTokens = 20_000
+	// maxWork is how many nodes they may look at, all together. It is ten times
+	// the longest source. Whatever takes more gets no correction.
+	maxWork = 200_000
+)
+
+// judge decides whether a correction is certain to be right.
+type judge struct {
+	work     int                   // nodes looked at so far
+	constant map[any]bool          // what isConstant said, by node
+	reached  map[any]bool          // what reaches said, by let
+	traits   map[string]trait      // what the source says about a name, see nameOf
+	params   map[string][][]string // of each function in the source that has the name
+	types    map[string]ast.TypeNode
+	learned  bool // traits has changed
+}
+
+// A trait takes something away from what a name can be used for. A name has it
+// everywhere in the source, also where another one of that name is meant. So a
+// name that is defined twice can only lose a correction by that.
+type trait uint8
+
+const (
+	noFlag    trait = 1 << iota // not a true or false that depends on the data
+	noList                      // nothing can be found in it
+	noData                      // put together in the source, not looked up
+	fixed                       // a constant
+	trueFalse                   // never anything but true or false
+)
+
+func newJudge() *judge {
+	return &judge{constant: map[any]bool{}, reached: map[any]bool{}, traits: map[string]trait{}, params: map[string][][]string{}}
+}
+
+// scalars are the types in which nothing can be found.
+var scalars = []string{"string", "int", "float", "number", "bool", "datetime"}
+
+// nameOf returns the name under which traits has expr: a variable as it is, a
+// function with (), a field with a dot before it, an element with [] after it.
+func nameOf(expr ast.ExprNode) string {
+	switch e := expr.(type) {
+	case *ast.IdentExpr:
+		return e.Name
+	case *ast.FnCallExpr:
+		return e.Name + "()"
+	case *ast.PipeExpr:
+		return e.Function + "()"
+	case *ast.FieldAccessExpr:
+		return "." + e.Field
+	case *ast.IndexExpr:
+		if lit, ok := e.Index.(*ast.LiteralExpr); ok && lit.Type == "string" {
+			return fmt.Sprint(".", lit.Value)
+		}
+		if _, ok := e.Object.(*ast.IndexExpr); !ok { // a type says nothing about those
+			return nameOf(e.Object) + "[]"
+		}
+	}
+	return ""
+}
+
+func (j *judge) has(expr ast.ExprNode, t trait) bool {
+	return j.traits[nameOf(expr)]&t != 0
+}
+
+func (j *judge) mark(name string, t trait) {
+	if j.traits[name]|t != j.traits[name] {
+		j.traits[name] |= t
+		j.learned = true
+	}
+}
+
+func (j *judge) addFunction(name string, params []string) {
+	if !slices.ContainsFunc(j.params[name], func(other []string) bool { return slices.Equal(other, params) }) {
+		j.params[name] = append(j.params[name], params)
+		j.learned = true
+	}
+}
+
+// learn collects what the source says about its names: the types of parameters
+// and results, and the values of lets. One name can lead to the next, so it goes
+// on until there is nothing new.
+func (j *judge) learn(tree any) {
+	for j.learned = true; j.learned && j.work <= maxWork; {
+		j.learned = false
+		clear(j.constant)
+		j.learnFrom(tree)
+	}
+}
+
+func (j *judge) learnFrom(node any) {
+	if j.work > maxWork {
+		return
+	}
+	switch n := node.(type) {
+	case *ast.FnAST:
+		if j.types == nil { // helpers have the same ones
+			j.types = map[string]ast.TypeNode{}
+			for _, def := range n.TypeDefs {
+				j.types[def.Name] = def.Type
+			}
+			for _, def := range n.TypeDefs {
+				j.learnFields(def.Type)
+			}
+		}
+		call := n.Name + "()"
+		j.learnType(call, n.ReturnType)
+		j.learnResult(call, n.Body)
+		names := make([]string, 0, len(n.Params))
+		for _, param := range n.Params {
+			names = append(names, param.Name)
+			param.Type.IsArray = param.Type.IsArray || param.Variadic
+			j.learnType(param.Name, param.Type)
+			if param.Default != nil && !j.isTrueFalse(param.Default) {
+				j.mark(param.Name, noFlag)
+			}
+		}
+		j.addFunction(call, names)
+	case *ast.LetStmt:
+		j.learnValue(n.Name, n.Value)
+	case *ast.ForExpr:
+		j.learnElements([]string{n.Variable}, []ast.ExprNode{n.Iterable})
+		if n.Index != "" {
+			j.mark(n.Index, noFlag|noList|noData)
+		}
+	case *ast.FnCallExpr:
+		j.learnCall(n, n.Args)
+	case *ast.PipeExpr:
+		j.learnCall(n, append([]ast.ExprNode{n.Input}, n.Args...))
+	}
+	for _, child := range j.children(node) {
+		j.learnFrom(child)
+	}
+}
+
+func (j *judge) learnType(name string, t ast.TypeNode) {
+	j.learnFields(t)
+	if def, ok := j.types[t.Name]; ok {
+		def.IsArray = def.IsArray || t.IsArray
+		t = def
+	}
+	if t.IsArray {
+		j.mark(name, noFlag)
+		name += "[]"
+	}
+	kind := strings.ToLower(t.Name)
+	if !slices.Contains([]string{"", "any", "bool"}, kind) {
+		j.mark(name, noFlag)
+	}
+	if slices.Contains(scalars, kind) {
+		j.mark(name, noList)
+	}
+}
+
+// learnFields goes into the records written in t, and not into the types that t
+// names, because a type can have itself in it.
+func (j *judge) learnFields(t ast.TypeNode) {
+	for _, field := range t.Fields {
+		j.learnType("."+field.Name, field.Type)
+	}
+}
+
+// learnValue notes that name can stand for value.
+func (j *judge) learnValue(name string, value ast.ExprNode) {
+	j.work++
+	if lambda, ok := value.(*ast.LambdaExpr); ok {
+		j.addFunction(name+"()", lambda.Params)
+		if block, ok := lambda.Body.(*ast.BlockExpr); ok {
+			j.learnResult(name+"()", block.Stmts)
+		} else {
+			j.learnValue(name+"()", lambda.Body)
+		}
+	}
+	if j.isConstant(value) {
+		j.mark(name, fixed)
+	}
+	if !j.isData(value) {
+		j.mark(name, noData)
+	}
+	if !j.isTrueFalse(value) || !j.hasOnlyChecks(value) {
+		j.mark(name, noFlag)
+	}
+	if !j.isCollection(value) {
+		j.mark(name, noList)
+	}
+	if j.isFlag(value) {
+		j.mark(name, trueFalse)
+	}
+	if of := nameOf(value); of != "" {
+		j.mark(name+"[]", j.traits[of+"[]"])
+		j.mark(name+"()", j.traits[of+"()"])
+		for _, params := range j.params[of+"()"] {
+			j.addFunction(name+"()", params)
+		}
+	}
+}
+
+// learnResult does the same for a function and what it returns at the end.
+func (j *judge) learnResult(name string, stmts []ast.StmtNode) {
+	if len(stmts) == 0 {
+		return
+	}
+	switch last := stmts[resultAt(stmts)].(type) {
+	case *ast.ReturnStmt:
+		j.learnValue(name, last.Value)
+	case *ast.ExprStmt:
+		j.learnValue(name, last.Expr)
+	}
+}
+
+// learnCall follows the arguments of a call into a function in this source, or
+// into a lambda among them, which may get any of the others or their elements.
+func (j *judge) learnCall(call ast.ExprNode, args []ast.ExprNode) {
+	for _, params := range j.params[nameOf(call)] {
+		for i, param := range params {
+			if i < len(args) {
+				j.learnValue(param, args[i])
+			}
+		}
+	}
+	var others []ast.ExprNode
+	var params []string
+	for _, arg := range args {
+		if lambda, ok := arg.(*ast.LambdaExpr); ok {
+			params = append(params, lambda.Params...)
+			continue
+		}
+		others = append(others, arg)
+		if _, ok := arg.(*ast.IdentExpr); ok {
+			params = append(params, slices.Concat(j.params[nameOf(arg)+"()"]...)...)
+			j.work += len(params)
+		}
+	}
+	j.learnElements(params, others)
+}
+
+func (j *judge) learnElements(names []string, from []ast.ExprNode) {
+	isLiteral := func(e ast.ExprNode) bool { _, ok := e.(*ast.LiteralExpr); return ok }
+	onlyLiterals := !slices.ContainsFunc(from, func(e ast.ExprNode) bool { return !isLiteral(e) })
+	var t trait
+	for _, value := range from {
+		if !j.isTrueFalse(value) {
+			t |= noFlag
+		}
+		if isLiteral(value) && !onlyLiterals {
+			continue // where to start, or how many
+		}
+		if j.isConstant(value) {
+			t |= fixed | noList
+		}
+		if !j.isData(value) {
+			t |= noData
+		}
+		t |= (j.traits[nameOf(value)] | j.traits[nameOf(value)+"[]"]) & noList
+	}
+	for _, name := range names {
+		j.mark(name, t)
+	}
+}
+
+// pathTo returns the operator at pos and the nodes around it, up to node, or nil
+// if it is not there. The functions below judge a correction by them.
+func (j *judge) pathTo(node any, pos ast.Position) []any {
+	if expr, ok := node.(ast.ExprNode); ok && isTruthValue(expr) && expr.ExprPos() == pos {
+		return []any{node}
+	}
+	for _, child := range j.children(node) {
+		if path := j.pathTo(child, pos); path != nil {
+			return append(path, node) // from the operator up
+		}
+	}
+	return nil
+}
+
+// children returns the nodes directly below node.
+func (j *judge) children(node any) []any {
+	if j.work++; j.work > maxWork {
+		return nil
+	}
+	var nodes []any
+	var collect func(v reflect.Value)
+	collect = func(v reflect.Value) {
+		switch v.Kind() {
+		case reflect.Interface:
+			collect(v.Elem())
+		case reflect.Pointer:
+			if !v.IsNil() {
+				nodes = append(nodes, v.Interface())
+			}
+		case reflect.Struct:
+			for i := range v.NumField() {
+				collect(v.Field(i))
+			}
+		case reflect.Slice:
+			for i := range v.Len() {
+				collect(v.Index(i))
+			}
+		}
+	}
+	if v := reflect.ValueOf(node); v.Kind() == reflect.Pointer && !v.IsNil() {
+		collect(v.Elem())
+	}
+	return nodes
+}
+
+// joinsChecks reports whether every and, or, not and in that the operator is a
+// part of, or that is a part of it, applies to checks. In `role == "x" or "y"`
+// the author must have meant another comparison: "y" alone is always true.
+func (j *judge) joinsChecks(path []any) bool {
+	for _, node := range slices.Backward(path) {
+		if expr, ok := node.(ast.ExprNode); ok && isTruthValue(expr) {
+			return j.hasOnlyChecks(expr) // the outermost one
+		}
+	}
+	return len(path) > 0
+}
+
+// hasOnlyChecks reports whether every and, or, not and in below node, and node
+// itself, applies to checks.
+func (j *judge) hasOnlyChecks(node any) bool {
+	ok := true
+	switch n := node.(type) {
+	case *ast.UnaryExpr:
+		ok = n.Op != "!" || j.isCheck(n.Operand)
+	case *ast.BinaryExpr:
+		ok = !isLogical(n) || j.isCheck(n.Left) && j.isCheck(n.Right)
+	case *ast.InExpr:
+		ok = j.isCheck(n)
+	}
+	return ok && !slices.ContainsFunc(j.children(node), func(child any) bool { return !j.hasOnlyChecks(child) })
+}
+
+// isPutToUse reports whether everything around the operator uses what it gives.
+func (j *judge) isPutToUse(path []any) bool {
+	for i, node := range path[1:] {
+		if !j.uses(node, path[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// uses reports whether the result of node, or what it does, depends on child, a
+// node directly below it. A true or false has to be used as such, and not as an
+// index, say. The answer is no wherever that is not certain.
+func (j *judge) uses(node, child any) bool {
+	value, _ := child.(ast.ExprNode)
+	flag := j.isFlag(value)
+	switch n := node.(type) {
+	case *ast.ExprStmt, *ast.LetStmt, *ast.ReturnStmt, *ast.LambdaExpr, *ast.ArrayExpr, *ast.InterpolatedStringExpr:
+		return true
+	case *ast.FnCallExpr:
+		return j.params[nameOf(n)] == nil // or it is in this source, and may not use it
+	case *ast.FnAST:
+		if at := indexOf(n.Body, child); at >= 0 {
+			return j.reaches(n, n.Body, at)
+		}
+		// A default or a helper is used like a let before the body.
+		before := &ast.LetStmt{}
+		if helper, ok := child.(*ast.FnAST); ok {
+			before.Name = helper.Name
+		}
+		for _, param := range n.Params {
+			if value != nil && param.Default == value {
+				before.Name = param.Name
+			}
+		}
+		return j.reaches(n, append([]ast.StmtNode{before}, n.Body...), 0)
+	case *ast.BlockExpr:
+		return j.reaches(n, n.Stmts, indexOf(n.Stmts, child))
+	case *ast.BinaryExpr:
+		if isTruthValue(n) && !isLogical(n) {
+			return j.isCheck(n) && j.isCheck(value)
+		}
+		return !flag || isLogical(n) || n.Op == "++"
+	case *ast.UnaryExpr:
+		return !flag || n.Op == "!"
+	case *ast.InExpr:
+		return j.isData(value) // of a map, only the keys count
+	case *ast.IfExpr:
+		if value == n.Condition {
+			return j.isCheck(value) // a text or a list is as good as true
+		}
+		return j.isCheck(n.Condition) && j.hasOnlyChecks(n.Condition)
+	case *ast.CoalesceExpr:
+		return value == n.Left || j.isData(n.Left)
+	case *ast.TryExpr:
+		return value == n.Expr || !j.isConstant(n.Expr)
+	case *ast.MatchExpr:
+		taken := map[string]bool{}
+		for _, arm := range n.Arms {
+			lit, ok := arm.Pattern.(*ast.LiteralPattern)
+			if arm.Body == value {
+				return !j.isConstant(n.Subject) && (!ok || !taken[fmt.Sprint(lit.Value)])
+			}
+			if !ok {
+				return false // it may take everything that a later arm is for
+			}
+			taken[fmt.Sprint(lit.Value)] = true
+		}
+		return false
+	case *ast.ForExpr:
+		if value == n.Body {
+			return j.isCollection(n.Iterable)
+		}
+		names := map[string]bool{}
+		j.addNames(names, n.Body)
+		return names[n.Variable] && j.isPutToUseIn([]any{n}, n.Body, n.Variable)
+	case *ast.PipeExpr:
+		return j.params[nameOf(n)] == nil && (!flag || value != n.Input && n.Function != "")
+	case *ast.ObjectExpr:
+		at := slices.IndexFunc(n.Fields, func(f ast.ObjectField) bool { return f.Value == value })
+		if n.Fields[at].Spread {
+			return j.isData(value)
+		}
+		return !slices.ContainsFunc(n.Fields[at+1:], func(f ast.ObjectField) bool {
+			return f.Spread && !j.isData(f.Value) || !f.Spread && f.Key == n.Fields[at].Key
+		})
+	case *ast.IndexExpr:
+		return !flag && (value == n.Index || j.isData(value))
+	case *ast.FieldAccessExpr:
+		return j.isData(value)
+	case *ast.SpreadExpr, *ast.QueryExpr:
+		return !flag
+	}
+	return false
+}
+
+// reaches reports whether the statement at index at of block gives the result, or
+// is a let and every place that mentions it puts it to use.
+func (j *judge) reaches(block any, stmts []ast.StmtNode, at int) bool {
+	let, ok := stmts[at].(*ast.LetStmt)
+	if !ok {
+		return j.isUsed(stmts, at)
+	}
+	reached, known := j.reached[let]
+	if !known {
+		reached = j.work <= maxWork && j.isUsed(stmts, at) && !slices.ContainsFunc(stmts[at+1:], func(s ast.StmtNode) bool {
+			return !j.isPutToUseIn([]any{block}, s, let.Name)
+		})
+		j.reached[let] = reached
+	}
+	return reached
+}
+
+// isPutToUseIn reports whether that holds for every mention of name in node.
+// around has the nodes around it, from the outside in.
+func (j *judge) isPutToUseIn(around []any, node any, name string) bool {
+	around = append(around, node)
+	mentioned := false
+	switch n := node.(type) {
+	case *ast.IdentExpr:
+		mentioned = n.Name == name
+	case *ast.FnCallExpr:
+		mentioned = n.Name == name
+	case *ast.PipeExpr:
+		mentioned = n.Function == name
+	}
+	if mentioned {
+		path := slices.Clone(around)
+		slices.Reverse(path)
+		if !j.joinsChecks(path) || !j.isPutToUse(path) {
+			return false
+		}
+	}
+	return !slices.ContainsFunc(j.children(node), func(child any) bool { return !j.isPutToUseIn(around, child, name) })
+}
+
+func indexOf(stmts []ast.StmtNode, node any) int {
+	return slices.IndexFunc(stmts, func(s ast.StmtNode) bool { return s == node })
+}
+
+// droppedIn returns the statement with the operator in it if nothing uses its
+// value, or nil. For a let that takes the whole block, so it has to be complete.
+func (j *judge) droppedIn(path []any, complete bool) ast.StmtNode {
+	for i, node := range path {
+		var stmts []ast.StmtNode
+		switch n := node.(type) {
+		case *ast.FnAST:
+			stmts = n.Body
+		case *ast.BlockExpr:
+			stmts = n.Stmts
+		}
+		if len(stmts) == 0 {
+			continue
+		}
+		at := indexOf(stmts, path[i-1])
+		if at < 0 || j.isUsed(stmts, at) {
+			continue
+		}
+		let, isLet := stmts[at].(*ast.LetStmt)
+		if !isLet {
+			return stmts[at]
+		}
+		names := map[string]bool{}
+		for i, stmt := range stmts {
+			if i != at {
+				j.addNames(names, stmt)
+			}
+		}
+		if complete && !names[let.Name] {
+			return stmts[at]
+		}
+	}
+	return nil
+}
+
+// resultAt returns the index of the statement that gives the result.
+func resultAt(stmts []ast.StmtNode) int {
+	last := slices.IndexFunc(stmts, func(s ast.StmtNode) bool { _, ok := s.(*ast.ReturnStmt); return ok })
+	if last < 0 {
+		last = len(stmts) - 1
+	}
+	return last
+}
+
+// mayAct reports whether node calls something, which can then have an effect
+// that has nothing to do with its value.
+func (j *judge) mayAct(node any) bool {
+	switch node.(type) {
+	case *ast.FnCallExpr, *ast.PipeExpr, *ast.QueryExpr:
+		return true
+	}
+	return slices.ContainsFunc(j.children(node), j.mayAct)
+}
+
+// isUsed reports whether the value of the statement at index at is the result
+// of the block, or a let that goes into the result.
+func (j *judge) isUsed(stmts []ast.StmtNode, at int) bool {
+	last := resultAt(stmts)
+	needed := map[string]bool{} // names whose values go into the result
+	for i := last; i >= at; i-- {
+		let, isLet := stmts[i].(*ast.LetStmt)
+		used := i == last && !isLet || isLet && needed[let.Name]
+		if i == at {
+			return used
+		}
+		if isLet {
+			delete(needed, let.Name)
+		}
+		if used {
+			j.addNames(needed, stmts[i])
+		}
+	}
+	return false // it comes after the return
+}
+
+// addNames adds the names that node uses to names, without those that a lambda,
+// a for or a let in it defines.
+func (j *judge) addNames(names map[string]bool, node any) {
+	inner := map[string]bool{}
+	switch n := node.(type) {
+	case *ast.IdentExpr:
+		names[n.Name] = true
+	case *ast.FnCallExpr:
+		names[n.Name] = true
+	case *ast.PipeExpr:
+		names[n.Function] = true
+	case *ast.LambdaExpr:
+		j.addNames(inner, n.Body)
+		for _, param := range n.Params {
+			delete(inner, param)
+		}
+		maps.Copy(names, inner)
+		return
+	case *ast.ForExpr:
+		j.addNames(names, n.Iterable)
+		j.addNames(inner, n.Body)
+		delete(inner, n.Variable)
+		delete(inner, n.Index)
+		maps.Copy(names, inner)
+		return
+	case *ast.BlockExpr:
+		for _, stmt := range slices.Backward(n.Stmts) {
+			if let, ok := stmt.(*ast.LetStmt); ok {
+				delete(inner, let.Name)
+			}
+			j.addNames(inner, stmt)
+		}
+		maps.Copy(names, inner)
+		return
+	}
+	for _, child := range j.children(node) {
+		j.addNames(names, child)
+	}
+}
+
+// isCheck reports whether expr can be true or false depending on the data. A
+// name can, unless the source says what it holds: whether that is a flag or a
+// text, a parser cannot tell otherwise.
+func (j *judge) isCheck(expr ast.ExprNode) bool {
+	switch e := expr.(type) {
+	case *ast.UnaryExpr:
+		return e.Op == "!" // hasOnlyChecks looks at what it applies to
+	case *ast.CoalesceExpr:
+		return j.isCheck(e.Left) && j.isTrueFalse(e.Right)
+	case *ast.InExpr:
+		return !j.isConstant(e) && !j.isFlag(e.Value) && !isLambda(e.Value) && j.isCollection(e.Collection)
+	case *ast.BinaryExpr:
+		if isLogical(e) || !isTruthValue(e) {
+			return isLogical(e)
+		}
+		if j.isFlag(e.Left) || j.isFlag(e.Right) {
+			return (e.Op == "==" || e.Op == "!=") && j.isTrueFalse(e.Left) && j.isTrueFalse(e.Right)
+		}
+		return !j.isConstant(e) && !isLambda(e.Left) && !isLambda(e.Right)
+	}
+	return isLookup(expr) && !j.isConstant(expr) && !j.has(expr, noFlag) && !j.isInScalar(expr)
+}
+
+// isInScalar reports whether expr looks for something in a text or a number.
+func (j *judge) isInScalar(expr ast.ExprNode) bool {
+	switch e := expr.(type) {
+	case *ast.FieldAccessExpr:
+		return j.has(e.Object, noList)
+	case *ast.IndexExpr:
+		return j.has(e.Object, noList)
+	}
+	return false
+}
+
+// isFlag reports whether expr is true or false and nothing else.
+func (j *judge) isFlag(expr ast.ExprNode) bool {
+	return isTruthValue(expr) || isLookup(expr) && j.has(expr, trueFalse)
+}
+
+func (j *judge) isTrueFalse(expr ast.ExprNode) bool {
+	lit, ok := expr.(*ast.LiteralExpr)
+	return ok && lit.Type == "bool" || j.isCheck(expr)
+}
+
+func isLambda(expr ast.ExprNode) bool {
+	_, ok := expr.(*ast.LambdaExpr)
+	return ok
+}
+
+// isData reports whether expr is looked up or worked out from names, so that it
+// can be anything.
+func (j *judge) isData(expr ast.ExprNode) bool {
+	return isLookup(expr) && !j.isConstant(expr) && !j.has(expr, noData)
+}
+
+func isLookup(expr ast.ExprNode) bool {
+	switch expr.(type) {
+	case *ast.IdentExpr, *ast.FieldAccessExpr, *ast.IndexExpr, *ast.FnCallExpr, *ast.PipeExpr:
+		return true
+	}
+	return false
+}
+
+// isLogical reports whether expr is an and, or, not or in.
+func isLogical(expr ast.ExprNode) bool {
+	switch e := expr.(type) {
+	case *ast.InExpr:
+		return true
+	case *ast.UnaryExpr:
+		return e.Op == "!"
+	case *ast.BinaryExpr:
+		return e.Op == "&&" || e.Op == "||"
+	}
+	return false
+}
+
+// isTruthValue reports whether expr is an operator that gives true or false.
+func isTruthValue(expr ast.ExprNode) bool {
+	comparison, ok := expr.(*ast.BinaryExpr)
+	return isLogical(expr) || ok && slices.Contains([]string{"==", "!=", "<", ">", "<=", ">="}, comparison.Op)
+}
+
+// isCollection reports whether something can be found in expr. Nothing is ever
+// in a text or a number.
+func (j *judge) isCollection(expr ast.ExprNode) bool {
+	switch e := expr.(type) {
+	case *ast.ArrayExpr:
+		return len(e.Elements) > 0
+	case *ast.ObjectExpr:
+		return len(e.Fields) > 0
+	case *ast.CoalesceExpr:
+		switch e.Right.(type) {
+		case *ast.ArrayExpr, *ast.ObjectExpr:
+			return j.isCollection(e.Left)
+		}
+		return j.isCollection(e.Left) && j.isCollection(e.Right)
+	case *ast.IdentExpr:
+		return !j.has(e, noList) // it may be a list written in the source
+	}
+	return j.isData(expr) && !j.has(expr, noList) && !j.isInScalar(expr)
+}
+
+// isConstant reports whether node has nothing to do with the data, because there
+// is no name in it, or it only picks something from a constant.
+func (j *judge) isConstant(node any) bool {
+	known, ok := j.constant[node]
+	if !ok {
+		if j.work++; j.work > maxWork {
+			return true
+		}
+		known = j.worksOutConstant(node)
+		j.constant[node] = known
+	}
+	return known
+}
+
+func (j *judge) worksOutConstant(node any) bool {
+	switch n := node.(type) {
+	case *ast.IdentExpr:
+		return j.has(n, fixed)
+	case *ast.QueryExpr:
+		return false
+	case *ast.LambdaExpr:
+		return true
+	case *ast.FieldAccessExpr:
+		return !j.isData(n.Object) // in `{k: "x", j: a}.k` the name is not what it picks
+	case *ast.IndexExpr:
+		return !j.isData(n.Object)
+	case *ast.FnCallExpr:
+		if j.has(n, fixed) {
+			return true
+		}
+	case *ast.PipeExpr:
+		if j.has(n, fixed) {
+			return true
+		}
+	}
+	return !slices.ContainsFunc(j.children(node), func(child any) bool { return !j.isConstant(child) })
+}
+
+// isConstantName reports whether tok looks like a constant but is a name in DTL,
+// such as TRUE or nil.
+func isConstantName(tok lexer.Token) bool {
+	return tok.Type == lexer.TokenIdent && slices.Contains([]string{"true", "false", "null", "nil", "none"}, strings.ToLower(tok.Val))
+}
+
+// isMiscased reports whether tok would be a word operator in lower case.
+func isMiscased(tok lexer.Token) bool {
+	return tok.Type == lexer.TokenIdent && wordOperator(tok) != ""
+}
+
+// tookOperand reports whether the operator at index at parsed, with something
+// after it. A colon after that is a sign of two entries without a comma between
+// them, as in `{a: Not b: c}`.
+func (p *Parser) tookOperand(at int) bool {
+	if len(p.errors) == 0 {
+		return true
+	}
+	operand := at + 1
+	for operand < len(p.tokens) && isLayoutToken(p.tokens[operand].Type) {
+		operand++
+	}
+	return p.errorAt > operand && p.errorAt < len(p.tokens) && p.tokens[p.errorAt].Type != lexer.TokenColon
+}
+
+// wordOperator returns the word operator tok spells in any letter case, or "".
+// Keywords are case-sensitive, so AND and Or lex as plain names.
+func wordOperator(tok lexer.Token) string {
+	op := strings.ToLower(tok.Val)
+	kw, _ := lexer.KeywordType(op)
+	if (tok.Type == lexer.TokenIdent || tok.Type == kw) && slices.Contains([]string{"and", "or", "not", "in"}, op) {
+		return op
+	}
+	return ""
 }
 
 // --- Function Declaration ---
@@ -414,6 +1382,8 @@ func (p *Parser) parseTypeDef() ast.TypeDefStmt {
 
 // --- Block Parsing ---
 
+const valueNotUsed = "; the value before it is not used"
+
 func (p *Parser) parseBlock() []ast.StmtNode {
 	stmts := make([]ast.StmtNode, 0, 4)
 
@@ -433,6 +1403,16 @@ func (p *Parser) parseBlock() []ast.StmtNode {
 		if stmt != nil {
 			stmts = append(stmts, stmt)
 		}
+		if len(p.errors) == 0 && !p.atStmtEnd(stmt) {
+			msg := p.unexpectedAfter("statement")
+			if _, ok := stmt.(*ast.ExprStmt); ok && p.match(lexer.TokenLet, lexer.TokenReturn, lexer.TokenUse) {
+				msg += valueNotUsed
+				if len(p.tokens) <= maxJudgedTokens && !newJudge().mayAct(stmt) {
+					msg += ", so a check there does not change the result unless it raises"
+				}
+			}
+			p.addError(msg)
+		}
 		p.skipNewlines()
 	}
 
@@ -441,6 +1421,32 @@ func (p *Parser) parseBlock() []ast.StmtNode {
 	}
 
 	return stmts
+}
+
+// atStmtEnd reports whether stmt, just parsed, is properly finished. A
+// statement ends with its line. Without this check the unused rest of a line
+// became a statement of its own: `return a == b c` returned `a == b` and left
+// `c` behind as dead code.
+func (p *Parser) atStmtEnd(stmt ast.StmtNode) bool {
+	switch p.current.Type {
+	case lexer.TokenNewline, lexer.TokenDedent, lexer.TokenEOF, lexer.TokenRParen:
+		return true
+	case lexer.TokenLet, lexer.TokenReturn, lexer.TokenUse:
+		// These only ever start a statement, so `let y = x return y` on one
+		// line is unambiguous. Only a let or a use may come before them: the
+		// value of anything else would be dropped, as the check was in
+		// `x.site == site return x.active`.
+		switch stmt.(type) {
+		case *ast.LetStmt, *ast.UseStmt:
+			return true
+		}
+	}
+	// if, match and for consume the line break after them.
+	switch p.tokens[p.pos-1].Type {
+	case lexer.TokenNewline, lexer.TokenDedent:
+		return true
+	}
+	return false
 }
 
 func (p *Parser) parseStmt() ast.StmtNode {
@@ -866,6 +1872,7 @@ func (p *Parser) parseInterpolatedString() ast.ExprNode {
 			p.advance() // consume {
 			expr := p.parseExpr()
 			parts = append(parts, expr)
+			p.skipLayout()
 			if p.current.Type == lexer.TokenInterpEnd {
 				p.advance() // consume }
 			}
@@ -1044,6 +2051,7 @@ func (p *Parser) parseFnLambda() ast.ExprNode {
 // parseLetExpr parses `let name = value in body`, enabling local bindings
 // inside single-expression lambdas and nested expressions.
 func (p *Parser) parseLetExpr() ast.ExprNode {
+	start := p.pos
 	letTok := p.advance() // consume 'let'
 	nameTok := p.expect(lexer.TokenIdent)
 	p.expect(lexer.TokenAssign)
@@ -1056,6 +2064,8 @@ func (p *Parser) parseLetExpr() ast.ExprNode {
 	p.expect(lexer.TokenIn)
 	p.skipLayout()
 	body := p.parseExpr()
+	// Here `in` can end the value, and nothing marks the end of the body.
+	p.markUnclear(start)
 	return &ast.BlockExpr{
 		Pos: letTok.Pos,
 		Stmts: []ast.StmtNode{
@@ -1466,9 +2476,11 @@ const implicitLambdaParam = "<implicit>"
 // The shorthand is recognised only in an argument list, where a leading
 // comparison operator cannot be anything else.
 func (p *Parser) parseImplicitLambda() ast.ExprNode {
+	start := p.pos
 	op := p.advance()
 	p.skipLayout()
 	right := p.parseExpr()
+	p.markUnclear(start) // filter(> 0 and ok) compares with `0 and ok`
 
 	body := &ast.BinaryExpr{
 		Pos:   op.Pos,

@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -865,5 +866,60 @@ func TestCallLetLambda_selfRecursionHitsMaxDepth(t *testing.T) {
 	_, err := ex.Execute(context.Background(), &CompiledFunction{Name: "f", AST: fn}, nil)
 	if !errors.Is(err, ErrMaxDepth) {
 		t.Fatalf("err = %v, want ErrMaxDepth", err)
+	}
+}
+
+// foreignCtx is one that the context package cannot look into.
+type foreignCtx struct{ context.Context }
+
+func (foreignCtx) Value(any) any { return nil }
+
+func TestLexicalCallCtxEndsWithEitherContext(t *testing.T) {
+	for _, foreign := range []bool{false, true} {
+		for _, order := range [][]int{{0, 1, 2}, {1, 0, 2}, {2, 1, 0}} {
+			var ctxs [3]context.Context
+			var cancels [3]context.CancelFunc
+			for i := range ctxs {
+				ctxs[i], cancels[i] = context.WithCancel(context.Background())
+				defer cancels[i]()
+				if foreign {
+					ctxs[i] = foreignCtx{ctxs[i]}
+				}
+			}
+			// A lambda inside a lambda: one side is a joined context itself.
+			ctx := &lexicalCallCtx{lexical: &lexicalCallCtx{lexical: ctxs[0], caller: ctxs[1]}, caller: ctxs[2]}
+			var calls, stoppedCalls atomic.Int32
+			ctx.AfterFunc(func() { calls.Add(1) })
+			if stop := ctx.AfterFunc(func() { stoppedCalls.Add(1) }); !stop() || stop() {
+				t.Error("stop is true the first time only")
+			}
+			child, cancelChild := context.WithTimeout(ctx, time.Hour)
+			defer cancelChild()
+			select {
+			case <-ctx.Done():
+				t.Fatal("done before either context")
+			default:
+			}
+			for _, i := range order {
+				cancels[i]() // the later ones must change nothing
+			}
+			for _, done := range []<-chan struct{}{ctx.Done(), child.Done()} {
+				select {
+				case <-done:
+				case <-time.After(10 * time.Second):
+					t.Fatalf("foreign %v, order %v: not done", foreign, order)
+				}
+			}
+			if !errors.Is(child.Err(), context.Canceled) || !errors.Is(ctx.Err(), context.Canceled) {
+				t.Errorf("errors = %v, %v", ctx.Err(), child.Err())
+			}
+			for deadline := time.Now().Add(10 * time.Second); calls.Load() == 0 && time.Now().Before(deadline); {
+				time.Sleep(time.Millisecond)
+			}
+			time.Sleep(5 * time.Millisecond)
+			if calls.Load() != 1 || stoppedCalls.Load() != 0 {
+				t.Errorf("foreign %v, order %v: called %d times, and %d after stop", foreign, order, calls.Load(), stoppedCalls.Load())
+			}
+		}
 	}
 }

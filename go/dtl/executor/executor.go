@@ -63,6 +63,17 @@ type FunctionLookup interface {
 	GetCompiled(ctx context.Context, name string) (*CompiledFunction, bool)
 }
 
+// FunctionLoader is an optional extension of FunctionLookup for a lookup that
+// can tell a function that does not exist from one that exists but cannot run.
+type FunctionLoader interface {
+	// LoadCompiled returns the function, or nil and nil when the name is
+	// unknown. An error means the function was found and is unusable; name
+	// resolution stops there, so that a call never runs a different function
+	// of the same short name instead. Once ctx is done, return its error: it
+	// is the only one here that `try` must not catch.
+	LoadCompiled(ctx context.Context, name string) (*CompiledFunction, error)
+}
+
 // DebugEntry represents a single debug/print output line.
 type DebugEntry struct {
 	Timestamp time.Time `json:"timestamp"`
@@ -988,10 +999,10 @@ func (ex *Executor) callFunction(ec *evalCtx, name string, args []any) (any, err
 	}
 
 	// Check user-defined functions
-	if ex.lookup != nil {
-		if fn, ok := ex.lookup.GetCompiled(ec.ctx, name); ok {
-			return ex.callUserFunction(ec, fn, args)
-		}
+	if fn, err := ex.loadUserFunction(ec.ctx, name); err != nil {
+		return nil, err
+	} else if fn != nil {
+		return ex.callUserFunction(ec, fn, args)
 	}
 
 	// Implicit own-pack namespace fallback (after builtins and bare lookup)
@@ -1000,15 +1011,31 @@ func (ex *Executor) callFunction(ec *evalCtx, name string, args []any) (any, err
 			if bf, ok := ex.lookupBuiltin(qualified); ok {
 				return invokeBuiltin(ec, qualified, bf, args)
 			}
-			if ex.lookup != nil {
-				if fn, ok := ex.lookup.GetCompiled(ec.ctx, qualified); ok {
-					return ex.callUserFunction(ec, fn, args)
-				}
+			if fn, err := ex.loadUserFunction(ec.ctx, qualified); err != nil {
+				return nil, err
+			} else if fn != nil {
+				return ex.callUserFunction(ec, fn, args)
 			}
 		}
 	}
 
 	return nil, fmt.Errorf("function %q is not defined", name)
+}
+
+// loadUserFunction finds a user-defined function. It returns nil and nil for an
+// unknown name, and an error for a function that exists but cannot run.
+func (ex *Executor) loadUserFunction(ctx context.Context, name string) (*CompiledFunction, error) {
+	if ex.lookup == nil {
+		return nil, nil
+	}
+	if loader, ok := ex.lookup.(FunctionLoader); ok {
+		return loader.LoadCompiled(ctx, name)
+	}
+	fn, ok := ex.lookup.GetCompiled(ctx, name)
+	if !ok {
+		return nil, nil
+	}
+	return fn, nil
 }
 
 func invokeBuiltin(ec *evalCtx, name string, bf *BuiltinFunc, args []any) (any, error) {
@@ -1060,11 +1087,11 @@ func (ex *Executor) resolveViaUses(ec *evalCtx, name string, args []any) (any, e
 				v, err := invokeBuiltin(ec, qualified, bf, args)
 				return v, err, true
 			}
-			if ex.lookup != nil {
-				if fn, found := ex.lookup.GetCompiled(ec.ctx, qualified); found {
-					v, err := ex.callUserFunction(ec, fn, args)
-					return v, err, true
-				}
+			if fn, err := ex.loadUserFunction(ec.ctx, qualified); err != nil {
+				return nil, err, true
+			} else if fn != nil {
+				v, err := ex.callUserFunction(ec, fn, args)
+				return v, err, true
 			}
 		}
 	}
@@ -1318,16 +1345,37 @@ func (c *lexicalCallCtx) Done() <-chan struct{} {
 	default:
 		c.once.Do(func() {
 			c.done = make(chan struct{})
-			go func() {
-				select {
-				case <-ld:
-				case <-cd:
-				}
-				close(c.done)
-			}()
+			c.AfterFunc(func() { close(c.done) })
 		})
 		return c.done
 	}
+}
+
+// AfterFunc calls f in its own goroutine once either context is done, unless
+// stop is called first. It is the method the context package looks for. Unlike
+// Done it leaves nothing behind after stop, so a wait should use it.
+func (c *lexicalCallCtx) AfterFunc(f func()) (stop func() bool) {
+	var settled atomic.Bool // f was called or stopped
+	once := func() {
+		if settled.CompareAndSwap(false, true) {
+			f()
+		}
+	}
+	stopLexical, stopCaller := afterFunc(c.lexical, once), afterFunc(c.caller, once)
+	return func() bool {
+		stopLexical()
+		stopCaller()
+		return settled.CompareAndSwap(false, true)
+	}
+}
+
+// afterFunc is context.AfterFunc without a call to Done on a joined context,
+// which either side of another one can be.
+func afterFunc(ctx context.Context, f func()) (stop func() bool) {
+	if joined, ok := ctx.(*lexicalCallCtx); ok {
+		return joined.AfterFunc(f)
+	}
+	return context.AfterFunc(ctx, f)
 }
 
 func (ex *Executor) evalObject(ec *evalCtx, e *ast.ObjectExpr) (any, error) {

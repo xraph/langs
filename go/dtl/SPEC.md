@@ -157,12 +157,11 @@ values | filter(> 0) | avg() | round(2)
 
 -- Pipes also chain over whatever the host exposes. If an embedder registers
 -- a `query` builtin returning a row list, it composes the same way:
-query("sensor_readings")
-    | where timestamp > $start_date
-    | where sensor_id == "s1"
-    | select temperature, humidity
-    | order_by timestamp desc
-    | limit 100
+query("sensor_readings") |
+filter(r => r.timestamp > $start_date && r.sensor_id == "s1") |
+map(r => pick(r, ["timestamp", "temperature", "humidity"])) |
+sort_by("timestamp", "desc") |
+head(100)
 ```
 
 ### 6. Collection Operations
@@ -317,6 +316,60 @@ value | as_int()
 value | as_string()
 value | as_bool()
 value | as_datetime("YYYY-MM-DD")
+```
+
+### 14. Where an expression ends
+
+A standalone expression, such as a host's filter or computed column, must use
+all of its source. Only newlines and comments may follow it. Anything else is a
+parse error at the position of the first leftover token:
+
+```
+site == home and active      -- one expression
+site == home AND active      -- error: keywords are lower case, so AND is a name
+role not in blocked          -- error: write not (role in blocked)
+low < x < high               -- error: comparisons do not chain
+```
+
+To split an expression over lines, end a line with the operator and start the
+next one at the same indentation. A line cannot begin with `|`, `and` or any
+other operator that joins it to the line before. The exceptions are expressions
+that end by taking the line break themselves: an `if` without an `else`, a
+`match`, and a `for` or `fn` lambda whose body is an indented block of
+statements. An operator at the start of the line below one of these applies to
+the whole of it: `if a then b`, a new line and `and c` means
+`(if a then b) and c`.
+
+A pipeline takes in everything to its left and ends the expression. To use its
+result with another operator, put it in parentheses: `(rows | count()) > 3`.
+
+Inside a block, a statement ends with its line. The exception is `let` and
+`use`: a `let`, `return` or `use` may follow them on the same line. Nothing may
+follow any other statement on its line, because the value of the first one would
+be dropped:
+
+```
+fn(x): let y = x * 2 return y + 1         -- allowed
+fn(x): x.site == site return x.active     -- error: the site check does nothing
+fn(x): return (x.site == site) and (x.active)
+```
+
+This also holds after a block comment that spans lines: what follows it is still
+on the line where the comment ends.
+
+Lines below a `return` in the same block are allowed and never run. An indented
+block ends with its indentation. When the body of an `fn(x):` lambda starts on
+the same line instead, there is no indentation to end it: the block runs to the
+closing parenthesis around the lambda or, without one, takes in every line below
+in the block it stands in:
+
+```
+fn(x): return x
+y                            -- part of the lambda, never reached
+
+fn(x):
+  return x
+y                            -- error: the lambda has ended
 ```
 
 ---

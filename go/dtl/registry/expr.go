@@ -51,14 +51,10 @@ func (r *Registry) CompileExpr(source string) (*CompiledExpr, error) {
 		return nil, fmt.Errorf("parse error: %s", parseErrs[0].Error())
 	}
 
-	var resolver compiler.FunctionResolver = r
-	if r.loader != nil {
-		resolver = &registerResolver{registry: r, ctx: context.Background()}
-	}
-	comp := compiler.New(resolver)
-	free, deps, errs := comp.CompileStandaloneExpr(expr)
+	resolver := &registerResolver{registry: r, ctx: context.Background(), failures: map[string]error{}}
+	free, deps, errs := compiler.New(resolver.orRegistry()).CompileStandaloneExpr(expr)
 	if len(errs) > 0 {
-		return nil, fmt.Errorf("compile error: %s", errs[0].Error())
+		return nil, resolver.explain(errs[0])
 	}
 
 	return &CompiledExpr{
