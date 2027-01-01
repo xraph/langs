@@ -20,6 +20,7 @@ concurrency:
 
 permissions:
   contents: read
+  security-events: write
 
 jobs:
   detect:
@@ -97,65 +98,78 @@ jobs:
   dtl:
     needs: detect
     if: needs.detect.outputs.dtl == 'true'
+    uses: xraph/workflows/.github/workflows/go-ci.yml@v1
+    with:
+      go-versions: '["1.26"]'
+      working-directory: go/dtl
+      codecov-flag-name: go-dtl
+      prefer-makefile: false
+    secrets:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+  dtl-lsp:
+    needs: detect
+    if: needs.detect.outputs.dtl == 'true'
+    uses: xraph/workflows/.github/workflows/go-ci.yml@v1
+    with:
+      go-versions: '["1.26"]'
+      working-directory: go/dtl/cmd/dtl-lsp
+      codecov-flag-name: go-dtl-lsp
+      prefer-makefile: false
+    secrets:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+  dql:
+    needs: detect
+    if: needs.detect.outputs.dql == 'true'
+    uses: xraph/workflows/.github/workflows/go-ci.yml@v1
+    with:
+      go-versions: '["1.26"]'
+      working-directory: go/dql
+      codecov-flag-name: go-dql
+      prefer-makefile: false
+    secrets:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+  dql-lsp:
+    needs: detect
+    if: needs.detect.outputs.dql == 'true'
+    uses: xraph/workflows/.github/workflows/go-ci.yml@v1
+    with:
+      go-versions: '["1.26"]'
+      working-directory: go/dql/cmd/dql-lsp
+      codecov-flag-name: go-dql-lsp
+      prefer-makefile: false
+    secrets:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+  langserver:
+    needs: detect
+    if: needs.detect.outputs.langserver == 'true'
+    uses: xraph/workflows/.github/workflows/go-ci.yml@v1
+    with:
+      go-versions: '["1.26"]'
+      working-directory: go/langserver
+      codecov-flag-name: go-langserver
+      prefer-makefile: false
+    secrets:
+      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+  dtl-benchmarks:
+    needs: detect
+    if: needs.detect.outputs.dtl == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.3'
-          cache-dependency-path: 'go/**/go.sum'
-      - name: vet and test dtl
-        working-directory: go/dtl
-        run: |
-          go vet ./...
-          go test -race ./...
-      - name: vet and test dtl-lsp
-        working-directory: go/dtl/cmd/dtl-lsp
-        run: |
-          go vet ./...
-          go test -race ./...
+          cache-dependency-path: go/dtl/benchmarks/go.sum
       - name: test dtl benchmarks parity
         working-directory: go/dtl/benchmarks
         env:
           GOWORK: 'off'
         run: go test -run TestParity ./...
-
-  dql:
-    needs: detect
-    if: needs.detect.outputs.dql == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.26.3'
-          cache-dependency-path: 'go/**/go.sum'
-      - name: vet and test dql
-        working-directory: go/dql
-        run: |
-          go vet ./...
-          go test -race ./...
-      - name: vet and test dql-lsp
-        working-directory: go/dql/cmd/dql-lsp
-        run: |
-          go vet ./...
-          go test -race ./...
-
-  langserver:
-    needs: detect
-    if: needs.detect.outputs.langserver == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.26.3'
-          cache-dependency-path: 'go/**/go.sum'
-      - name: vet and test langserver
-        working-directory: go/langserver
-        run: |
-          go vet ./...
-          go test -race ./...
 
   spec-tools:
     needs: detect
