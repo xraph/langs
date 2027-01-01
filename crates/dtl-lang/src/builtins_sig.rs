@@ -1783,7 +1783,7 @@ pub(crate) const BUILTINS: &[BuiltinSig] = &[
         name: "sum_squares",
         min_args: 1,
         max_args: Some(1),
-        ret: RetKind::DecimalOrFloat,
+        ret: RetKind::Float,
         stability: Stability::Stable,
         data_dep: None,
         json_allowed: false,
@@ -2179,6 +2179,20 @@ pub(crate) fn lambda_param_tys(
     None
 }
 
+pub(crate) fn has_decimal_float_mix(args: &[DtlType]) -> bool {
+    let mut has_dec = false;
+    let mut has_flt = false;
+    for ty in args {
+        let target = match ty.unwrap_nullable() {
+            DtlType::Array(inner) => inner.unwrap_nullable(),
+            other => other,
+        };
+        has_dec |= matches!(target, DtlType::Decimal);
+        has_flt |= matches!(target, DtlType::Float);
+    }
+    has_dec && has_flt
+}
+
 pub(crate) fn resolve_return(
     sig: &BuiltinSig,
     args: &[DtlType],
@@ -2211,6 +2225,7 @@ pub(crate) fn resolve_return(
         RetKind::Object => DtlType::Object,
         RetKind::AbsNum => match args.first() {
             Some(DtlType::Int) => DtlType::Int,
+            Some(DtlType::Decimal) => DtlType::Decimal,
             _ => DtlType::Float,
         },
         RetKind::LastArg => args.last().cloned().unwrap_or(DtlType::Null),

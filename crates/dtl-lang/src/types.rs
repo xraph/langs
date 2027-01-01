@@ -57,7 +57,7 @@ impl DtlType {
 
     pub(crate) fn make_nullable(self) -> Self {
         match self {
-            Self::Nullable(_) | Self::Null | Self::Any | Self::Json => self,
+            Self::Nullable(_) | Self::Null => self,
             other => Self::Nullable(Box::new(other)),
         }
     }
@@ -69,6 +69,33 @@ impl DtlType {
     pub(crate) const fn is_num(&self) -> bool {
         matches!(self, Self::Int | Self::Float)
     }
+
+    pub(crate) fn contains_json(&self) -> bool {
+        has_nested_type(self, |t| matches!(t, Self::Json))
+    }
+
+    pub(crate) fn contains_bytes(&self) -> bool {
+        has_nested_type(self, |t| matches!(t, Self::Bytes))
+    }
+}
+
+fn has_nested_type(root: &DtlType, pred: impl Fn(&DtlType) -> bool) -> bool {
+    let mut stack = vec![root];
+    while let Some(ty) = stack.pop() {
+        if pred(ty) {
+            return true;
+        }
+        match ty {
+            DtlType::Nullable(inner) | DtlType::Array(inner) => stack.push(inner),
+            DtlType::Record(fields) => {
+                for (_, _, fty) in fields {
+                    stack.push(fty);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Stability mark for a built-in, host function, or checked expression.
@@ -165,6 +192,13 @@ pub(crate) fn elem_type_of(ty: &DtlType) -> DtlType {
     }
 }
 
+pub(crate) fn is_decimal_float_pair(a: &DtlType, b: &DtlType) -> bool {
+    matches!(
+        (a.unwrap_nullable(), b.unwrap_nullable()),
+        (DtlType::Decimal, DtlType::Float) | (DtlType::Float, DtlType::Decimal)
+    )
+}
+
 pub(crate) fn coalesce_types(left: DtlType, right: DtlType) -> DtlType {
     if right == DtlType::Null || right.is_nullable() {
         return merge_types(left, right);
@@ -172,22 +206,53 @@ pub(crate) fn coalesce_types(left: DtlType, right: DtlType) -> DtlType {
     merge_non_null(left.unwrap_nullable().clone(), right)
 }
 
+pub(crate) fn coalesce_strict_compatible(left: &DtlType, right: &DtlType) -> bool {
+    let a = left.unwrap_nullable();
+    let b = right.unwrap_nullable();
+    if a == b
+        || matches!(a, DtlType::Null | DtlType::Any | DtlType::Json)
+        || matches!(b, DtlType::Null | DtlType::Any | DtlType::Json)
+    {
+        return true;
+    }
+    if is_decimal_float_pair(a, b) {
+        return false;
+    }
+    (a.is_num() && b.is_num())
+        || matches!(
+            (a, b),
+            (DtlType::Decimal, DtlType::Int) | (DtlType::Int, DtlType::Decimal)
+        )
+        || (left.is_nullable() && right.is_nullable())
+}
+
 pub(crate) fn merge_types(left: DtlType, right: DtlType) -> DtlType {
     if left == right {
         return left;
     }
-    match (left, right) {
-        (DtlType::Json, _) | (_, DtlType::Json) => DtlType::Json,
-        (DtlType::Any, _) | (_, DtlType::Any) => DtlType::Any,
-        (DtlType::Nullable(a), DtlType::Null) | (DtlType::Null, DtlType::Nullable(a)) => {
-            DtlType::Nullable(a)
-        }
-        (DtlType::Nullable(a), DtlType::Nullable(b)) => merge_non_null(*a, *b).make_nullable(),
-        (DtlType::Nullable(a), b) | (b, DtlType::Nullable(a)) => {
-            merge_non_null(*a, b).make_nullable()
-        }
-        (DtlType::Null, other) | (other, DtlType::Null) => other.make_nullable(),
-        (a, b) => merge_non_null(a, b),
+    let nullable = left.is_nullable()
+        || right.is_nullable()
+        || left == DtlType::Null
+        || right == DtlType::Null;
+    let a = match left {
+        DtlType::Nullable(inner) => *inner,
+        other => other,
+    };
+    let b = match right {
+        DtlType::Nullable(inner) => *inner,
+        other => other,
+    };
+    let merged = if a == DtlType::Null {
+        b
+    } else if b == DtlType::Null {
+        a
+    } else {
+        merge_non_null(a, b)
+    };
+    if nullable {
+        merged.make_nullable()
+    } else {
+        merged
     }
 }
 
@@ -268,7 +333,11 @@ pub(crate) fn ord_compatible(
     lhs: &DtlType,
     rhs: &DtlType,
 ) -> bool {
-    if lhs == &DtlType::Bytes || rhs == &DtlType::Bytes {
+    if lhs == &DtlType::Null
+        || rhs == &DtlType::Null
+        || lhs == &DtlType::Bytes
+        || rhs == &DtlType::Bytes
+    {
         return false;
     }
     if lhs == &DtlType::Any || rhs == &DtlType::Any || lhs.is_json() || rhs.is_json() {
@@ -289,22 +358,19 @@ pub(crate) fn ord_compatible(
 pub(crate) fn is_numeric_literal(ast: &Ast, id: ExprId) -> bool {
     let mut cur = id;
     loop {
-        match ast.expr(cur) {
-            Some((ExprKind::Int(_) | ExprKind::Float { .. }, _)) => return true,
-            Some((
-                ExprKind::Unary {
-                    op: UnaryOp::Neg,
-                    expr,
-                },
-                _,
-            )) => cur = *expr,
+        match ast.expr_at(cur).0 {
+            ExprKind::Int(_) | ExprKind::Float { .. } => return true,
+            ExprKind::Unary {
+                op: UnaryOp::Neg,
+                expr,
+            } => cur = *expr,
             _ => return false,
         }
     }
 }
 
-fn extract_plain_string(ast: &Ast, id: ExprId) -> Option<String> {
-    let Some((ExprKind::Text(parts), _)) = ast.expr(id) else {
+pub(crate) fn extract_plain_string(ast: &Ast, id: ExprId) -> Option<String> {
+    let ExprKind::Text(parts) = ast.expr_at(id).0 else {
         return None;
     };
     let mut out = String::new();
